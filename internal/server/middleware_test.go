@@ -95,47 +95,20 @@ func TestIsSecureRequest(t *testing.T) {
 		require.True(t, isSecureRequest(r))
 	})
 
-	t.Run("spoofed forwarded proto is ignored without trust flag", func(t *testing.T) {
-		// Default (no INDIEPG_TRUST_FORWARDED_PROTO): the header is spoofable
-		// and must NOT be honored, so the cookie stays non-Secure on plain HTTP.
-		t.Setenv(trustForwardedProtoEnv, "")
-		r := httptest.NewRequest(http.MethodGet, "http://x/", nil)
-		r.Header.Set("X-Forwarded-Proto", "https")
-		require.False(t, isSecureRequest(r))
-	})
-
-	t.Run("forwarded proto honored only when trust flag set", func(t *testing.T) {
-		t.Setenv(trustForwardedProtoEnv, "true")
+	t.Run("forwarded proto https adds secure by default", func(t *testing.T) {
+		// Safe-by-default: a TLS-terminating proxy reporting X-Forwarded-Proto=https
+		// makes the cookie Secure without any opt-in, since setting Secure can only
+		// harden and never downgrade.
 		r := httptest.NewRequest(http.MethodGet, "http://x/", nil)
 		r.Header.Set("X-Forwarded-Proto", "https")
 		require.True(t, isSecureRequest(r))
 	})
 
-	t.Run("trust flag set but proto http stays insecure", func(t *testing.T) {
-		t.Setenv(trustForwardedProtoEnv, "1")
+	t.Run("forwarded proto http stays insecure", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "http://x/", nil)
 		r.Header.Set("X-Forwarded-Proto", "http")
 		require.False(t, isSecureRequest(r))
 	})
-}
-
-func TestTrustForwardedProto(t *testing.T) {
-	t.Run("unset is false", func(t *testing.T) {
-		t.Setenv(trustForwardedProtoEnv, "")
-		require.False(t, trustForwardedProto())
-	})
-	for _, v := range []string{"1", "true", "TRUE", "yes", "on"} {
-		t.Run("truthy "+v, func(t *testing.T) {
-			t.Setenv(trustForwardedProtoEnv, v)
-			require.True(t, trustForwardedProto())
-		})
-	}
-	for _, v := range []string{"", "0", "false", "no", "off", "https"} {
-		t.Run("falsy "+v, func(t *testing.T) {
-			t.Setenv(trustForwardedProtoEnv, v)
-			require.False(t, trustForwardedProto())
-		})
-	}
 }
 
 func TestTokenWithSource(t *testing.T) {

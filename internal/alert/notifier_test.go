@@ -180,6 +180,27 @@ func TestWebhookSendTest(t *testing.T) {
 	require.NotEmpty(t, payload.Message)
 }
 
+// TestWebhookPayloadHasSlackAndDiscordKeys locks in that the webhook body always
+// carries a top-level "text" (Slack requires it) and "content" (Discord requires
+// it), so the two integrations the panel advertises actually accept the payload
+// instead of rejecting it with HTTP 400. A regression here silently black-holes
+// every alert for Slack/Discord users.
+func TestWebhookPayloadHasSlackAndDiscordKeys(t *testing.T) {
+	fd := &fakeDoer{}
+	n := &WebhookNotifier{client: fd, url: "https://hooks.example.com/x"}
+
+	require.NoError(t, n.Send(context.Background(), sampleEvent()))
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(fd.lastBody), &raw))
+	require.NotEmpty(t, raw["text"], "Slack requires a non-empty top-level text")
+	require.NotEmpty(t, raw["content"], "Discord requires a non-empty top-level content")
+
+	require.NoError(t, n.SendTest(context.Background()))
+	require.NoError(t, json.Unmarshal([]byte(fd.lastBody), &raw))
+	require.NotEmpty(t, raw["text"], "test payload must also carry text")
+	require.NotEmpty(t, raw["content"], "test payload must also carry content")
+}
+
 func TestWebhookMissingURL(t *testing.T) {
 	fd := &fakeDoer{}
 	n := &WebhookNotifier{client: fd}

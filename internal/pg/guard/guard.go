@@ -556,7 +556,15 @@ func hasTopLevelFetch(toks []token) bool {
 // hasTopLevelRowBound), so the appended LIMIT can neither duplicate an existing
 // LIMIT nor collide with a FETCH clause (which PostgreSQL forbids alongside
 // LIMIT). It returns the statement with the LIMIT appended.
+//
+// The LIMIT goes on a NEW line: classification strips comments before deciding
+// HasLimit, but the rewrite operates on the raw text, so a statement ending in a
+// "-- ..." line comment (e.g. "SELECT * FROM t -- note") would otherwise have the
+// appended " LIMIT n" land INSIDE that comment and be silently ignored by
+// PostgreSQL — the query would run unbounded while the guard reported
+// Limited=true. A leading newline terminates any trailing line comment so the
+// LIMIT is always live SQL.
 func injectLimit(stmt string, n int) string {
 	s := strings.TrimRight(stmt, " \t\n\r\f\v")
-	return s + " LIMIT " + strconv.Itoa(n)
+	return s + "\nLIMIT " + strconv.Itoa(n)
 }

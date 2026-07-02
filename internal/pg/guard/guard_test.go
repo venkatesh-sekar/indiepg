@@ -295,12 +295,16 @@ func TestCheckAutoLimit(t *testing.T) {
 		wantSQL   string
 		wantLimit bool
 	}{
-		{"unbounded select gets limit", "SELECT * FROM users", "SELECT * FROM users LIMIT 1000", true},
+		{"unbounded select gets limit", "SELECT * FROM users", "SELECT * FROM users\nLIMIT 1000", true},
 		{"select with limit untouched", "SELECT * FROM users LIMIT 10", "SELECT * FROM users LIMIT 10", true},
-		{"trailing semicolon trimmed then limited", "SELECT * FROM users;", "SELECT * FROM users LIMIT 1000", true},
-		{"values not limited", "VALUES (1)", "VALUES (1) LIMIT 1000", true},
-		{"with select limited", "WITH t AS (SELECT 1) SELECT * FROM t", "WITH t AS (SELECT 1) SELECT * FROM t LIMIT 1000", true},
-		{"subquery limit does not block top limit", "SELECT * FROM (SELECT 1 LIMIT 1) q", "SELECT * FROM (SELECT 1 LIMIT 1) q LIMIT 1000", true},
+		{"trailing semicolon trimmed then limited", "SELECT * FROM users;", "SELECT * FROM users\nLIMIT 1000", true},
+		{"values not limited", "VALUES (1)", "VALUES (1)\nLIMIT 1000", true},
+		{"with select limited", "WITH t AS (SELECT 1) SELECT * FROM t", "WITH t AS (SELECT 1) SELECT * FROM t\nLIMIT 1000", true},
+		{"subquery limit does not block top limit", "SELECT * FROM (SELECT 1 LIMIT 1) q", "SELECT * FROM (SELECT 1 LIMIT 1) q\nLIMIT 1000", true},
+		// A trailing line comment must not swallow the injected LIMIT: the LIMIT
+		// goes on a new line so it stays live SQL (regression for the auto-LIMIT
+		// bypass where "-- note" commented out an inline " LIMIT n").
+		{"trailing line comment does not swallow limit", "SELECT * FROM users -- everything", "SELECT * FROM users -- everything\nLIMIT 1000", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -373,13 +377,13 @@ func TestCheckAutoLimit_SubqueryFetchAndBareOffsetStillLimited(t *testing.T) {
 		sql     string
 		wantSQL string
 	}{
-		{"subquery fetch does not block top limit", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q LIMIT 1000"},
-		{"bare offset still limited", "SELECT * FROM t OFFSET 10", "SELECT * FROM t OFFSET 10 LIMIT 1000"},
+		{"subquery fetch does not block top limit", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q\nLIMIT 1000"},
+		{"bare offset still limited", "SELECT * FROM t OFFSET 10", "SELECT * FROM t OFFSET 10\nLIMIT 1000"},
 		// FETCH is a reserved word, so a column literally named fetch must be
 		// double-quoted; a quoted identifier tokenizes as tokQuoted (not tokWord)
 		// and must NOT be mistaken for a FETCH clause — the query is still unbounded
 		// and must be limited. Guards against over-suppressing a legit "fetch" column.
-		{"quoted fetch identifier still limited", `SELECT "fetch" FROM t`, `SELECT "fetch" FROM t LIMIT 1000`},
+		{"quoted fetch identifier still limited", `SELECT "fetch" FROM t`, "SELECT \"fetch\" FROM t\nLIMIT 1000"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -398,17 +402,19 @@ func TestEnsureLimit(t *testing.T) {
 		sql  string
 		want string
 	}{
-		{"adds limit", "SELECT * FROM t", "SELECT * FROM t LIMIT 500"},
+		{"adds limit", "SELECT * FROM t", "SELECT * FROM t\nLIMIT 500"},
 		{"keeps existing", "SELECT * FROM t LIMIT 5", "SELECT * FROM t LIMIT 5"},
-		{"trailing whitespace", "SELECT * FROM t   ", "SELECT * FROM t LIMIT 500"},
-		{"trailing semicolon", "SELECT * FROM t;", "SELECT * FROM t LIMIT 500"},
+		{"trailing whitespace", "SELECT * FROM t   ", "SELECT * FROM t\nLIMIT 500"},
+		{"trailing semicolon", "SELECT * FROM t;", "SELECT * FROM t\nLIMIT 500"},
 		{"non-read unchanged", "DELETE FROM t", "DELETE FROM t"},
 		{"ddl unchanged", "DROP TABLE t", "DROP TABLE t"},
-		{"subquery-limit gets top limit", "SELECT * FROM (SELECT 1 LIMIT 1) q", "SELECT * FROM (SELECT 1 LIMIT 1) q LIMIT 500"},
+		{"subquery-limit gets top limit", "SELECT * FROM (SELECT 1 LIMIT 1) q", "SELECT * FROM (SELECT 1 LIMIT 1) q\nLIMIT 500"},
 		{"top-level fetch left untouched", "SELECT * FROM t FETCH FIRST 10 ROWS ONLY", "SELECT * FROM t FETCH FIRST 10 ROWS ONLY"},
 		{"lowercase fetch untouched", "select 1 fetch first 1 row only", "select 1 fetch first 1 row only"},
-		{"subquery fetch gets top limit", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q LIMIT 500"},
-		{"bare offset still limited", "SELECT * FROM t OFFSET 10", "SELECT * FROM t OFFSET 10 LIMIT 500"},
+		{"subquery fetch gets top limit", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q", "SELECT * FROM (SELECT 1 FETCH FIRST 1 ROW ONLY) q\nLIMIT 500"},
+		{"bare offset still limited", "SELECT * FROM t OFFSET 10", "SELECT * FROM t OFFSET 10\nLIMIT 500"},
+		// Trailing line comment: LIMIT must land on a new line, not inside the comment.
+		{"trailing line comment does not swallow limit", "SELECT * FROM t -- note", "SELECT * FROM t -- note\nLIMIT 500"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

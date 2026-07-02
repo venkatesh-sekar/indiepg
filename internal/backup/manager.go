@@ -627,8 +627,17 @@ func chooseRestoreSet(target *RecoveryTarget, safetyLabel string, backups []Back
 	// base. Pin the newest set OLDER than the safety backup; its WAL is replayed
 	// forward to the target.
 	safetyStop := stopTimeOf(safetyLabel, backups)
-	for _, b := range backups { // newest-first
-		if b.Label == safetyLabel {
+	for i, b := range backups { // newest-first
+		// Skip the safety backup. Normally we skip it by label, but if the safety
+		// label is UNKNOWN (takeSafetyBackup's post-backup `info` enrichment failed
+		// on a transient S3 error, so it returned an empty label) we cannot match by
+		// label — yet the safety backup is still the newest set just taken, i.e.
+		// index 0. Skip index 0 as the presumed safety backup in that case. Without
+		// this, an empty label makes the loop return backups[0] — the safety backup
+		// itself — and pinning an xid/lsn/name restore to a set whose state already
+		// postdates the target makes recovery unreachable, turning the destructive
+		// restore into a hard failure (the BUG-3 hazard this pin exists to prevent).
+		if b.Label == safetyLabel || (safetyLabel == "" && i == 0) {
 			continue
 		}
 		// Defensive: never pick a set at/after the safety backup (it would already be

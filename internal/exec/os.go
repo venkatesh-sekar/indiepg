@@ -56,9 +56,15 @@ func (r *OSRunner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 	if spec.Dir != "" {
 		cmd.Dir = spec.Dir
 	}
-	if len(spec.Env) > 0 {
-		cmd.Env = append(os.Environ(), spec.Env...)
-	}
+	// Always build the child's environment from a filtered copy of the parent's,
+	// even when spec.Env is empty (Go would otherwise inherit os.Environ()
+	// verbatim). The panel reads its S3 credentials and the pgBackRest cipher
+	// passphrase from INDIEPG_* env vars (the documented systemd Environment=
+	// pattern), and none of the commands it spawns need them — pgBackRest gets its
+	// secrets from a generated config file and the panel's own S3 IO is in-process.
+	// Stripping INDIEPG_* keeps those secrets from leaking into, e.g., third-party
+	// apt maintainer scripts run as root during install/upgrade.
+	cmd.Env = append(filteredParentEnv(), spec.Env...)
 	if spec.Stdin != "" {
 		cmd.Stdin = strings.NewReader(spec.Stdin)
 	}
@@ -133,6 +139,23 @@ func resolveArgv(spec RunSpec) []string {
 	argv = append(argv, spec.Name)
 	argv = append(argv, spec.Args...)
 	return argv
+}
+
+// filteredParentEnv returns os.Environ() with the panel's own secret-bearing
+// INDIEPG_* variables removed, so a spawned command never receives the S3
+// credentials or backup cipher passphrase the panel holds. A command that
+// legitimately needs a value still receives it explicitly via spec.Env (appended
+// after this base by the caller).
+func filteredParentEnv() []string {
+	parent := os.Environ()
+	out := make([]string, 0, len(parent))
+	for _, kv := range parent {
+		if strings.HasPrefix(kv, "INDIEPG_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func nonSensitiveCommand(spec RunSpec, argv []string) []string {

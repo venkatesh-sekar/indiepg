@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/robfig/cron/v3"
+
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
 
@@ -16,6 +18,9 @@ import (
 type Store interface {
 	AllConfig(ctx context.Context) (map[string]string, error)
 	SetConfig(ctx context.Context, key, value string) error
+	// SetConfigMany writes several pairs atomically (all-or-nothing) so a
+	// multi-field config save can never persist a half-updated, inconsistent set.
+	SetConfigMany(ctx context.Context, pairs map[string]string) error
 }
 
 // Config key names persisted in the store.
@@ -103,10 +108,10 @@ func Save(ctx context.Context, st Store, cfg Config) error {
 		keySchedTelemetry:   cfg.Schedules.TelemetrySample,
 		keySchedDigest:      cfg.Schedules.Digest,
 	}
-	for k, v := range pairs {
-		if err := st.SetConfig(ctx, k, v); err != nil {
-			return err
-		}
+	// Write every key atomically: a partial failure (cancelled ctx, disk-full,
+	// SQLITE_BUSY) must not leave the persisted config internally inconsistent.
+	if err := st.SetConfigMany(ctx, pairs); err != nil {
+		return err
 	}
 	return nil
 }
@@ -213,6 +218,30 @@ func (c Config) Validate() error {
 	}
 	if c.StatementTimeout < 0 {
 		return core.ValidationError("statement_timeout must be >= 0")
+	}
+	// Validate every non-empty backup/maintenance schedule with the SAME parser
+	// the scheduler uses at startup (cron.ParseStandard: 5-field + @descriptors).
+	// Without this a malformed cron passes Save and returns 200, but on the next
+	// restart the scheduler's Register rejects it, logs one line, and NEVER
+	// registers the job — silently disabling automatic backups (the box's #1
+	// data-loss protection). Fail loud at save time instead. An empty spec is
+	// allowed: it deliberately disables that job.
+	for _, sc := range []struct {
+		field string
+		spec  string
+	}{
+		{"full_backup", c.Schedules.FullBackup},
+		{"incremental_backup", c.Schedules.IncrementalBackup},
+		{"restore_test", c.Schedules.RestoreTest},
+		{"telemetry_sample", c.Schedules.TelemetrySample},
+		{"digest", c.Schedules.Digest},
+	} {
+		if strings.TrimSpace(sc.spec) == "" {
+			continue
+		}
+		if _, err := cron.ParseStandard(sc.spec); err != nil {
+			return core.ValidationError("invalid cron schedule %q for %s", sc.spec, sc.field).Wrap(err)
+		}
 	}
 	return nil
 }

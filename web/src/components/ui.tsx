@@ -2,6 +2,7 @@
 // the component tree shallow and the bundle lean.
 
 import { useState, type ComponentProps, type ReactNode } from "react";
+import { toast } from "sonner";
 import { ApiError } from "@/api/client";
 import { Badge as ShadcnBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -275,11 +276,22 @@ export function SecretValue({ label, value }: { label: string; value: string }) 
 
   const copy = async () => {
     try {
+      // navigator.clipboard is only defined in a secure context (HTTPS or
+      // localhost). A self-hosted panel reached over plain http://<vps-ip> has
+      // no clipboard API, so writeText throws. This SecretValue shows one-time,
+      // shown-only-once credentials, so a silent failure could lose the secret
+      // for good — surface it loudly and reveal the value so the operator can
+      // still select and copy it by hand.
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
       await navigator.clipboard.writeText(value);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       setCopied(false);
+      setRevealed(true);
+      toast.error("Couldn't copy — the value is now revealed; select and copy it manually.");
     }
   };
 

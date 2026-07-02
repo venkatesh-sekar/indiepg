@@ -134,3 +134,29 @@ func TestEarliestBackupStart(t *testing.T) {
 	_, ok = earliestBackupStart(nil)
 	require.False(t, ok, "no backups -> not found")
 }
+
+// TestChooseRestoreSetSkipsSafetyBackup locks the xid/lsn/name set-pin: the
+// restore must base off a set OLDER than the just-taken safety backup, never the
+// safety backup itself (whose state already postdates the target). Critically it
+// must still skip the safety backup when its label is UNKNOWN (an empty label
+// from a failed post-backup info enrichment) — the newest set is the safety
+// backup regardless, so pinning to it would make an xid recovery unreachable.
+func TestChooseRestoreSetSkipsSafetyBackup(t *testing.T) {
+	t3 := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC) // newest = the safety backup
+	t2 := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	backups := []BackupInfo{ // newest-first, as Info returns
+		{Label: "safety", StopTime: t3},
+		{Label: "mid", StopTime: t2},
+		{Label: "old", StopTime: t1},
+	}
+	target := &RecoveryTarget{XID: "500"}
+
+	// Known safety label: skip it, pin the newest older set.
+	require.Equal(t, "mid", chooseRestoreSet(target, "safety", backups))
+
+	// UNKNOWN safety label (enrichment failed): must NOT return the newest set
+	// ("safety") — that is the regression. The newest set is presumed to be the
+	// safety backup and is skipped, so the next set is chosen.
+	require.Equal(t, "mid", chooseRestoreSet(target, "", backups))
+}

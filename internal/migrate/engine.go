@@ -105,10 +105,29 @@ func (c ConnInfo) connArgs() (args []string, asUser string, env []string, sensit
 		env = append(env, "PGPASSWORD="+c.Password)
 		sensitive = true
 	}
-	if c.SSLMode != "" {
-		env = append(env, "PGSSLMODE="+c.SSLMode)
-	}
+	env = append(env, "PGSSLMODE="+effectiveRemoteSSLMode(c.SSLMode))
 	return args, "", env, sensitive
+}
+
+// effectiveRemoteSSLMode hardens the TLS posture for a REMOTE source. libpq's
+// default ("prefer") negotiates TLS if offered but SILENTLY falls back to
+// plaintext if the server (or an on-path attacker) declines it — exposing the
+// source PGPASSWORD and the entire dumped database to a network MITM. So a
+// non-committal mode (unset, or the "prefer" the UI sends by default) is upgraded
+// to "require": encrypt-or-fail. "require" still does not verify the server
+// certificate, so it keeps working against a default self-signed/snakeoil server
+// cert (the out-of-the-box Debian/Ubuntu/PGDG Postgres) and every managed
+// Postgres — it only refuses to send credentials in cleartext. Any mode a caller
+// set deliberately is honored verbatim: a stronger "verify-ca"/"verify-full"
+// (which authenticate the server) or a weaker "disable"/"allow" (the escape hatch
+// for a known plaintext-only source on a trusted network).
+func effectiveRemoteSSLMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "prefer":
+		return "require"
+	default:
+		return mode
+	}
 }
 
 // defaultSocketDir is the conventional unix-socket directory for local peer-auth
@@ -435,9 +454,9 @@ func (e *engine) Dump(ctx context.Context, conn ConnInfo, database, outPath stri
 	}
 	// A LOCAL restore runs pg_restore as the "postgres" OS user, which must be able
 	// to READ this dump (pg_dump writes it owned by whoever ran it — root for a
-	// remote source). Make it world-readable; it lives in a 0711, non-listable
-	// per-job dir and is removed when the job ends.
-	if err := os.Chmod(outPath, 0o644); err != nil {
+	// remote source). Hand the file to the restore user and lock it to owner-only
+	// so no other local account can read the full database contents.
+	if err := restrictDumpToRestoreUser(outPath); err != nil {
 		return DumpInfo{}, core.InternalError("cannot make dump %s readable for the postgres restore user", outPath).Wrap(err)
 	}
 	info.SizeBytes = st.Size()

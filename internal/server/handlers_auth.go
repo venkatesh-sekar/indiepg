@@ -51,13 +51,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleLogout clears the session cookie and, when the caller proves it holds
-// the live session, invalidates that session server-side by rotating the
-// signing secret so the just-used token can never be replayed. It stays public
-// and idempotent for cookie-clearing — a logout from an expired or absent
-// session still clears the stale cookie — but only an authenticated caller (and,
-// for cookie flows, one passing the CSRF origin check) triggers the rotation,
-// so the public endpoint cannot be abused to force-invalidate the admin (DoS).
+// handleLogout invalidates the session server-side (rotating the signing secret
+// so the just-used token can never be replayed) AND clears the session cookie —
+// but only when the caller proves it holds the live session (a valid token plus,
+// for cookie flows, the CSRF origin check).
+//
+// The cookie clearing is deliberately gated on that same proof: a cross-site
+// top-level POST sends no cookie (SameSite=Strict) so it can never be authorized,
+// which means the response carries no cookie-clearing Set-Cookie and cannot force
+// the admin's logout. (Clearing it unconditionally would let any cross-site page
+// delete the admin's cookie — a CSRF logout nuisance — even though SameSite stops
+// the cookie itself being sent.) An unauthorized logout is still a 200 no-op so
+// the endpoint stays idempotent for the SPA.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if s.logoutAuthorized(r) {
 		if err := s.auth.Logout(r.Context()); err != nil {
@@ -65,8 +70,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.audit(r.Context(), "logout", "auth", "success", "admin logged out", "")
+		clearSessionCookie(w, isSecureRequest(r))
 	}
-	clearSessionCookie(w, isSecureRequest(r))
 	writeData(w, http.StatusOK, map[string]any{"ok": true})
 }
 

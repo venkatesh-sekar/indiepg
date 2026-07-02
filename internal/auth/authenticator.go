@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -17,15 +18,23 @@ const sessionSubject = "admin"
 
 // Authenticator ties password verification and failure lockout to the panel
 // store, and mints/validates signed session tokens. It is safe for concurrent
-// use to the extent the underlying *store.Store is; the lockout read-modify-
-// write is not strictly serialized, which is acceptable for a single-admin
-// panel (worst case: an extra attempt or two near the threshold).
+// use.
+//
+// authMu serializes the whole Authenticate read-modify-write (GetAuth ->
+// argon2 verify -> SetLockout). Without it, concurrent login attempts all read
+// the same pre-failure counter, run the ~20ms argon2 verify in parallel, and
+// last-write-wins the same incremented value — so the counter advances by ~1
+// per concurrent batch and an attacker firing requests in parallel gets an
+// effectively unbounded number of guesses per lockout increment, defeating the
+// only brute-force control. Serializing is negligible cost for a single-admin
+// panel and makes the failure counter monotonic under any concurrency.
 type Authenticator struct {
 	st         *store.Store
 	policy     LockoutPolicy
 	sessionTTL time.Duration
 	hashParams HashParams
 	now        func() time.Time
+	authMu     sync.Mutex
 }
 
 // New constructs an Authenticator over st with the given lockout policy and
@@ -55,6 +64,13 @@ func New(st *store.Store, policy LockoutPolicy, sessionTTL time.Duration) *Authe
 //
 // A missing auth row surfaces as the store's CodeNotFound error.
 func (a *Authenticator) Authenticate(ctx context.Context, password string) (string, error) {
+	// Serialize the read-modify-write so concurrent attempts cannot race the
+	// failure counter (see Authenticator doc). The argon2 verify inside is the
+	// slow part; a single admin logging in never contends, while an attacker's
+	// parallel guesses are forced one-at-a-time, so every wrong guess is counted.
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+
 	rec, err := a.st.GetAuth(ctx)
 	if err != nil {
 		return "", err

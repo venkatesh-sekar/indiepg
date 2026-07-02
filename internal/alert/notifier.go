@@ -148,7 +148,17 @@ func NewWebhook(client *http.Client, url string) *WebhookNotifier {
 func (n *WebhookNotifier) Name() string { return "webhook" }
 
 // webhookPayload is the JSON body POSTed to the webhook URL.
+//
+// Text and Content carry the same human-readable summary so the payload is
+// accepted by the incoming-webhook endpoints the panel advertises: Slack
+// requires a top-level "text" (else HTTP 400 invalid_payload) and Discord
+// requires a top-level "content" (else HTTP 400 "Cannot send an empty
+// message"). Both services ignore the extra structured fields below when their
+// required key is present, and a generic/n8n endpoint sees the full document —
+// so one payload satisfies all three without host-sniffing.
 type webhookPayload struct {
+	Text      string    `json:"text"`           // Slack incoming-webhook required key
+	Content   string    `json:"content"`        // Discord incoming-webhook required key
 	Event     string    `json:"event"`          // "firing" | "resolved" | "test"
 	Rule      string    `json:"rule,omitempty"` // rule id
 	Name      string    `json:"name,omitempty"` // rule name
@@ -160,13 +170,27 @@ type webhookPayload struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// webhookSummary builds the one-line human-readable text used for the Slack
+// "text" / Discord "content" keys.
+func webhookSummary(ev Event) string {
+	switch {
+	case ev.State == StateResolved:
+		return fmt.Sprintf("[RESOLVED] %s: %s", ev.Rule.Name, ev.Message)
+	default:
+		return fmt.Sprintf("[%s] %s: %s", strings.ToUpper(string(ev.Rule.Severity)), ev.Rule.Name, ev.Message)
+	}
+}
+
 // Send delivers an event to the webhook.
 func (n *WebhookNotifier) Send(ctx context.Context, ev Event) error {
 	event := "firing"
 	if ev.State == StateResolved {
 		event = "resolved"
 	}
+	summary := webhookSummary(ev)
 	payload := webhookPayload{
+		Text:      summary,
+		Content:   summary,
 		Event:     event,
 		Rule:      ev.Rule.ID,
 		Name:      ev.Rule.Name,
@@ -182,9 +206,12 @@ func (n *WebhookNotifier) Send(ctx context.Context, ev Event) error {
 
 // SendTest delivers a synthetic test payload.
 func (n *WebhookNotifier) SendTest(ctx context.Context) error {
+	const msg = "This is a test notification from indiepg."
 	payload := webhookPayload{
+		Text:      msg,
+		Content:   msg,
 		Event:     "test",
-		Message:   "This is a test notification from indiepg.",
+		Message:   msg,
 		Timestamp: time.Now().UTC(),
 	}
 	return n.post(ctx, payload)

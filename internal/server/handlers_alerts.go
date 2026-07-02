@@ -261,6 +261,19 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request) 
 	replaced := false
 	for i := range channels {
 		if channels[i].Kind == req.Kind {
+			// Honor the write-only/masked-secret contract: GET /alerts blanks
+			// PushoverToken and WebhookURL (maskAlertChannels), so an edit that
+			// doesn't re-type the secret arrives blank and MEANS "keep the stored
+			// one". Overwriting with the empty value would silently wipe a working
+			// channel's credentials — the channel keeps showing "Configured" while
+			// every real alert (backup failed, disk full) fails to send. Preserve
+			// the stored secret whenever the incoming value is blank.
+			if req.PushoverToken == "" {
+				req.PushoverToken = channels[i].PushoverToken
+			}
+			if req.WebhookURL == "" {
+				req.WebhookURL = channels[i].WebhookURL
+			}
 			channels[i] = req
 			replaced = true
 			break

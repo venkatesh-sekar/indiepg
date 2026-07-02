@@ -34,6 +34,39 @@ func (s *Store) SetConfig(ctx context.Context, key, value string) error {
 	return nil
 }
 
+// SetConfigMany upserts several config key/value pairs atomically in a single
+// transaction: either every pair is written or none are. config.Save persists
+// ~two dozen interdependent keys (e.g. an S3 bucket + its region + secret) in
+// one call; a bare per-key loop that fails partway (cancelled request context,
+// disk-full, SQLITE_BUSY) would leave the persisted config internally
+// inconsistent — a mix the next restart Loads and acts on (e.g. a new bucket
+// with stale credentials -> failing backups). The transaction makes the write
+// all-or-nothing. An empty map is a no-op.
+func (s *Store) SetConfigMany(ctx context.Context, pairs map[string]string) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return core.InternalError("begin config write").Wrap(err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after a successful Commit
+
+	now := nowRFC3339()
+	for key, value := range pairs {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO config (key, value, updated_at) VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			key, value, now); err != nil {
+			return core.InternalError("write config %q", key).Wrap(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return core.InternalError("commit config write").Wrap(err)
+	}
+	return nil
+}
+
 // AllConfig returns every config key/value pair as a map.
 func (s *Store) AllConfig(ctx context.Context) (map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM config`)

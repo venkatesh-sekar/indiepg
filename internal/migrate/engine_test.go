@@ -118,6 +118,27 @@ func TestConnInfo_connArgs_localHasNoConnectTimeout(t *testing.T) {
 	require.NotContains(t, strings.Join(env, " "), "PGCONNECT_TIMEOUT")
 }
 
+// A remote source with no explicit sslmode (or the non-committal "prefer" the UI
+// sends by default) must be upgraded to "require" so libpq cannot silently
+// downgrade to plaintext and leak the source password + dump to a MITM. An
+// explicit stronger/weaker mode the caller sets is honored verbatim.
+func TestEffectiveRemoteSSLMode(t *testing.T) {
+	require.Equal(t, "require", effectiveRemoteSSLMode(""))
+	require.Equal(t, "require", effectiveRemoteSSLMode("prefer"))
+	require.Equal(t, "require", effectiveRemoteSSLMode("  PREFER "))
+	require.Equal(t, "verify-full", effectiveRemoteSSLMode("verify-full"))
+	require.Equal(t, "disable", effectiveRemoteSSLMode("disable"), "explicit opt-out is honored")
+}
+
+// A remote connection that leaves sslmode blank must still send PGSSLMODE=require
+// (encrypt-or-fail), never fall through to libpq's downgradable default.
+func TestConnInfo_connArgs_remoteBlankSSLModeRequiresTLS(t *testing.T) {
+	c := remoteConn()
+	c.SSLMode = ""
+	_, _, env, _ := c.connArgs()
+	require.Contains(t, env, "PGSSLMODE=require")
+}
+
 // ---- Version / psql plumbing --------------------------------------------
 
 func TestVersion_localArgv(t *testing.T) {

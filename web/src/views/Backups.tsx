@@ -793,8 +793,29 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
   // `expected` string, which we surface below.
   const defaultStanza = "main";
 
+  // The latest datetime-local value the operator may pick: a point-in-time
+  // recovery can only land at or before "now" (the server would otherwise
+  // silently recover to the newest WAL and promote there, giving the operator a
+  // different moment than they asked for — e.g. a mistyped future year). Used as
+  // the input's max and re-checked on submit. Format: local YYYY-MM-DDTHH:mm.
+  const maxPointInTime = (() => {
+    const d = new Date();
+    d.setSeconds(0, 0);
+    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+    return d.toISOString().slice(0, 16);
+  })();
+  const pitrInFuture =
+    mode === "pitr" && pointInTime !== "" && new Date(pointInTime).getTime() > Date.now();
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (pitrInFuture) {
+      setError(new ApiError(0, {
+        code: "validation",
+        message: "Pick a time in the past — a point-in-time recovery cannot target a future moment.",
+      }));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -827,7 +848,7 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
           <Button type="button" variant="outline" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button type="submit" form="restore-form" variant="destructive" disabled={busy || !matches}>
+          <Button type="submit" form="restore-form" variant="destructive" disabled={busy || !matches || pitrInFuture}>
             {busy ? (
               <>
                 <InlineSpinner data-icon="inline-start" />
@@ -844,6 +865,12 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
         Restoring overwrites the live database with the contents of a backup. Anything written
         since that backup will be lost. The panel takes a safety snapshot first, but you should
         only do this if you understand the consequences.
+      </Callout>
+
+      <Callout tone="warn" title="PostgreSQL goes offline during the restore">
+        The whole PostgreSQL server is stopped, restored, and restarted — every database on it,
+        and every app connecting to any of them, is offline until the restore finishes (which can
+        take several minutes on a large database). Do this during low traffic.
       </Callout>
 
       <form id="restore-form" onSubmit={submit} className="mt-4 flex flex-col gap-5">
@@ -876,10 +903,16 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
               id="restore-pit"
               type="datetime-local"
               value={pointInTime}
+              max={maxPointInTime}
               onChange={(e) => setPointInTime(e.target.value)}
               required
+              aria-invalid={pitrInFuture}
             />
-            <FieldDescription>The database will be recovered to exactly this time.</FieldDescription>
+            <FieldDescription>
+              {pitrInFuture
+                ? "That time is in the future — pick a moment at or before now."
+                : "The database will be recovered to exactly this time."}
+            </FieldDescription>
           </Field>
         ) : null}
 

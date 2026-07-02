@@ -29,6 +29,13 @@ func (f *fakeStore) SetConfig(ctx context.Context, key, value string) error {
 	return nil
 }
 
+func (f *fakeStore) SetConfigMany(ctx context.Context, pairs map[string]string) error {
+	for k, v := range pairs {
+		f.kv[k] = v
+	}
+	return nil
+}
+
 func TestDefaultIsPrivateAndValid(t *testing.T) {
 	cfg := Default()
 	require.NoError(t, cfg.Validate())
@@ -167,4 +174,26 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	cfg = Default()
 	cfg.BindAddr = "not-a-host-port"
 	require.Error(t, cfg.Validate())
+}
+
+// TestValidateChecksCronSchedules locks that a malformed cron schedule is
+// rejected at save time. Without this, a bad expression persists silently and
+// disables automatic backups after the next restart (the scheduler rejects it
+// on Register and never schedules the job).
+func TestValidateChecksCronSchedules(t *testing.T) {
+	// The defaults (including "@every 30s") must validate.
+	require.NoError(t, Default().Validate())
+
+	cfg := Default()
+	cfg.Schedules.FullBackup = "@dayly" // typo -> invalid
+	require.Error(t, cfg.Validate(), "a malformed cron must be rejected")
+
+	cfg = Default()
+	cfg.Schedules.IncrementalBackup = "0 3 * *" // only 4 fields
+	require.Error(t, cfg.Validate())
+
+	// An empty schedule is allowed: it deliberately disables that job.
+	cfg = Default()
+	cfg.Schedules.RestoreTest = ""
+	require.NoError(t, cfg.Validate())
 }

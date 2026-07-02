@@ -374,13 +374,41 @@ func TestWhoamiRequiresAuth(t *testing.T) {
 
 func TestLogoutClearsCookie(t *testing.T) {
 	srv, _ := newTestServer(t)
+	token := login(t, srv, testPassword)
+
+	// An authorized logout (valid session cookie + the SPA's CSRF header) clears
+	// the cookie.
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	r.Header.Set(csrfHeaderName, "1")
+	srv.Handler().ServeHTTP(rec, r)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	cleared := false
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			require.True(t, c.MaxAge < 0, "logout must expire the cookie")
+			cleared = true
+		}
+	}
+	require.True(t, cleared, "authorized logout must emit a cookie-clearing Set-Cookie")
+}
+
+func TestUnauthorizedLogoutDoesNotClearCookie(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// A cross-site forced logout sends no valid session credential (SameSite=Strict
+	// withholds the cookie), so it must NOT emit a cookie-clearing Set-Cookie —
+	// otherwise the browser would apply it and force the admin out.
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == sessionCookieName {
-			require.True(t, c.MaxAge < 0, "logout must expire the cookie")
+			require.Failf(t, "unauthorized logout must not touch the cookie",
+				"got Set-Cookie for %s (MaxAge=%d)", c.Name, c.MaxAge)
 		}
 	}
 }

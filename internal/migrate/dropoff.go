@@ -372,6 +372,12 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if err := tr.DownloadToFile(ctx, spec.DumpKey, dumpPath, MaxDropBytes); err != nil {
 		return o.fail(ctx, rec, core.InternalError("failed to download drop-off dump for %s", spec.Code).Wrap(err))
 	}
+	// DownloadToFile creates the file world-readable (umask default). A dump is the
+	// full plaintext database; hand it to the postgres restore user and lock it to
+	// owner-only so no other local account can read it during the import.
+	if err := restrictDumpToRestoreUser(dumpPath); err != nil {
+		return o.fail(ctx, rec, core.InternalError("cannot secure downloaded drop-off dump").Wrap(err))
+	}
 	st, err := os.Stat(dumpPath)
 	if err != nil {
 		return o.fail(ctx, rec, core.InternalError("downloaded drop-off dump is missing").Wrap(err))

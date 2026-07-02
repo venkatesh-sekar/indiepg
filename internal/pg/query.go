@@ -25,6 +25,16 @@ type QueryRows struct {
 	RowCount int
 }
 
+// maxReadRows is an absolute safety ceiling on how many rows ExecuteRead will
+// buffer into the panel process's memory, independent of the guard's auto-LIMIT.
+// The guard normally caps the row count via an injected LIMIT, but this backstop
+// guarantees that even if that LIMIT is somehow bypassed (a rewrite edge case, a
+// pathologically large configured query_limit) a single read can never OOM the
+// single binary that owns Postgres. It is set far above any sane interactive
+// query_limit so it never trips in normal use; hitting it fails loud rather than
+// silently truncating (which would misreport the result).
+const maxReadRows = 500_000
+
 // ExecuteRead runs an already-classified read statement on the read-only pool
 // and serializes the result generically (any column set). The caller is
 // responsible for classifying/limiting the SQL via the guard first; this method
@@ -64,6 +74,12 @@ func (m *Manager) ExecuteRead(ctx context.Context, sql string) (*QueryRows, erro
 
 	out := &QueryRows{Columns: columns, Rows: [][]any{}}
 	for rows.Next() {
+		if len(out.Rows) >= maxReadRows {
+			// Backstop: the guard's LIMIT should have bounded this long ago. Fail
+			// loud instead of buffering an unbounded result set into panel memory.
+			return nil, core.ExecError("result set exceeded the %d-row safety cap; add a LIMIT or a WHERE filter", maxReadRows).
+				WithHint("narrow the query — the panel refuses to buffer an unbounded result")
+		}
 		vals, err := rows.Values()
 		if err != nil {
 			return nil, core.ExecError("query failed reading row: %s", firstLine(err.Error()))

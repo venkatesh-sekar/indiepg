@@ -118,3 +118,51 @@ func TestTestAlertChannel_DispatchesToMatchingChannel(t *testing.T) {
 	require.Equal(t, int32(1), hits.Load(), "the matching channel's notifier must be invoked exactly once")
 	require.Equal(t, "test", gotEvent.Load(), "SendTest must POST a synthetic test event")
 }
+
+// TestSaveAlertChannel_PreservesMaskedSecretOnReSave pins the write-only/masked
+// secret contract: GET /alerts blanks the pushover token and webhook URL, so an
+// edit that doesn't re-type the secret arrives blank and MEANS "keep the stored
+// one". A blank re-save must NOT wipe the stored credential — otherwise the
+// channel keeps showing "Configured" while every real alert silently fails to
+// send. A newly supplied non-empty value still overwrites.
+func TestSaveAlertChannel_PreservesMaskedSecretOnReSave(t *testing.T) {
+	srv, st := newTestServer(t)
+	token := login(t, srv, testPassword)
+	ctx := context.Background()
+
+	readChannels := func() []alertChannelConfig {
+		raw, err := st.GetConfig(ctx, alertChannelsConfigKey)
+		require.NoError(t, err)
+		var ch []alertChannelConfig
+		require.NoError(t, json.Unmarshal([]byte(raw), &ch))
+		return ch
+	}
+
+	// Initial save with a real token.
+	rec := authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "pushover", "enabled": true,
+		"pushover_token": "app-token-123", "pushover_user": "user-key",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+
+	// Re-save the same kind with a BLANK token (the masked SPA edit) and a flipped
+	// enabled flag. The token must be preserved; the non-secret field must update.
+	rec = authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "pushover", "enabled": false,
+		"pushover_token": "", "pushover_user": "user-key",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+
+	ch := readChannels()
+	require.Len(t, ch, 1)
+	require.Equal(t, "app-token-123", ch[0].PushoverToken, "blank re-save must preserve the stored token")
+	require.False(t, ch[0].Enabled, "non-secret fields still update on re-save")
+
+	// A newly supplied non-empty token DOES overwrite the stored one.
+	rec = authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "pushover", "enabled": true,
+		"pushover_token": "rotated-token", "pushover_user": "user-key",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	require.Equal(t, "rotated-token", readChannels()[0].PushoverToken, "a new token must overwrite")
+}

@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -13,13 +12,6 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/auth"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
-
-// trustForwardedProtoEnv, when set truthy, tells the panel it sits behind a
-// trusted TLS-terminating reverse proxy so the X-Forwarded-Proto header may be
-// honored. It is a deliberate, server-side opt-in: an attacker cannot set a
-// process environment variable, so the spoofable header alone never decides the
-// Secure cookie flag. The default (unset) trusts only r.TLS.
-const trustForwardedProtoEnv = "INDIEPG_TRUST_FORWARDED_PROTO"
 
 // csrfHeaderName is a non-simple custom header. A browser cannot attach it to a
 // cross-site form/navigation request without triggering a CORS preflight, so
@@ -206,29 +198,28 @@ func clearSessionCookie(w http.ResponseWriter, secure bool) {
 	})
 }
 
-// isSecureRequest reports whether the request arrived over TLS. The
-// X-Forwarded-Proto header is spoofable by any client, so it is honored ONLY
-// when the operator has explicitly declared a trusted TLS-terminating proxy via
-// the trustForwardedProtoEnv flag. Otherwise the Secure cookie flag is derived
-// solely from r.TLS, so a direct attacker cannot strip Secure by forging the
-// header (nor set it on plain HTTP to make the cookie unusable).
+// isSecureRequest reports whether the session cookie should carry the Secure
+// attribute. It is true when the request reached us over TLS directly (r.TLS)
+// OR when a fronting reverse proxy reports the browser leg was HTTPS via
+// X-Forwarded-Proto=https.
+//
+// The panel itself only ever serves plain HTTP and is meant to run behind a
+// TLS-terminating proxy (Caddy/nginx auto-HTTPS), so without honoring the
+// forwarded header the cookie would silently lose Secure in the common
+// deployment — a novice fronting the panel with auto-HTTPS would get a
+// non-Secure session cookie exposed to a network MITM on any accidental
+// plain-HTTP request. Honoring the header is safe-by-default: it can only ADD
+// Secure, never strip it (r.TLS is checked first and cannot be turned off by a
+// header). The worst a client spoofing X-Forwarded-Proto=https over plain HTTP
+// can do is make its OWN cookie Secure and therefore unusable over that
+// connection — it cannot downgrade anyone or read another session. Local
+// plain-HTTP dev (no proxy, no header) still gets a non-Secure cookie so it
+// keeps working.
 func isSecureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return trustForwardedProto() && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-}
-
-// trustForwardedProto reports whether the operator has opted into honoring the
-// X-Forwarded-Proto header from a trusted reverse proxy. It is a server-side,
-// non-spoofable signal (a process environment variable), not a request header.
-func trustForwardedProto() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(trustForwardedProtoEnv))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
 // securityHeaders sets conservative headers for every response. The panel is

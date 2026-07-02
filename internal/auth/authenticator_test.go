@@ -113,6 +113,42 @@ func TestAuthenticateLocksAfterMaxAttempts(t *testing.T) {
 	require.NotNil(t, rec.LockedUntil)
 }
 
+// TestConcurrentWrongAttemptsStillLock guards the brute-force lockout against the
+// TOCTOU race the mutex fixes: many concurrent wrong-password attempts must not
+// bypass the counter. Without serialization, all N goroutines read the same
+// pre-failure counter and last-write-wins the same value, so the account never
+// locks and an attacker gets unlimited parallel guesses. With it, the counter is
+// monotonic and the account locks at MaxAttempts. Run with -race to catch a
+// regression that drops the serialization.
+func TestConcurrentWrongAttemptsStillLock(t *testing.T) {
+	policy := LockoutPolicy{MaxAttempts: 3, Window: 15 * time.Minute, LockFor: 10 * time.Minute}
+	a, st, _ := newAuthWithClock(t, policy, "right")
+	ctx := context.Background()
+
+	const attempts = 25
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = a.Authenticate(ctx, "wrong")
+		}()
+	}
+	wg.Wait()
+
+	rec, err := st.GetAuth(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, rec.LockedUntil, "concurrent wrong attempts must still trip the lockout")
+	// Once locked, further attempts hard-stop before incrementing, so the counter
+	// settles at exactly MaxAttempts rather than racing past or under it.
+	require.Equal(t, policy.MaxAttempts, rec.FailedAttempts)
+
+	// Even the correct password is refused while locked — the guesses did not slip
+	// through the race.
+	_, err = a.Authenticate(ctx, "right")
+	require.Equal(t, core.CodeLocked, core.CodeOf(err))
+}
+
 func TestAuthenticateUnlocksAfterLockFor(t *testing.T) {
 	policy := LockoutPolicy{MaxAttempts: 2, Window: 15 * time.Minute, LockFor: 10 * time.Minute}
 	a, _, clk := newAuthWithClock(t, policy, "right")
