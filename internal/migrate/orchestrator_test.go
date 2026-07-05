@@ -39,6 +39,7 @@ type fakeEngine struct {
 	globalsErr        error
 	globalsRestoreErr error
 	restoreErr        error
+	readGrantErr      error
 	rowCountErr       error
 	// rowCounts maps "<conn-tag>:<db>" -> counts so the source and target can be
 	// distinguished. connTag is "src" for non-local, "tgt" for local.
@@ -53,6 +54,7 @@ type fakeEngine struct {
 	// recorded calls for assertions.
 	dumps          []string // databases dumped
 	restores       []string // target databases restored into
+	readGrants     []string // databases granted to the panel read-only role
 	created        []string
 	dropped        []string
 	globalsDump    int
@@ -145,6 +147,13 @@ func (f *fakeEngine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targe
 	f.restores = append(f.restores, targetDatabase)
 	f.mu.Unlock()
 	return f.restoreErr
+}
+
+func (f *fakeEngine) GrantPanelReadAccess(ctx context.Context, conn ConnInfo, database string) error {
+	f.mu.Lock()
+	f.readGrants = append(f.readGrants, database)
+	f.mu.Unlock()
+	return f.readGrantErr
 }
 
 func (f *fakeEngine) RowCounts(ctx context.Context, conn ConnInfo, database string) (map[string]int64, error) {
@@ -290,6 +299,7 @@ func TestDirect_single_happyPath(t *testing.T) {
 	require.Nil(t, rec.failed)
 	require.Equal(t, []string{"appdb"}, eng.dumps)
 	require.Equal(t, []string{"appdb2"}, eng.restores)
+	require.Equal(t, []string{"appdb2"}, eng.readGrants)
 	require.Equal(t, []Phase{PhaseValidating, PhaseDumping, PhaseRestoring, PhaseVerifying}, rec.phases())
 	require.Equal(t, map[string]int64{"public.users": 3}, rec.srcCounts)
 }
@@ -443,6 +453,7 @@ func TestDirect_cluster_happyPath(t *testing.T) {
 	require.Equal(t, []string{"appdb", "analytics"}, eng.dumps)
 	// Per-db restores all target the maintenance db with --create.
 	require.Equal(t, []string{"postgres", "postgres"}, eng.restores)
+	require.Equal(t, []string{"appdb", "analytics"}, eng.readGrants)
 	// Merged counts are namespaced by database.
 	require.Equal(t, int64(1), rec.srcCounts["appdb.public.a"])
 	require.Equal(t, int64(2), rec.tgtCounts["analytics.public.b"])
@@ -663,6 +674,7 @@ func TestImportFromSession_happyPath(t *testing.T) {
 	require.Equal(t, map[string]int64{"public.users": 4}, sess.TargetRowCounts)
 	require.Equal(t, []string{"appdb"}, eng.created, "fresh db must be created when absent")
 	require.Equal(t, []string{"appdb"}, eng.restores)
+	require.Equal(t, []string{"appdb"}, eng.readGrants)
 	require.True(t, rec.succeeded)
 	require.Contains(t, rec.phases(), PhaseDownloading)
 }

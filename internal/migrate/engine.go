@@ -211,6 +211,9 @@ type PgEngine interface {
 	RestoreGlobals(ctx context.Context, conn ConnInfo, path string) error
 	// Restore runs pg_restore of dumpPath into targetDatabase.
 	Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDatabase string, opts RestoreOpts) error
+	// GrantPanelReadAccess grants indiepg's internal read-only role read access to
+	// restored user schemas so the Data explorer can browse imported databases.
+	GrantPanelReadAccess(ctx context.Context, conn ConnInfo, database string) error
 	// RowCounts returns a "schema.table" -> count map for every user BASE TABLE
 	// in the database. The flattened key is convenient for display/storage but is
 	// AMBIGUOUS when a schema or table name contains a dot (schema "a"/table "b.c"
@@ -593,6 +596,47 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 		e.log.Warn("pg_restore completed with warnings",
 			"database", targetDatabase, "stderr", stderr)
 		return nil
+	}
+	return nil
+}
+
+// panelReadOnlyRole mirrors pg.ReadOnlyRole without importing internal/pg into
+// migrate. The migration engine runs below the panel manager layer, but restored
+// databases still need grants for the panel's hardened read path.
+const panelReadOnlyRole = "indiepg_readonly"
+
+// GrantPanelReadAccess makes an imported database browseable by the panel's
+// read-only role. It grants only CONNECT/USAGE/SELECT across non-system schemas;
+// no write, ownership, or role membership is granted.
+func (e *engine) GrantPanelReadAccess(ctx context.Context, conn ConnInfo, database string) error {
+	if err := core.ValidateIdentifier(database, "database"); err != nil {
+		return err
+	}
+	if err := core.ValidateIdentifier(panelReadOnlyRole, "role"); err != nil {
+		return err
+	}
+
+	db := core.QuoteIdent(database)
+	role := core.QuoteIdent(panelReadOnlyRole)
+	sql := fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s;
+DO $$
+DECLARE
+  s name;
+BEGIN
+  FOR s IN
+    SELECT nspname
+    FROM pg_catalog.pg_namespace
+    WHERE nspname <> 'information_schema'
+      AND nspname NOT LIKE 'pg_%%'
+      AND nspname NOT LIKE 'pg_toast%%'
+  LOOP
+    EXECUTE format('GRANT USAGE ON SCHEMA %%I TO %s', s);
+    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %%I TO %s', s);
+    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %%I TO %s', s);
+  END LOOP;
+END $$;`, db, role, role, role, role)
+	if _, err := e.psql(ctx, conn, database, sql); err != nil {
+		return core.ExecError("granting panel read access on %s failed", db).Wrap(err)
 	}
 	return nil
 }

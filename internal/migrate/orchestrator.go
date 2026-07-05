@@ -180,6 +180,9 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 		}
 		return o.fail(ctx, rec, err)
 	}
+	if err := o.engine.GrantPanelReadAccess(ctx, job.Target, job.TargetDatabase); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	_ = rec.Progress(ctx, 1, 1, info.SizeBytes)
 
 	// --- verifying -------------------------------------------------------
@@ -299,6 +302,9 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 				o.preserveWorkDir = true
 				return o.fail(ctx, rec, core.ExecError("restore of %q failed after the original was dropped; dump preserved at %s for manual recovery", db.Name, dumpPath).Wrap(err))
 			}
+			return o.fail(ctx, rec, err)
+		}
+		if err := o.engine.GrantPanelReadAccess(ctx, job.Target, db.Name); err != nil {
 			return o.fail(ctx, rec, err)
 		}
 
@@ -525,6 +531,9 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 		}
 	}
 	if err := o.engine.Restore(ctx, tgt, dumpPath, targetDB, RestoreOpts{NoOwner: true}); err != nil {
+		return o.failSession(ctx, sess, rec, err)
+	}
+	if err := o.engine.GrantPanelReadAccess(ctx, tgt, targetDB); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
 	_ = rec.Progress(ctx, 1, 1, int64(len(data)))

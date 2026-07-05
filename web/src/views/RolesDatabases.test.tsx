@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, within, waitFor } from "@testing-library/react";
 import { RolesDatabases } from "./RolesDatabases";
 import { api } from "@/api/client";
 import type { DatabaseInfo, RoleInfo } from "@/api/types";
@@ -59,6 +59,7 @@ describe("RolesDatabases", () => {
     // The login user can rotate its password and be deleted.
     const appRow = screen.getByText("app").closest("tr")!;
     expect(within(appRow).getByRole("button", { name: /rotate password/i })).toBeInTheDocument();
+    expect(within(appRow).getByRole("button", { name: /configure access/i })).toBeInTheDocument();
     expect(within(appRow).getByRole("button", { name: /delete/i })).toBeInTheDocument();
   });
 
@@ -136,5 +137,32 @@ describe("RolesDatabases", () => {
     // Only the explicit acknowledgement dismisses it.
     fireEvent.click(within(secrets).getByRole("button", { name: /saved them/i }));
     expect(screen.queryByText("Save these now")).toBeNull();
+  });
+
+  it("configures database access for a role", async () => {
+    const grantSpy = vi
+      .spyOn(api, "grant")
+      .mockResolvedValue({ ok: true, message: "granted" });
+    stub({ dbs: [db("myapp", { owner: "owner" })], roles: [role("app")] });
+    render(<RolesDatabases />);
+
+    const row = (await screen.findByText("app")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /configure access/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Configure access for app")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("Schema")).toHaveValue("public");
+    expect(within(dialog).getByText(/existing tables and sequences/i)).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /grant access/i }));
+
+    await waitFor(() => {
+      expect(grantSpy).toHaveBeenCalledWith({
+        level: "readonly",
+        role: "app",
+        database: "myapp",
+        schema: "public",
+      });
+    });
   });
 });

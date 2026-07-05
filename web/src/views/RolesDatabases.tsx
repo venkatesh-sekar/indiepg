@@ -25,11 +25,13 @@ import {
   Field,
   FieldDescription,
   FieldError,
+  FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -43,6 +45,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { CredentialResult, DatabaseInfo, RoleInfo } from "@/api/types";
+import type { AccessLevel } from "@/api/types";
 
 type CreateFlow =
   | { kind: "none" }
@@ -66,6 +69,7 @@ export function RolesDatabases() {
   const [secrets, setSecrets] = useState<CredentialResult | null>(null);
   const [rotateTarget, setRotateTarget] = useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = useState(false);
+  const [accessTarget, setAccessTarget] = useState<RoleInfo | null>(null);
 
   const reloadAll = () => {
     roles.reload();
@@ -237,6 +241,15 @@ export function RolesDatabases() {
                       ) : null}
                       {!role.is_superuser ? (
                         <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setAccessTarget(role)}
+                        >
+                          Configure access
+                        </Button>
+                      ) : null}
+                      {!role.is_superuser ? (
+                        <Button
                           variant="destructive"
                           size="sm"
                           disabled={dropBusy}
@@ -273,6 +286,17 @@ export function RolesDatabases() {
           roles={roles.data ?? []}
           onClose={() => setFlow({ kind: "none" })}
           onCreated={() => onCreated("Created database.")}
+        />
+      ) : null}
+      {accessTarget ? (
+        <ConfigureAccessModal
+          role={accessTarget}
+          databases={dbs.data ?? []}
+          onClose={() => setAccessTarget(null)}
+          onChanged={() => {
+            roles.reload();
+            toast.success(`Updated access for ${accessTarget.name}.`);
+          }}
         />
       ) : null}
       {flow.kind === "new-app" ? (
@@ -325,6 +349,19 @@ export function RolesDatabases() {
   );
 }
 
+const accessLevels: Array<{ value: Extract<AccessLevel, "readonly" | "readwrite">; label: string; help: string }> = [
+  {
+    value: "readonly",
+    label: "Read-only",
+    help: "Can connect and read tables/sequences in the schema.",
+  },
+  {
+    value: "readwrite",
+    label: "Read/write",
+    help: "Can read plus insert, update and delete rows in the schema.",
+  },
+];
+
 // --- Modals ----------------------------------------------------------------
 
 function ModalFooter({
@@ -354,6 +391,152 @@ function ModalFooter({
         )}
       </Button>
     </>
+  );
+}
+
+function ConfigureAccessModal({
+  role,
+  databases,
+  onClose,
+  onChanged,
+}: {
+  role: RoleInfo;
+  databases: DatabaseInfo[];
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [database, setDatabase] = useState(databases[0]?.name ?? "");
+  const [schema, setSchema] = useState("public");
+  const [level, setLevel] = useState<Extract<AccessLevel, "readonly" | "readwrite">>("readonly");
+  const [busyAction, setBusyAction] = useState<"grant" | "revoke" | null>(null);
+  const { error, capture, clear } = useCreateError();
+
+  const submit = async (action: "grant" | "revoke") => {
+    setBusyAction(action);
+    clear();
+    try {
+      const req = {
+        level,
+        role: role.name,
+        database,
+        schema: schema.trim() || "public",
+      };
+      if (action === "grant") {
+        await api.grant(req);
+      } else {
+        await api.revoke(req);
+      }
+      onChanged();
+      onClose();
+    } catch (err) {
+      capture(err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const busy = busyAction !== null;
+  const selectedLevel = accessLevels.find((item) => item.value === level);
+
+  return (
+    <Modal
+      open
+      title={`Configure access for ${role.name}`}
+      onClose={busy ? () => {} : onClose}
+      footer={
+        <>
+          <Button type="button" variant="outline" onClick={onClose} disabled={busy}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy || !database}
+            onClick={() => void submit("revoke")}
+          >
+            {busyAction === "revoke" ? (
+              <>
+                <InlineSpinner data-icon="inline-start" />
+                Revoking…
+              </>
+            ) : (
+              "Revoke access"
+            )}
+          </Button>
+          <Button
+            type="button"
+            disabled={busy || !database}
+            onClick={() => void submit("grant")}
+          >
+            {busyAction === "grant" ? (
+              <>
+                <InlineSpinner data-icon="inline-start" />
+                Granting…
+              </>
+            ) : (
+              "Grant access"
+            )}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-muted-foreground">
+        Change what <strong>{role.name}</strong> can do in a database schema. Grants apply to
+        existing tables and sequences, and set defaults for future objects created in that schema.
+      </p>
+      <FieldGroup className="mt-4">
+        {error ? <ErrorNotice error={error} /> : null}
+        <Field>
+          <FieldLabel htmlFor="access-database">Database</FieldLabel>
+          <Select value={database} onValueChange={setDatabase} disabled={databases.length === 0 || busy}>
+            <SelectTrigger
+              id="access-database"
+              className="w-full"
+              aria-describedby={databases.length === 0 ? "access-database-hint" : undefined}
+            >
+              <SelectValue placeholder="Select a database" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                {databases.map((db) => (
+                  <SelectItem key={db.name} value={db.name}>
+                    {db.name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          {databases.length === 0 ? (
+            <FieldDescription id="access-database-hint">No databases — create one first.</FieldDescription>
+          ) : null}
+        </Field>
+        <NameField
+          id="access-schema"
+          label="Schema"
+          value={schema}
+          onChange={setSchema}
+          placeholder="public"
+        />
+        <Field>
+          <FieldLabel htmlFor="access-level">Access level</FieldLabel>
+          <Select value={level} onValueChange={(v) => setLevel(v as typeof level)} disabled={busy}>
+            <SelectTrigger id="access-level" className="w-full" aria-describedby="access-level-hint">
+              <SelectValue placeholder="Select access level" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                {accessLevels.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+          <FieldDescription id="access-level-hint">{selectedLevel?.help}</FieldDescription>
+        </Field>
+      </FieldGroup>
+    </Modal>
   );
 }
 

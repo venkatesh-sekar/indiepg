@@ -320,6 +320,7 @@ func TestImportFromDrop_happyPath(t *testing.T) {
 	require.NoError(t, o.ImportFromDrop(context.Background(), tr, dropSpec("ABCDEF"), rec))
 	require.True(t, rec.succeeded)
 	require.Equal(t, []string{"appdb"}, eng.restores)
+	require.Equal(t, []string{"appdb"}, eng.readGrants)
 	require.Equal(t, map[string]int64{"public.users": 4}, rec.srcCounts)
 	require.Contains(t, rec.phases(), PhaseDownloading)
 	require.Equal(t, []Phase{PhaseValidating, PhaseDownloading, PhaseRestoring, PhaseVerifying}, rec.phases())

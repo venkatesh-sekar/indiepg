@@ -462,6 +462,9 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 		return o.fail(ctx, rec, core.ExecError(
 			"restore of %q failed; the database existed before this import so it was left untouched — clear it (or enable Replace and re-type its name) before retrying from the kept-in-S3 dump", job.TargetDatabase).Wrap(err))
 	}
+	if err := o.engine.GrantPanelReadAccess(ctx, job.Target, job.TargetDatabase); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	_ = rec.Progress(ctx, 1, 1, st.Size())
 
 	// --- verifying -------------------------------------------------------

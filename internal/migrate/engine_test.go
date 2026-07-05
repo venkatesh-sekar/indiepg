@@ -584,6 +584,35 @@ func TestRestore_passwordScrubbedFromFatal(t *testing.T) {
 	require.NotContains(t, err.Error(), "s3cr3t-pass")
 }
 
+func TestGrantPanelReadAccess_grantsOnlyReadPrivileges(t *testing.T) {
+	e, r := newEngine()
+	require.NoError(t, e.GrantPanelReadAccess(context.Background(), localConn(), "appdb"))
+
+	call := r.Calls()[0]
+	require.Equal(t, "psql", call.Name)
+	require.Equal(t, "postgres", call.AsUser)
+	require.Contains(t, call.Args, "-d")
+	require.Contains(t, call.Args, "appdb")
+
+	sql := cArg(call)
+	require.Contains(t, sql, `GRANT CONNECT ON DATABASE "appdb" TO "indiepg_readonly";`)
+	require.Contains(t, sql, "GRANT USAGE ON SCHEMA")
+	require.Contains(t, sql, "GRANT SELECT ON ALL TABLES")
+	require.Contains(t, sql, "GRANT SELECT ON ALL SEQUENCES")
+	require.Contains(t, sql, "pg_catalog.pg_namespace")
+	require.NotContains(t, sql, "INSERT")
+	require.NotContains(t, sql, "UPDATE")
+	require.NotContains(t, sql, "DELETE")
+	require.NotContains(t, sql, "OWNER")
+}
+
+func TestGrantPanelReadAccess_rejectsBadDatabaseName(t *testing.T) {
+	e, _ := newEngine()
+	err := e.GrantPanelReadAccess(context.Background(), localConn(), "bad-name")
+	require.Error(t, err)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+}
+
 // ---- RowCounts ----------------------------------------------------------
 
 func TestRowCounts_parses(t *testing.T) {
