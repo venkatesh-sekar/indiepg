@@ -2,6 +2,12 @@
 // the component tree shallow and the bundle lean.
 
 import { useState, type ComponentProps, type ReactNode } from "react";
+import {
+  AlertCircleIcon,
+  CheckCircle2Icon,
+  InfoIcon,
+  TriangleAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 import { ApiError } from "@/api/client";
 import { Badge as ShadcnBadge } from "@/components/ui/badge";
@@ -95,6 +101,13 @@ const calloutVariant = {
   ok: "success",
 } as const;
 
+const calloutIcon = {
+  info: InfoIcon,
+  warn: TriangleAlertIcon,
+  danger: AlertCircleIcon,
+  ok: CheckCircle2Icon,
+} as const;
+
 export function Callout({
   tone = "info",
   title,
@@ -105,8 +118,10 @@ export function Callout({
   title?: ReactNode;
   children: ReactNode;
 } & ComponentProps<typeof Alert>) {
+  const Icon = calloutIcon[tone];
   return (
     <Alert variant={calloutVariant[tone]} {...props}>
+      <Icon aria-hidden="true" />
       {title ? <AlertTitle>{title}</AlertTitle> : null}
       <AlertDescription>{children}</AlertDescription>
     </Alert>
@@ -164,6 +179,7 @@ export function StaleBanner({ error }: { error: ApiError | Error }) {
   const isApi = error instanceof ApiError;
   return (
     <Alert variant="warning">
+      <TriangleAlertIcon aria-hidden="true" />
       <AlertTitle>Live updates paused</AlertTitle>
       <AlertDescription>
         Showing the last values received — the latest refresh failed: {error.message}
@@ -180,6 +196,7 @@ export function ErrorNotice({ error }: { error: ApiError | Error }) {
   const isApi = error instanceof ApiError;
   return (
     <Alert variant="destructive">
+      <AlertCircleIcon aria-hidden="true" />
       <AlertTitle>
         {isApi ? labelForCode(error.code) : "Something went wrong"}
       </AlertTitle>
