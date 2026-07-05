@@ -37,18 +37,21 @@ beforeEach(() => {
 });
 
 describe("Alerts", () => {
-  it("shows each channel with a configured/not-set-up badge and gates Send test on configuration", async () => {
-    stub({ channels: [channel({ kind: "pushover", enabled: true })] });
+  it("shows saved channels as a compact list and gates Send test on enabled state", async () => {
+    stub({
+      channels: [
+        channel({ kind: "pushover", enabled: true }),
+        channel({ kind: "telegram", enabled: false }),
+      ],
+    });
     render(<Alerts />);
 
-    const pushover = (await screen.findByText("Pushover")).closest("[data-slot=card]")!;
-    expect(within(pushover as HTMLElement).getByText("Configured")).toBeInTheDocument();
-    // Pushover is configured → its Send test is enabled.
+    const pushover = await screen.findByRole("listitem", { name: "Pushover channel" });
+    expect(within(pushover as HTMLElement).getByText("Enabled")).toBeInTheDocument();
     expect(within(pushover as HTMLElement).getByRole("button", { name: "Send test" })).toBeEnabled();
 
-    // Telegram has no config → not set up, Send test disabled.
-    const telegram = screen.getByText("Telegram").closest("[data-slot=card]")!;
-    expect(within(telegram as HTMLElement).getByText("Not set up")).toBeInTheDocument();
+    const telegram = screen.getByRole("listitem", { name: "Telegram channel" });
+    expect(within(telegram as HTMLElement).getByText("Disabled")).toBeInTheDocument();
     expect(within(telegram as HTMLElement).getByRole("button", { name: "Send test" })).toBeDisabled();
   });
 
@@ -57,9 +60,11 @@ describe("Alerts", () => {
     stub({ channels: [] }); // both channels brand-new (not set up)
     render(<Alerts />);
 
-    // Open the Pushover setup modal (new channel, enabled by default).
-    const pushover = (await screen.findByText("Pushover")).closest("[data-slot=card]")!;
-    fireEvent.click(within(pushover as HTMLElement).getByRole("button", { name: "Set up" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Add channel" }), {
+      key: "Enter",
+      code: "Enter",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pushover" }));
 
     const dialog = await screen.findByRole("dialog");
     const save = within(dialog).getByRole("button", { name: "Save channel" });
@@ -183,8 +188,11 @@ describe("Alerts", () => {
     stub();
     render(<Alerts />);
 
-    const telegram = (await screen.findByText("Telegram")).closest("[data-slot=card]")!;
-    fireEvent.click(within(telegram as HTMLElement).getByRole("button", { name: "Set up" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Add channel" }), {
+      key: "Enter",
+      code: "Enter",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Telegram" }));
 
     const dialog = await screen.findByRole("dialog");
     const save = within(dialog).getByRole("button", { name: "Save channel" });
