@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,8 +17,47 @@ import (
 // returned exactly once, here, and never persisted by the panel — the operator
 // must copy it now. Secrets is omitted when an action produces no new secret.
 type credentialResult struct {
-	Result  core.Result       `json:"result"`
-	Secrets map[string]string `json:"secrets,omitempty"`
+	Result         core.Result       `json:"result"`
+	Secrets        map[string]string `json:"secrets,omitempty"`
+	ConnectionURLs map[string]string `json:"connection_urls,omitempty"`
+}
+
+// connectionInfoResponse gives the SPA the non-secret defaults needed to build
+// app connection URLs. The managed Postgres is intentionally loopback-only.
+type connectionInfoResponse struct {
+	Scheme  string `json:"scheme"`
+	Host    string `json:"host"`
+	Port    string `json:"port"`
+	SSLMode string `json:"sslmode"`
+}
+
+const (
+	appConnScheme  = "postgresql"
+	appConnHost    = "127.0.0.1"
+	appConnPort    = "5432"
+	appConnSSLMode = "disable"
+)
+
+func (s *Server) handleGetConnectionInfo(w http.ResponseWriter, r *http.Request) {
+	writeData(w, http.StatusOK, connectionInfoResponse{
+		Scheme:  appConnScheme,
+		Host:    appConnHost,
+		Port:    appConnPort,
+		SSLMode: appConnSSLMode,
+	})
+}
+
+func appConnectionURL(username, password, database string) string {
+	u := url.URL{
+		Scheme: appConnScheme,
+		User:   url.UserPassword(username, password),
+		Host:   appConnHost + ":" + appConnPort,
+		Path:   "/" + database,
+	}
+	q := u.Query()
+	q.Set("sslmode", appConnSSLMode)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // --- query box ---
@@ -192,6 +232,10 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 			rwUser: rwPass,
 			roUser: roPass,
 		},
+		ConnectionURLs: map[string]string{
+			rwUser: appConnectionURL(rwUser, rwPass, req.Database),
+			roUser: appConnectionURL(roUser, roPass, req.Database),
+		},
 	})
 }
 
@@ -339,8 +383,9 @@ func (s *Server) handleCreateReadonlyUser(w http.ResponseWriter, r *http.Request
 	}
 	s.audit(ctx, "create_readonly_user", req.Username, "success", "read-only user created", "")
 	writeData(w, http.StatusOK, credentialResult{
-		Result:  res,
-		Secrets: map[string]string{req.Username: pw},
+		Result:         res,
+		Secrets:        map[string]string{req.Username: pw},
+		ConnectionURLs: map[string]string{req.Username: appConnectionURL(req.Username, pw, req.Database)},
 	})
 }
 

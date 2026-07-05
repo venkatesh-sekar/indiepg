@@ -1,7 +1,8 @@
 // Roles & Databases: list users and databases, with guided create flows and
 // confirmation dialogs. Destructive drops require typing the object name.
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { CopyIcon } from "lucide-react";
 import { ApiError, api } from "@/api/client";
 import { bytes } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
@@ -44,7 +45,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import type { CredentialResult, DatabaseInfo, RoleInfo } from "@/api/types";
+import type { ConnectionInfo, CredentialResult, DatabaseInfo, RoleInfo } from "@/api/types";
 import type { AccessLevel } from "@/api/types";
 
 type CreateFlow =
@@ -62,6 +63,7 @@ type DropTarget =
 export function RolesDatabases() {
   const roles = useAsync<RoleInfo[]>(() => api.listRoles(), []);
   const dbs = useAsync<DatabaseInfo[]>(() => api.listDatabases(), []);
+  const connectionInfo = useAsync<ConnectionInfo>(() => api.getConnectionInfo(), []);
 
   const [flow, setFlow] = useState<CreateFlow>({ kind: "none" });
   const [dropTarget, setDropTarget] = useState<DropTarget>(null);
@@ -133,6 +135,14 @@ export function RolesDatabases() {
         <strong>New app</strong> below to create everything an application needs in one step:
         a database, a read/write user, and a read-only user, each with a strong password.
       </Callout>
+
+      <ConnectionURLCard
+        databases={dbs.data ?? []}
+        roles={roles.data ?? []}
+        connectionInfo={connectionInfo.data ?? null}
+        loading={dbs.loading || roles.loading || connectionInfo.loading}
+        error={connectionInfo.error}
+      />
 
       {/* Databases */}
       <Card
@@ -361,6 +371,144 @@ const accessLevels: Array<{ value: Extract<AccessLevel, "readonly" | "readwrite"
     help: "Can read plus insert, update and delete rows in the schema.",
   },
 ];
+
+function ConnectionURLCard({
+  databases,
+  roles,
+  connectionInfo,
+  loading,
+  error,
+}: {
+  databases: DatabaseInfo[];
+  roles: RoleInfo[];
+  connectionInfo: ConnectionInfo | null;
+  loading: boolean;
+  error?: ApiError | Error | null;
+}) {
+  const loginRoles = useMemo(
+    () => roles.filter((item) => item.can_login && !item.is_superuser),
+    [roles],
+  );
+  const [database, setDatabase] = useState("");
+  const [role, setRole] = useState("");
+  const [password, setPassword] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setDatabase((current) =>
+      current && databases.some((db) => db.name === current) ? current : databases[0]?.name ?? "",
+    );
+  }, [databases]);
+
+  useEffect(() => {
+    setRole((current) =>
+      current && loginRoles.some((item) => item.name === current) ? current : loginRoles[0]?.name ?? "",
+    );
+  }, [loginRoles]);
+
+  const url =
+    connectionInfo && database && role
+      ? buildConnectionURL(connectionInfo, role, password, database)
+      : "";
+
+  const copy = async () => {
+    if (!url) return;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error("Couldn't copy — select the connection URL and copy it manually.");
+    }
+  };
+
+  return (
+    <Card title="Connection URL">
+      {loading ? (
+        <Spinner />
+      ) : error ? (
+        <ErrorNotice error={error} />
+      ) : databases.length === 0 || loginRoles.length === 0 ? (
+        <EmptyState
+          title="No connection URL yet"
+          hint="Create a database and login user first, or use New app to create both."
+        />
+      ) : (
+        <div className="flex flex-col gap-4">
+          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+            <Field>
+              <FieldLabel htmlFor="connection-database">Database</FieldLabel>
+              <Select value={database} onValueChange={setDatabase}>
+                <SelectTrigger id="connection-database" className="w-full">
+                  <SelectValue placeholder="Select a database" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {databases.map((db) => (
+                      <SelectItem key={db.name} value={db.name}>
+                        {db.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="connection-role">User</FieldLabel>
+              <Select value={role} onValueChange={setRole}>
+                <SelectTrigger id="connection-role" className="w-full">
+                  <SelectValue placeholder="Select a user" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {loginRoles.map((item) => (
+                      <SelectItem key={item.name} value={item.name}>
+                        {item.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="connection-password">Password</FieldLabel>
+              <Input
+                id="connection-password"
+                type="password"
+                value={password}
+                placeholder="<password>"
+                autoComplete="current-password"
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </Field>
+            <Button type="button" variant="outline" onClick={copy} disabled={!url}>
+              <CopyIcon data-icon="inline-start" />
+              {copied ? "Copied" : "Copy URL"}
+            </Button>
+          </div>
+          <div className="flex flex-col gap-1">
+            <code className="overflow-x-auto whitespace-nowrap rounded-md border bg-muted px-2.5 py-2 font-mono text-xs">
+              {url}
+            </code>
+            <p className="text-sm text-muted-foreground">
+              Uses loopback Postgres on {connectionInfo?.host}:{connectionInfo?.port}. Paste a
+              one-time password here to copy a complete URL; otherwise the URL keeps a password placeholder.
+            </p>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function buildConnectionURL(info: ConnectionInfo, username: string, password: string, database: string): string {
+  const passwordPart = password ? `:${encodeURIComponent(password)}` : ":<password>";
+  const sslMode = info.sslmode ? `?sslmode=${encodeURIComponent(info.sslmode)}` : "";
+  return `${info.scheme}://${encodeURIComponent(username)}${passwordPart}@${info.host}:${info.port}/${encodeURIComponent(database)}${sslMode}`;
+}
 
 // --- Modals ----------------------------------------------------------------
 
@@ -810,6 +958,7 @@ function NewAppModal({
 
 function SecretsModal({ creds, onClose }: { creds: CredentialResult; onClose: () => void }) {
   const secrets = creds.secrets ?? {};
+  const connectionURLs = creds.connection_urls ?? {};
   return (
     <Modal
       open
@@ -834,6 +983,9 @@ function SecretsModal({ creds, onClose }: { creds: CredentialResult; onClose: ()
       <div className="mt-3.5 flex flex-col gap-3">
         {Object.entries(secrets).map(([key, value]) => (
           <SecretValue key={key} label={prettyKey(key)} value={value} />
+        ))}
+        {Object.entries(connectionURLs).map(([key, value]) => (
+          <SecretValue key={`${key}-connection-url`} label={`${prettyKey(key)} connection URL`} value={value} />
         ))}
       </div>
     </Modal>

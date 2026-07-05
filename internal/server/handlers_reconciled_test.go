@@ -50,6 +50,7 @@ func TestReconciledRoutesRequireAuth(t *testing.T) {
 		{http.MethodPost, "/api/databases"},
 		{http.MethodPost, "/api/databases/new-app"},
 		{http.MethodDelete, "/api/databases/foo"},
+		{http.MethodGet, "/api/connection-info"},
 		{http.MethodGet, "/api/roles"},
 		{http.MethodPost, "/api/roles"},
 		{http.MethodPost, "/api/roles/readonly"},
@@ -81,6 +82,29 @@ func TestReconciledRoutesRequireAuth(t *testing.T) {
 				"route should be registered behind requireAuth (401), got %d", rec.Code)
 		})
 	}
+}
+
+func TestConnectionInfoReturnsLoopbackURLDefaults(t *testing.T) {
+	srv, _ := newTestServer(t)
+	token := login(t, srv, testPassword)
+
+	rec := authedRequest(t, srv, http.MethodGet, "/api/connection-info", token, nil)
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+
+	var env struct {
+		Data connectionInfoResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+	require.Equal(t, appConnScheme, env.Data.Scheme)
+	require.Equal(t, "127.0.0.1", env.Data.Host)
+	require.Equal(t, "5432", env.Data.Port)
+	require.Equal(t, "disable", env.Data.SSLMode)
+	require.NotContains(t, rec.Body.String(), "password")
+}
+
+func TestAppConnectionURLEscapesCredentials(t *testing.T) {
+	got := appConnectionURL("app user", "p@ss/word", "tenant db")
+	require.Equal(t, "postgresql://app%20user:p%40ss%2Fword@127.0.0.1:5432/tenant%20db?sslmode=disable", got)
 }
 
 // TestMigrateSessionsRequiresS3WithoutTarget verifies the ssh-less handshake is

@@ -231,6 +231,13 @@ export interface RoleInfo {
   member_of?: string[];
 }
 
+export interface ConnectionInfo {
+  scheme: string;
+  host: string;
+  port: string;
+  sslmode: string;
+}
+
 export type AccessLevel = "readonly" | "readwrite" | "owner";
 
 export interface CreateRoleRequest {
@@ -260,6 +267,8 @@ export interface CredentialResult {
   result: Result;
   /** Generated passwords / DSNs shown exactly once. */
   secrets?: Record<string, string>;
+  /** Complete connection URLs returned only while the generated password is in memory. */
+  connection_urls?: Record<string, string>;
 }
 
 export interface GrantRequest {

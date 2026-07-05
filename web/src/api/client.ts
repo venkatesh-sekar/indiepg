@@ -13,6 +13,7 @@ import type {
   BackupHistory,
   ChannelConfig,
   ClusterMigrationRequest,
+  ConnectionInfo,
   ConfigResponse,
   TuningStatus,
   CreateDatabaseRequest,
@@ -241,6 +242,9 @@ export const api = {
   },
   listRoles(): Promise<RoleInfo[]> {
     return request<RoleInfo[]>("/roles");
+  },
+  getConnectionInfo(): Promise<ConnectionInfo> {
+    return request<ConnectionInfo>("/connection-info");
   },
   createRole(req: CreateRoleRequest): Promise<CredentialResult> {
     return request<CredentialResult>("/roles", { method: "POST", body: req });

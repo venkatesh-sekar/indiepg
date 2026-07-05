@@ -102,6 +102,7 @@ func (s *Server) buildRouter() http.Handler {
 			pr.Post("/pg/upgrade/rollback", s.handleUpgradeRollback)
 
 			// Roles & grants.
+			pr.Get("/connection-info", s.handleGetConnectionInfo)
 			pr.Get("/roles", s.handleListRoles)
 			pr.Post("/roles", s.handleCreateRole)
 			pr.Post("/roles/readonly", s.handleCreateReadonlyUser)

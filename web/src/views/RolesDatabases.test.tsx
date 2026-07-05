@@ -19,6 +19,12 @@ function role(name: string, over: Partial<RoleInfo> = {}): RoleInfo {
 function stub({ roles = [role("app")], dbs = [db("myapp")] }: { roles?: RoleInfo[]; dbs?: DatabaseInfo[] } = {}) {
   vi.spyOn(api, "listRoles").mockResolvedValue(roles);
   vi.spyOn(api, "listDatabases").mockResolvedValue(dbs);
+  vi.spyOn(api, "getConnectionInfo").mockResolvedValue({
+    scheme: "postgresql",
+    host: "127.0.0.1",
+    port: "5432",
+    sslmode: "disable",
+  });
 }
 
 beforeEach(() => {
@@ -67,10 +73,34 @@ describe("RolesDatabases", () => {
     stub({ roles: [], dbs: [] });
     render(<RolesDatabases />);
 
+    expect(await screen.findByText("No connection URL yet")).toBeInTheDocument();
     expect(await screen.findByText("No databases yet")).toBeInTheDocument();
     expect(screen.getByText("No roles yet")).toBeInTheDocument();
     // The roles empty state points to the next step, not just a bare title.
     expect(screen.getByText(/set up a database and its users/i)).toBeInTheDocument();
+  });
+
+  it("builds and copies a loopback connection URL for the selected database and user", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    stub({ dbs: [db("myapp")], roles: [role("app_user")] });
+    render(<RolesDatabases />);
+
+    expect(
+      await screen.findByText("postgresql://app_user:<password>@127.0.0.1:5432/myapp?sslmode=disable"),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "p@ss/word" } });
+    fireEvent.click(screen.getByRole("button", { name: /copy url/i }));
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        "postgresql://app_user:p%40ss%2Fword@127.0.0.1:5432/myapp?sslmode=disable",
+      );
+    });
   });
 
   it("opens the create-database dialog with an owner select", async () => {
@@ -91,7 +121,7 @@ describe("RolesDatabases", () => {
     render(<RolesDatabases />);
     await screen.findByText("myapp");
 
-    const row = screen.getByText("myapp").closest("tr")!;
+    const row = screen.getAllByText("myapp").find((el) => el.closest("tr"))!.closest("tr")!;
     fireEvent.click(within(row).getByRole("button", { name: /delete/i }));
 
     const dialog = await screen.findByRole("alertdialog");
