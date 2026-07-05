@@ -12,7 +12,6 @@ import { toast } from "sonner";
 import {
   Badge,
   Callout,
-  Card,
   EmptyState,
   ErrorNotice,
   PageHeader,
@@ -23,9 +22,11 @@ import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
-  Card as ChannelCardShell,
+  Card,
   CardAction,
+  CardContent,
   CardDescription,
   CardFooter,
   CardHeader,
@@ -34,11 +35,13 @@ import {
 import {
   Field,
   FieldDescription,
+  FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -149,7 +152,11 @@ export function Alerts() {
       ) : cfg.data ? (
         <>
           {/* Channels */}
-          <Card title="Where alerts go">
+          <Card>
+            <CardHeader>
+              <CardTitle>Where alerts go</CardTitle>
+            </CardHeader>
+            <CardContent>
             <p className="text-muted-foreground">
               Set up at least one channel so you actually hear about problems. Use{" "}
               <strong>Send test</strong> to make sure it reaches your phone before you rely on it.
@@ -172,6 +179,7 @@ export function Alerts() {
                 testing={testBusy === "webhook"}
               />
             </div>
+            </CardContent>
           </Card>
 
           {rulesWontFire ? (
@@ -182,7 +190,11 @@ export function Alerts() {
           ) : null}
 
           {/* Rules */}
-          <Card title="Alert rules">
+          <Card>
+            <CardHeader>
+              <CardTitle>Alert rules</CardTitle>
+            </CardHeader>
+            <CardContent>
             {cfg.data.rules.length === 0 ? (
               <EmptyState
                 title="No rules yet"
@@ -252,6 +264,7 @@ export function Alerts() {
                 </TableBody>
               </Table>
             )}
+            </CardContent>
           </Card>
         </>
       ) : null}
@@ -310,7 +323,7 @@ function ChannelCard({
 }) {
   const configured = Boolean(config?.enabled);
   return (
-    <ChannelCardShell>
+    <Card>
       <CardHeader>
         <CardTitle>{title}</CardTitle>
         <CardDescription>{desc}</CardDescription>
@@ -338,7 +351,7 @@ function ChannelCard({
           )}
         </Button>
       </CardFooter>
-    </ChannelCardShell>
+    </Card>
   );
 }
 
@@ -423,64 +436,66 @@ function ChannelModal({
         </>
       }
     >
-      <form id="channel-form" onSubmit={submit} className="flex flex-col gap-5">
-        {error ? <ErrorNotice error={error} /> : null}
-        {kind === "pushover" ? (
-          <>
-            <Callout tone="info">
-              Find your <strong>user key</strong> on the Pushover dashboard and create an{" "}
-              <strong>application token</strong> for indiepg.
-            </Callout>
-            <Field>
-              <FieldLabel htmlFor="channel-token">Application token</FieldLabel>
-              <Input
-                id="channel-token"
-                type="text"
-                value={token}
-                autoComplete="off"
-                onChange={(e) => setToken(e.target.value)}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="channel-user">User key</FieldLabel>
-              <Input
-                id="channel-user"
-                type="text"
-                value={user}
-                autoComplete="off"
-                onChange={(e) => setUser(e.target.value)}
-              />
-            </Field>
-          </>
-        ) : (
-          <>
-            <Callout tone="info">
-              Paste any incoming-webhook URL — Slack, Discord, n8n, or your own endpoint. We send a
-              small JSON payload describing the alert.
-            </Callout>
-            <Field>
-              <FieldLabel htmlFor="channel-url">Webhook URL</FieldLabel>
-              <Input
-                id="channel-url"
-                type="url"
-                value={url}
-                placeholder="https://hooks.example.com/…"
-                autoComplete="off"
-                onChange={(e) => setUrl(e.target.value)}
-              />
-            </Field>
-          </>
-        )}
-        <Field orientation="horizontal">
-          <Checkbox
-            id="channel-enabled"
-            checked={enabled}
-            onCheckedChange={(c) => setEnabled(c === true)}
-          />
-          <FieldLabel htmlFor="channel-enabled" className="font-normal">
-            Enabled
-          </FieldLabel>
-        </Field>
+      <form id="channel-form" onSubmit={submit}>
+        <FieldGroup className="gap-5">
+          {error ? <ErrorNotice error={error} /> : null}
+          {kind === "pushover" ? (
+            <>
+              <Callout tone="info">
+                Find your <strong>user key</strong> on the Pushover dashboard and create an{" "}
+                <strong>application token</strong> for indiepg.
+              </Callout>
+              <Field>
+                <FieldLabel htmlFor="channel-token">Application token</FieldLabel>
+                <Input
+                  id="channel-token"
+                  type="text"
+                  value={token}
+                  autoComplete="off"
+                  onChange={(e) => setToken(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="channel-user">User key</FieldLabel>
+                <Input
+                  id="channel-user"
+                  type="text"
+                  value={user}
+                  autoComplete="off"
+                  onChange={(e) => setUser(e.target.value)}
+                />
+              </Field>
+            </>
+          ) : (
+            <>
+              <Callout tone="info">
+                Paste any incoming-webhook URL — Slack, Discord, n8n, or your own endpoint. We send a
+                small JSON payload describing the alert.
+              </Callout>
+              <Field>
+                <FieldLabel htmlFor="channel-url">Webhook URL</FieldLabel>
+                <Input
+                  id="channel-url"
+                  type="url"
+                  value={url}
+                  placeholder="https://hooks.example.com/…"
+                  autoComplete="off"
+                  onChange={(e) => setUrl(e.target.value)}
+                />
+              </Field>
+            </>
+          )}
+          <Field orientation="horizontal">
+            <Checkbox
+              id="channel-enabled"
+              checked={enabled}
+              onCheckedChange={(c) => setEnabled(c === true)}
+            />
+            <FieldLabel htmlFor="channel-enabled" className="font-normal">
+              Enabled
+            </FieldLabel>
+          </Field>
+        </FieldGroup>
       </form>
     </Modal>
   );
@@ -560,7 +575,8 @@ function RuleModal({
         </>
       }
     >
-      <form id="rule-form" onSubmit={submit} className="flex flex-col gap-5">
+      <form id="rule-form" onSubmit={submit}>
+        <FieldGroup className="gap-5">
         {error ? <ErrorNotice error={error} /> : null}
         <Field>
           <FieldLabel htmlFor="rule-name">Rule name</FieldLabel>
@@ -573,7 +589,7 @@ function RuleModal({
           />
         </Field>
 
-        <div className="grid gap-4 sm:grid-cols-[2fr_1fr_1fr]">
+        <FieldGroup className="grid gap-4 sm:grid-cols-[2fr_1fr_1fr]">
           <Field>
             <FieldLabel htmlFor="rule-metric" id="rule-metric-label">
               When this metric
@@ -583,29 +599,34 @@ function RuleModal({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {METRIC_OPTIONS.map((m) => (
-                  <SelectItem key={m} value={m}>
-                    {METRIC_LABELS[m]}
-                  </SelectItem>
-                ))}
+                <SelectGroup>
+                  {METRIC_OPTIONS.map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {METRIC_LABELS[m]}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
               </SelectContent>
             </Select>
           </Field>
           <Field>
-            <FieldLabel htmlFor="rule-op" id="rule-op-label">
+            <FieldLabel id="rule-op-label">
               is
             </FieldLabel>
-            <Select value={op} onValueChange={(v) => setOp(v as AlertOp)}>
-              <SelectTrigger id="rule-op" aria-labelledby="rule-op-label" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value=">">above</SelectItem>
-                <SelectItem value=">=">at or above</SelectItem>
-                <SelectItem value="<">below</SelectItem>
-                <SelectItem value="<=">at or below</SelectItem>
-              </SelectContent>
-            </Select>
+            <ToggleGroup
+              type="single"
+              value={op}
+              onValueChange={(v) => v && setOp(v as AlertOp)}
+              variant="outline"
+              size="sm"
+              spacing={0}
+              aria-labelledby="rule-op-label"
+            >
+              <ToggleGroupItem value=">">above</ToggleGroupItem>
+              <ToggleGroupItem value=">=">at or above</ToggleGroupItem>
+              <ToggleGroupItem value="<">below</ToggleGroupItem>
+              <ToggleGroupItem value="<=">at or below</ToggleGroupItem>
+            </ToggleGroup>
           </Field>
           <Field>
             <FieldLabel htmlFor="rule-threshold">value</FieldLabel>
@@ -617,23 +638,26 @@ function RuleModal({
               onChange={(e) => setThreshold(e.target.value)}
             />
           </Field>
-        </div>
+        </FieldGroup>
 
-        <div className="grid gap-4 sm:grid-cols-3">
+        <FieldGroup className="grid gap-4 sm:grid-cols-3">
           <Field>
-            <FieldLabel htmlFor="rule-severity" id="rule-severity-label">
+            <FieldLabel id="rule-severity-label">
               Severity
             </FieldLabel>
-            <Select value={severity} onValueChange={(v) => setSeverity(v as Severity)}>
-              <SelectTrigger id="rule-severity" aria-labelledby="rule-severity-label" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="info">Info</SelectItem>
-                <SelectItem value="warning">Warning</SelectItem>
-                <SelectItem value="critical">Critical</SelectItem>
-              </SelectContent>
-            </Select>
+            <ToggleGroup
+              type="single"
+              value={severity}
+              onValueChange={(v) => v && setSeverity(v as Severity)}
+              variant="outline"
+              size="sm"
+              spacing={0}
+              aria-labelledby="rule-severity-label"
+            >
+              <ToggleGroupItem value="info">Info</ToggleGroupItem>
+              <ToggleGroupItem value="warning">Warning</ToggleGroupItem>
+              <ToggleGroupItem value="critical">Critical</ToggleGroupItem>
+            </ToggleGroup>
           </Field>
           <Field>
             <FieldLabel htmlFor="rule-for">Must hold for (minutes)</FieldLabel>
@@ -663,7 +687,8 @@ function RuleModal({
               Quiet period before repeating the same alert.
             </FieldDescription>
           </Field>
-        </div>
+        </FieldGroup>
+        </FieldGroup>
       </form>
     </Modal>
   );

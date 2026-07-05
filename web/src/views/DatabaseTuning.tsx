@@ -19,7 +19,13 @@ import { useAsync } from "@/lib/hooks";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
-import { Callout, Card, ErrorNotice, Spinner } from "@/components/ui";
+import { Callout, ErrorNotice, Spinner } from "@/components/ui";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Field, FieldDescription, FieldTitle } from "@/components/ui/field";
 import {
   ToggleGroup,
@@ -137,14 +143,19 @@ export function DatabaseTuning() {
   const status = appliedStatus ?? tuning.data;
 
   return (
-    <Card title="Database tuning (host-sized)">
-      {tuning.loading ? (
-        <Spinner label="Loading tuning…" />
-      ) : tuning.error ? (
-        <ErrorNotice error={tuning.error} />
-      ) : status ? (
-        <TuningPanel status={status} onApplied={setAppliedStatus} />
-      ) : null}
+    <Card>
+      <CardHeader>
+        <CardTitle>Database tuning (host-sized)</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {tuning.loading ? (
+          <Spinner label="Loading tuning…" />
+        ) : tuning.error ? (
+          <ErrorNotice error={tuning.error} />
+        ) : status ? (
+          <TuningPanel status={status} onApplied={setAppliedStatus} />
+        ) : null}
+      </CardContent>
     </Card>
   );
 }

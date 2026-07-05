@@ -11,7 +11,6 @@
 // overwrites require typing the database name (or OVERWRITE for a cluster).
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { CheckIcon, ClipboardIcon } from "lucide-react";
 import { ApiError, api } from "@/api/client";
 import { bytes, count, dateTime, duration, ago } from "@/lib/format";
 import { usePolling } from "@/lib/hooks";
@@ -21,7 +20,7 @@ import { toast } from "sonner";
 import {
   Badge,
   Callout,
-  Card,
+  CodeBlock,
   EmptyState,
   ErrorNotice,
   PageHeader,
@@ -29,6 +28,13 @@ import {
   StaleBanner,
 } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
@@ -163,7 +169,7 @@ function SourceFields({
     <FieldSet className="rounded-md border p-4">
       <FieldLegend>Source Postgres</FieldLegend>
       <FieldGroup>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[2fr_1fr]">
+        <FieldGroup className="grid grid-cols-1 gap-4 sm:grid-cols-[2fr_1fr]">
           <Field>
             <FieldLabel htmlFor="src-host">Host</FieldLabel>
             <Input
@@ -184,8 +190,8 @@ function SourceFields({
               onChange={(e) => upd({ port: e.target.value })}
             />
           </Field>
-        </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        </FieldGroup>
+        <FieldGroup className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="src-user">User</FieldLabel>
             <Input
@@ -208,7 +214,7 @@ function SourceFields({
               onChange={(e) => upd({ password: e.target.value })}
             />
           </Field>
-        </div>
+        </FieldGroup>
         {showDatabase ? (
           <Field>
             <FieldLabel htmlFor="src-database">Database to copy</FieldLabel>
@@ -295,12 +301,17 @@ export function SingleDBForm() {
   const overwriteMatches = confirm.trim() === effectiveTarget;
 
   return (
-    <Card title="Pull one database from another server">
+    <Card>
+      <CardHeader>
+        <CardTitle>Pull one database from another server</CardTitle>
+      </CardHeader>
+      <CardContent>
       <p className="text-muted-foreground">
         This server connects to the source Postgres directly and copies one database in. No S3 and
         no second panel needed — just network access to the source.
       </p>
-      <form className="mt-3 flex max-w-xl flex-col gap-5" onSubmit={submit}>
+      <form className="mt-3 max-w-xl" onSubmit={submit}>
+        <FieldGroup className="gap-5">
         {error ? <ErrorNotice error={error} /> : null}
         <SourceFields conn={conn} set={setConn} />
         <Field>
@@ -339,6 +350,7 @@ export function SingleDBForm() {
             "Start migration"
           )}
         </Button>
+        </FieldGroup>
       </form>
 
       <Modal
@@ -395,6 +407,7 @@ export function SingleDBForm() {
           ) : null}
         </Field>
       </Modal>
+      </CardContent>
     </Card>
   );
 }
@@ -464,7 +477,11 @@ function ClusterForm() {
   const overwriteMatches = confirm.trim() === CLUSTER_OVERWRITE_CONFIRM;
 
   return (
-    <Card title="Pull an entire cluster from another server">
+    <Card>
+      <CardHeader>
+        <CardTitle>Pull an entire cluster from another server</CardTitle>
+      </CardHeader>
+      <CardContent>
       <p className="text-muted-foreground">
         Brings over <strong>every database</strong> plus the shared <strong>roles and grants</strong>{" "}
         (globals) from the source. Use this when you&apos;re replacing a whole server.
@@ -473,7 +490,8 @@ function ClusterForm() {
         This is a big operation. With overwrite on, it can drop every matching database on this
         server. Make sure this is the right target.
       </Callout>
-      <form className="mt-3 flex max-w-xl flex-col gap-5" onSubmit={submit}>
+      <form className="mt-3 max-w-xl" onSubmit={submit}>
+        <FieldGroup className="gap-5">
         {error ? <ErrorNotice error={error} /> : null}
         <SourceFields conn={conn} set={setConn} showDatabase={false} />
         <Field>
@@ -510,6 +528,7 @@ function ClusterForm() {
             "Migrate cluster"
           )}
         </Button>
+        </FieldGroup>
       </form>
 
       <Modal
@@ -565,6 +584,7 @@ function ClusterForm() {
           ) : null}
         </Field>
       </Modal>
+      </CardContent>
     </Card>
   );
 }
@@ -609,23 +629,25 @@ export function DirectJobProgress({
   const verification = useVerification(job?.row_counts_src, job?.row_counts_tgt);
 
   return (
-    <Card
-      title="Migration in progress"
-      actions={
-        terminal ? (
-          <div className="flex items-center gap-2">
-            {onRetry && failed ? (
-              <Button type="button" variant="outline" size="sm" onClick={onRetry}>
-                Retry import
+    <Card>
+      <CardHeader>
+        <CardTitle>Migration in progress</CardTitle>
+        {terminal ? (
+          <CardAction>
+            <div className="flex items-center gap-2">
+              {onRetry && failed ? (
+                <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+                  Retry import
+                </Button>
+              ) : null}
+              <Button type="button" variant="outline" size="sm" onClick={onReset}>
+                Start another
               </Button>
-            ) : null}
-            <Button type="button" variant="outline" size="sm" onClick={onReset}>
-              Start another
-            </Button>
-          </div>
-        ) : null
-      }
-    >
+            </div>
+          </CardAction>
+        ) : null}
+      </CardHeader>
+      <CardContent>
       {error && !job ? <ErrorNotice error={error} /> : null}
       {/* Poll failed while a job is on screen — don't leave a frozen spinner
           looking like progress; say the status check stalled. */}
@@ -662,6 +684,7 @@ export function DirectJobProgress({
           ) : null}
         </div>
       )}
+      </CardContent>
     </Card>
   );
 }
@@ -703,7 +726,11 @@ function CompletedView({
 function SessionPanel() {
   const [role, setRole] = useState<"receive" | "send">("receive");
   return (
-    <Card title="Cross-panel migration (no direct connection)">
+    <Card>
+      <CardHeader>
+        <CardTitle>Cross-panel migration (no direct connection)</CardTitle>
+      </CardHeader>
+      <CardContent>
       <p className="text-muted-foreground">
         For moving between two indiepg servers that can&apos;t reach each other&apos;s Postgres but
         share an S3 bucket. The receiving server generates a code; the sending server enters it.
@@ -725,6 +752,7 @@ function SessionPanel() {
           <SessionSend />
         </TabsContent>
       </Tabs>
+      </CardContent>
     </Card>
   );
 }
@@ -783,7 +811,8 @@ function SessionReceive() {
   }
 
   return (
-    <form onSubmit={create} className="mt-3 flex max-w-xl flex-col gap-5">
+    <form onSubmit={create} className="mt-3 max-w-xl">
+      <FieldGroup className="gap-5">
       {error ? <S3OrError error={error} /> : null}
       <Field>
         <FieldLabel htmlFor="receive-database">Database to receive</FieldLabel>
@@ -807,6 +836,7 @@ function SessionReceive() {
           "Generate code"
         )}
       </Button>
+      </FieldGroup>
     </form>
   );
 }
@@ -839,26 +869,28 @@ export function SessionProgress({ code, onReset }: { code: string; onReset: () =
   };
 
   return (
-    <Card
-      title="Migration in progress"
-      actions={
-        terminal ? (
-          <Button type="button" variant="outline" size="sm" onClick={onReset}>
-            Start another
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="text-destructive hover:text-destructive"
-            onClick={() => setCancelOpen(true)}
-          >
-            Cancel
-          </Button>
-        )
-      }
-    >
+    <Card>
+      <CardHeader>
+        <CardTitle>Migration in progress</CardTitle>
+        <CardAction>
+          {terminal ? (
+            <Button type="button" variant="outline" size="sm" onClick={onReset}>
+              Start another
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-destructive hover:text-destructive"
+              onClick={() => setCancelOpen(true)}
+            >
+              Cancel
+            </Button>
+          )}
+        </CardAction>
+      </CardHeader>
+      <CardContent>
       {error && !session ? <S3OrError error={error} /> : null}
       {/* Poll failed while a live session is on screen — surface the stall so a
           frozen stepper can't look like the handshake is still progressing. */}
@@ -970,6 +1002,7 @@ export function SessionProgress({ code, onReset }: { code: string; onReset: () =
       >
         <p>The session and its temporary files will be removed. Nothing on this server changes.</p>
       </Modal>
+      </CardContent>
     </Card>
   );
 }
@@ -1015,7 +1048,8 @@ function SessionSend() {
   }
 
   return (
-    <form className="mt-3 flex max-w-xl flex-col gap-5" onSubmit={start}>
+    <form className="mt-3 max-w-xl" onSubmit={start}>
+      <FieldGroup className="gap-5">
       {error ? <S3OrError error={error} /> : null}
       <Field className="max-w-[200px]">
         <FieldLabel htmlFor="send-code">Session code</FieldLabel>
@@ -1042,6 +1076,7 @@ function SessionSend() {
           "Send database"
         )}
       </Button>
+      </FieldGroup>
     </form>
   );
 }
@@ -1093,7 +1128,11 @@ export function DropoffPanel() {
   return (
     <div className="flex flex-col gap-5">
       <DropoffResumeList onResume={setResumed} />
-      <Card title="Receive a drop from a server you can't reach">
+      <Card>
+        <CardHeader>
+          <CardTitle>Receive a drop from a server you can&apos;t reach</CardTitle>
+        </CardHeader>
+        <CardContent>
         <p className="text-muted-foreground">
           Pulls <strong>one database</strong> off a source this panel can&apos;t connect to — behind a
           NAT or firewall, with no inbound access and no panel installed. The source only needs to
@@ -1107,6 +1146,7 @@ export function DropoffPanel() {
           needs no S3.
         </Callout>
         <DropoffForm onCreated={setCreated} />
+        </CardContent>
       </Card>
     </div>
   );
@@ -1129,35 +1169,52 @@ function DropoffResumeList({ onResume }: { onResume: (s: DropoffSession) => void
   if (error || sessions.length === 0) return null;
 
   return (
-    <Card title="Pending drop-offs">
+    <Card>
+      <CardHeader>
+        <CardTitle>Pending drop-offs</CardTitle>
+      </CardHeader>
+      <CardContent>
       <p className="text-muted-foreground">
         These links are still open. If you minted one, ran the push on the source, then reloaded this
         page, resume it here to import — you don&apos;t need to re-run the push.
       </p>
-      <div className="mt-3 flex flex-col gap-2">
-        {sessions.map((s) => (
-          <div
-            key={s.code}
-            className="flex flex-wrap items-center gap-3 rounded-md border bg-muted/30 p-3"
-          >
-            <DropStatusBadge status={s.status} />
-            <span className="text-sm">
-              into <code>{s.target_database}</code>
-              {s.overwrite ? " (replace)" : ""}
-            </span>
-            <ResumeExpiry expiresAt={s.expires_at} />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="ml-auto"
-              onClick={() => onResume(s)}
-            >
-              {s.status === "importing" ? "View" : "Resume"}
-            </Button>
-          </div>
-        ))}
-      </div>
+      <Table className="mt-3">
+        <TableHeader>
+          <TableRow>
+            <TableHead>Status</TableHead>
+            <TableHead>Target</TableHead>
+            <TableHead>Expires</TableHead>
+            <TableHead className="text-right">Action</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {sessions.map((s) => (
+            <TableRow key={s.code}>
+              <TableCell>
+                <DropStatusBadge status={s.status} />
+              </TableCell>
+              <TableCell>
+                <code>{s.target_database}</code>
+                {s.overwrite ? " (replace)" : ""}
+              </TableCell>
+              <TableCell>
+                <ResumeExpiry expiresAt={s.expires_at} />
+              </TableCell>
+              <TableCell className="text-right">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onResume(s)}
+                >
+                  {s.status === "importing" ? "View" : "Resume"}
+                </Button>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+      </CardContent>
     </Card>
   );
 }
@@ -1230,7 +1287,8 @@ function DropoffForm({ onCreated }: { onCreated: (r: CreateDropoffResult) => voi
   };
 
   return (
-    <form className="mt-3 flex max-w-xl flex-col gap-5" onSubmit={submit}>
+    <form className="mt-3 max-w-xl" onSubmit={submit}>
+      <FieldGroup className="gap-5">
       {error ? <S3OrError error={error} title="Drop-off link needs S3" /> : null}
       <Field>
         <FieldLabel htmlFor="drop-target">Name on this server</FieldLabel>
@@ -1266,6 +1324,7 @@ function DropoffForm({ onCreated }: { onCreated: (r: CreateDropoffResult) => voi
           "Create drop-off link"
         )}
       </Button>
+      </FieldGroup>
 
       <Modal
         open={confirmOpen}
@@ -1523,26 +1582,28 @@ export function DropoffProgress({
   };
 
   return (
-    <Card
-      title="Drop-off link ready"
-      actions={
-        terminal ? (
-          <Button type="button" variant="outline" size="sm" onClick={onReset}>
-            Start another
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="text-destructive hover:text-destructive"
-            onClick={() => setCancelOpen(true)}
-          >
-            Cancel
-          </Button>
-        )
-      }
-    >
+    <Card>
+      <CardHeader>
+        <CardTitle>Drop-off link ready</CardTitle>
+        <CardAction>
+          {terminal ? (
+            <Button type="button" variant="outline" size="sm" onClick={onReset}>
+              Start another
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-destructive hover:text-destructive"
+              onClick={() => setCancelOpen(true)}
+            >
+              Cancel
+            </Button>
+          )}
+        </CardAction>
+      </CardHeader>
+      <CardContent>
       {error && !drop ? <S3OrError error={error} title="Drop-off link needs S3" /> : null}
       {/* Poll failed while a live link is on screen — surface the stall so a
           frozen "waiting" badge can't look like it's still checking. */}
@@ -1657,6 +1718,7 @@ export function DropoffProgress({
           this server changes.
         </p>
       </Modal>
+      </CardContent>
     </Card>
   );
 }
@@ -1773,9 +1835,10 @@ function DropoffCommand({ commands }: { commands: DropoffCommands }) {
       {generated ? (
         <CommandBlock command={command} />
       ) : (
-        <div className="rounded-md border bg-muted/30 p-3 text-sm text-muted-foreground">
-          Enter the source details to generate the copyable command.
-        </div>
+        <EmptyState
+          title="Command not generated yet"
+          hint="Enter the source details to generate the copyable command."
+        />
       )}
     </div>
   );
@@ -1793,7 +1856,7 @@ function DockerDropoffFields({
     <FieldSet className="rounded-md border p-4">
       <FieldLegend>Source container</FieldLegend>
       <FieldGroup>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <FieldGroup className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="drop-source-db-docker">Database to copy</FieldLabel>
             <Input
@@ -1816,8 +1879,8 @@ function DockerDropoffFields({
               onChange={(e) => upd({ container: e.target.value })}
             />
           </Field>
-        </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        </FieldGroup>
+        <FieldGroup className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="drop-source-user-docker">Postgres user</FieldLabel>
             <Input
@@ -1844,7 +1907,7 @@ function DockerDropoffFields({
               command as <code>PGPASSWORD</code>.
             </FieldDescription>
           </Field>
-        </div>
+        </FieldGroup>
       </FieldGroup>
     </FieldSet>
   );
@@ -1862,7 +1925,7 @@ function NativeDropoffFields({
     <FieldSet className="rounded-md border p-4">
       <FieldLegend>Source Postgres</FieldLegend>
       <FieldGroup>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[2fr_1fr]">
+        <FieldGroup className="grid grid-cols-1 gap-4 sm:grid-cols-[2fr_1fr]">
           <Field>
             <FieldLabel htmlFor="drop-source-host">Host</FieldLabel>
             <Input
@@ -1883,8 +1946,8 @@ function NativeDropoffFields({
               onChange={(e) => upd({ port: e.target.value })}
             />
           </Field>
-        </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        </FieldGroup>
+        <FieldGroup className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="drop-source-db-native">Database to copy</FieldLabel>
             <Input
@@ -1907,7 +1970,7 @@ function NativeDropoffFields({
               onChange={(e) => upd({ user: e.target.value })}
             />
           </Field>
-        </div>
+        </FieldGroup>
         <Field>
           <FieldLabel htmlFor="drop-source-password-native">Password</FieldLabel>
           <Input
@@ -1960,33 +2023,7 @@ function shellQuote(value: string): string {
 
 /** A single-command copy block, matching the Extensions "exactly what ran" view. */
 function CommandBlock({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error("Couldn't copy to the clipboard.");
-    }
-  };
-  return (
-    <div className="relative">
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="absolute right-2 top-2 h-7"
-        onClick={copy}
-      >
-        {copied ? <CheckIcon data-icon="inline-start" /> : <ClipboardIcon data-icon="inline-start" />}
-        {copied ? "Copied" : "Copy"}
-      </Button>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 pr-20 text-[13px] leading-relaxed text-foreground">
-        {command}
-      </pre>
-    </div>
-  );
+  return <CodeBlock value={command} wrap />;
 }
 
 /** Numbered "what to do next" guidance shown until the upload lands. */
@@ -2056,7 +2093,11 @@ export function MigrationHistory() {
   const { data, error } = usePolling<MigrationRecord[]>((signal) => api.listMigrations(signal), 5000);
 
   return (
-    <Card title="Recent migrations">
+    <Card>
+      <CardHeader>
+        <CardTitle>Recent migrations</CardTitle>
+      </CardHeader>
+      <CardContent>
       {error && !data ? <ErrorNotice error={error} /> : null}
       {/* Poll failed after the list already loaded — keep it visible but say the
           refresh stalled, rather than silently showing a possibly-stale log. */}
@@ -2096,6 +2137,7 @@ export function MigrationHistory() {
           </TableBody>
         </Table>
       )}
+      </CardContent>
     </Card>
   );
 }

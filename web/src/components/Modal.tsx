@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
 
 interface ModalProps {
@@ -81,7 +82,9 @@ export function Modal({
             scrollbar sits flush, then re-pad (px-4) to restore a 16px gutter on
             both sides. Without the gutter, `overflow-y-auto` also clips overflow-x,
             shaving the 1px ring off any card/section flush against the edge. */}
-        <div className="-mx-4 max-h-[65vh] overflow-y-auto px-4">{children}</div>
+        <ScrollArea className="-mx-4 max-h-[65vh] px-4">
+          {children}
+        </ScrollArea>
         {footer ? <DialogFooter>{footer}</DialogFooter> : null}
       </DialogContent>
     </Dialog>

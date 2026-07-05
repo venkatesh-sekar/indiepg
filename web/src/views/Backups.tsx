@@ -12,17 +12,23 @@ import { toast } from "sonner";
 import {
   Badge,
   Callout,
-  Card,
   EmptyState,
   ErrorNotice,
   PageHeader,
   ResultBadge,
   Spinner,
 } from "@/components/ui";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -38,6 +44,7 @@ import {
   FieldContent,
   FieldDescription,
   FieldError,
+  FieldGroup,
   FieldLabel,
   FieldLegend,
   FieldSet,
@@ -180,35 +187,41 @@ export function Backups() {
                 <ChevronDownIcon data-icon="inline-end" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuItem
-                  onSelect={() => setRunType("full")}
-                  disabled={hasRunningBackup}
-                >
-                  Full backup
-                </DropdownMenuItem>
+                <DropdownMenuGroup>
+                  <DropdownMenuItem
+                    onSelect={() => setRunType("full")}
+                    disabled={hasRunningBackup}
+                  >
+                    Full backup
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
 
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel>Verify backups</DropdownMenuLabel>
-                <DropdownMenuItem onSelect={runRestoreTest} disabled={testBusy}>
-                  {testBusy ? "Testing…" : "Test a restore"}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => setDeepOpen(true)}
-                  disabled={deepBusy}
-                >
-                  {deepBusy ? "Testing…" : "Deep restore test"}
-                </DropdownMenuItem>
+                <DropdownMenuGroup>
+                  <DropdownMenuItem onSelect={runRestoreTest} disabled={testBusy}>
+                    {testBusy ? "Testing…" : "Test a restore"}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => setDeepOpen(true)}
+                    disabled={deepBusy}
+                  >
+                    {deepBusy ? "Testing…" : "Deep restore test"}
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
 
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => setStorageOpen(true)}>
-                  Backup storage…
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  variant="destructive"
-                  onSelect={() => setRestoreOpen(true)}
-                >
-                  Restore…
-                </DropdownMenuItem>
+                <DropdownMenuGroup>
+                  <DropdownMenuItem onSelect={() => setStorageOpen(true)}>
+                    Backup storage…
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onSelect={() => setRestoreOpen(true)}
+                  >
+                    Restore…
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -248,7 +261,11 @@ export function Backups() {
         <ErrorNotice error={history.error} />
       ) : history.data ? (
         <>
-          <Card title="Backup history">
+          <Card>
+            <CardHeader>
+              <CardTitle>Backup history</CardTitle>
+            </CardHeader>
+            <CardContent>
             {history.data.backups.length === 0 ? (
               <EmptyState
                 title="No backups yet"
@@ -257,9 +274,14 @@ export function Backups() {
             ) : (
               <BackupTable backups={history.data.backups} />
             )}
+            </CardContent>
           </Card>
 
-          <Card title="Restore tests">
+          <Card>
+            <CardHeader>
+              <CardTitle>Restore tests</CardTitle>
+            </CardHeader>
+            <CardContent>
             <RestoreTestStatus tests={history.data.restore_tests} />
             {history.data.restore_tests.length === 0 ? (
               <EmptyState
@@ -269,6 +291,7 @@ export function Backups() {
             ) : (
               <RestoreTestTable tests={history.data.restore_tests} />
             )}
+            </CardContent>
           </Card>
         </>
       ) : null}
@@ -873,10 +896,11 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
         take several minutes on a large database). Do this during low traffic.
       </Callout>
 
-      <form id="restore-form" onSubmit={submit} className="mt-4 flex flex-col gap-5">
-        {error ? <ErrorNotice error={error} /> : null}
+      <form id="restore-form" onSubmit={submit} className="mt-4">
+        <FieldGroup className="gap-5">
+          {error ? <ErrorNotice error={error} /> : null}
 
-        <FieldSet>
+          <FieldSet>
           <FieldLegend>What to restore</FieldLegend>
           <RadioGroup value={mode} onValueChange={(v) => setMode(v as "latest" | "pitr")}>
             <Field orientation="horizontal">
@@ -894,10 +918,10 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
               </FieldContent>
             </Field>
           </RadioGroup>
-        </FieldSet>
+          </FieldSet>
 
-        {mode === "pitr" ? (
-          <Field>
+          {mode === "pitr" ? (
+            <Field data-invalid={pitrInFuture || undefined}>
             <FieldLabel htmlFor="restore-pit">Recover to</FieldLabel>
             <Input
               id="restore-pit"
@@ -906,17 +930,17 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
               max={maxPointInTime}
               onChange={(e) => setPointInTime(e.target.value)}
               required
-              aria-invalid={pitrInFuture}
+              aria-invalid={pitrInFuture || undefined}
             />
             <FieldDescription>
               {pitrInFuture
                 ? "That time is in the future — pick a moment at or before now."
                 : "The database will be recovered to exactly this time."}
             </FieldDescription>
-          </Field>
-        ) : null}
+            </Field>
+          ) : null}
 
-        <Field orientation="horizontal">
+          <Field orientation="horizontal">
           <Checkbox
             id="restore-delta"
             checked={delta}
@@ -926,9 +950,9 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
             <FieldLabel htmlFor="restore-delta">Fast restore (only re-copy changed files)</FieldLabel>
             <FieldDescription>Recommended; turn off to fully wipe and rebuild.</FieldDescription>
           </FieldContent>
-        </Field>
+          </Field>
 
-        <Field data-invalid={confirm.length > 0 && !matches}>
+          <Field data-invalid={confirm.length > 0 && !matches}>
           <FieldLabel htmlFor="restore-confirm">
             Type <code>{expected}</code> to confirm this overwrite
           </FieldLabel>
@@ -948,7 +972,8 @@ export function RestoreModal({ onClose, onDone }: { onClose: () => void; onDone:
               Must match <code>{expected}</code> exactly.
             </FieldError>
           ) : null}
-        </Field>
+          </Field>
+        </FieldGroup>
       </form>
     </Modal>
   );

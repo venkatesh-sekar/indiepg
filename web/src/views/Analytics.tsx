@@ -2,6 +2,7 @@
 // best-effort slow-query stats from pg_stat_statements.
 
 import { useEffect, useRef, useState } from "react";
+import { Line, LineChart, YAxis } from "recharts";
 import { api } from "@/api/client";
 import { bytes, count, dateTime, millis, pct, ratioPct } from "@/lib/format";
 import { usePolling } from "@/lib/hooks";
@@ -34,6 +35,12 @@ import {
   ToggleGroup,
   ToggleGroupItem,
 } from "@/components/ui/toggle-group";
+import {
+  ChartContainer,
+  ChartTooltip,
+  ChartTooltipContent,
+  type ChartConfig,
+} from "@/components/ui/chart";
 import type {
   AnalyticsData,
   AnalyticsPoint,
@@ -49,6 +56,13 @@ const RANGES: Array<{ value: AnalyticsRange; label: string }> = [
   { value: "7d", label: "7d" },
   { value: "30d", label: "30d" },
 ];
+
+const sparklineConfig = {
+  value: {
+    label: "Value",
+    color: "var(--chart-1)",
+  },
+} satisfies ChartConfig;
 
 export function Analytics() {
   const [range, setRange] = useState<AnalyticsRange>("24h");
@@ -151,33 +165,38 @@ function Sparkline({ points, unit }: { points: AnalyticsPoint[]; unit: string })
   const values = points.map((p) => p.value);
   const min = Math.min(...values);
   const max = Math.max(...values);
-  const span = max - min || 1;
-  const plotted = points
-    .map((p, i) => {
-      const x = points.length === 1 ? 120 : (i / (points.length - 1)) * 240;
-      const y = 72 - ((p.value - min) / span) * 60;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+  const domainPad = (max - min || 1) * 0.12;
+  const data = points.map((p) => ({
+    ts: p.ts,
+    value: p.value,
+  }));
 
   return (
-    <svg
-      viewBox="0 0 240 80"
-      role="img"
+    <ChartContainer
+      config={sparklineConfig}
+      className="h-24 w-full rounded-md bg-muted/30"
       aria-label={`${unit} trend`}
-      className="h-24 w-full overflow-visible rounded-md bg-muted/30"
-      preserveAspectRatio="none"
     >
-      <line x1="0" x2="240" y1="72" y2="72" className="stroke-border" />
-      <polyline
-        points={plotted}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="3"
-        vectorEffect="non-scaling-stroke"
-        className="text-primary"
-      />
-    </svg>
+      <LineChart accessibilityLayer data={data} margin={{ top: 8, right: 4, bottom: 8, left: 4 }}>
+        <YAxis hide domain={[min - domainPad, max + domainPad]} />
+        <ChartTooltip
+          content={
+            <ChartTooltipContent
+              hideLabel
+              formatter={(value) => formatSeriesValue(Number(value), unit)}
+            />
+          }
+        />
+        <Line
+          type="monotone"
+          dataKey="value"
+          stroke="var(--color-value)"
+          strokeWidth={2}
+          dot={false}
+          isAnimationActive={false}
+        />
+      </LineChart>
+    </ChartContainer>
   );
 }
 

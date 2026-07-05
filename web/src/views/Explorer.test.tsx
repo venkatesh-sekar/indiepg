@@ -158,7 +158,7 @@ describe("Explorer", () => {
     await screen.findByText("u0@x.com");
 
     expect(screen.getByText(/page 1 of 13/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /next page/i }));
+    fireEvent.click(screen.getByRole("link", { name: /next page/i }));
     await waitFor(() =>
       expect(api.tableRows).toHaveBeenLastCalledWith(
         "appdb",
@@ -176,7 +176,7 @@ describe("Explorer", () => {
     await screen.findByText("alice@example.com");
 
     expect(screen.getByText("~2.4M rows")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /next page/i })).toBeDisabled();
+    expect(screen.getByRole("link", { name: /next page/i })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("opens the row detail sheet when a row is clicked", async () => {

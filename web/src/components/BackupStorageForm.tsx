@@ -8,8 +8,15 @@
 import { useState, type FormEvent } from "react";
 import { ApiError, api } from "@/api/client";
 import { toast } from "sonner";
-import { Badge, Callout, Card, ErrorNotice } from "@/components/ui";
+import { Badge, Callout, CodeBlock, ErrorNotice } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
@@ -17,6 +24,7 @@ import {
   Field,
   FieldContent,
   FieldDescription,
+  FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
 import type { ConfigResponse, UpdateConfigRequest } from "@/api/types";
@@ -106,19 +114,19 @@ export function BackupStorageForm({
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-5">
-      <Card
-        title="Backup storage (S3-compatible)"
-        actions={
-          secretIsSet ? (
-            <Badge tone="ok">Credentials saved</Badge>
-          ) : (
-            <Badge tone="warn">Not configured</Badge>
-          )
-        }
-      >
-        {/* CardContent has no vertical rhythm of its own, so space these stacked
-            callouts and field grids explicitly. */}
-        <div className="flex flex-col gap-5">
+      <Card>
+        <CardHeader>
+          <CardTitle>Backup storage (S3-compatible)</CardTitle>
+          <CardAction>
+            {secretIsSet ? (
+              <Badge tone="ok">Credentials saved</Badge>
+            ) : (
+              <Badge tone="warn">Not configured</Badge>
+            )}
+          </CardAction>
+        </CardHeader>
+        <CardContent>
+        <FieldGroup className="gap-5">
         {!hasTarget ? (
           <Callout tone="warn" title="Backups are currently stored on this server">
             With no bucket set, the panel writes backups to{" "}
@@ -147,9 +155,7 @@ export function BackupStorageForm({
             </p>
             <p className="mt-2">{warning}</p>
             {warningDetail ? (
-              <pre className="mt-2 max-h-[180px] overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted px-2.5 py-2 font-mono text-xs leading-normal">
-                {warningDetail}
-              </pre>
+              <CodeBlock value={warningDetail} className="mt-2" wrap />
             ) : null}
             {warningHint ? (
               <div className="mt-1.5 text-[13px] opacity-80">{warningHint}</div>
@@ -162,7 +168,7 @@ export function BackupStorageForm({
           </Callout>
         ) : null}
 
-        <div className="grid gap-5 sm:grid-cols-2">
+        <FieldGroup className="grid gap-5 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="backup-endpoint">Endpoint</FieldLabel>
             <Input
@@ -261,7 +267,7 @@ export function BackupStorageForm({
               (0600, postgres-owned) pgBackRest config file; never shown again after saving.
             </FieldDescription>
           </Field>
-        </div>
+        </FieldGroup>
 
         <Field orientation="horizontal">
           <Checkbox
@@ -279,11 +285,16 @@ export function BackupStorageForm({
             </FieldDescription>
           </FieldContent>
         </Field>
-        </div>
+        </FieldGroup>
+        </CardContent>
       </Card>
 
-      <Card title="Retention &amp; encryption">
-        <div className="grid gap-5 sm:grid-cols-2">
+      <Card>
+        <CardHeader>
+          <CardTitle>Retention &amp; encryption</CardTitle>
+        </CardHeader>
+        <CardContent>
+        <FieldGroup className="grid gap-5 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="backup-retention">Keep backups for (days)</FieldLabel>
             <Input
@@ -323,7 +334,8 @@ export function BackupStorageForm({
               <strong>Keep it safe</strong> — without it, encrypted backups can never be restored.
             </FieldDescription>
           </Field>
-        </div>
+        </FieldGroup>
+        </CardContent>
       </Card>
 
       <div className="flex">

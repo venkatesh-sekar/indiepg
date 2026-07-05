@@ -12,7 +12,6 @@ import { toast } from "sonner";
 import {
   Badge,
   Callout,
-  Card,
   EmptyState,
   ErrorNotice,
   PageHeader,
@@ -20,8 +19,17 @@ import {
   Spinner,
 } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   Field,
   FieldDescription,
@@ -145,14 +153,16 @@ export function RolesDatabases() {
       />
 
       {/* Databases */}
-      <Card
-        title="Databases"
-        actions={
+      <Card>
+        <CardHeader>
+          <CardTitle>Databases</CardTitle>
+          <CardAction>
           <Button variant="outline" size="sm" onClick={() => setFlow({ kind: "database" })}>
             + Create database
           </Button>
-        }
-      >
+          </CardAction>
+        </CardHeader>
+        <CardContent>
         {dbs.loading ? (
           <Spinner />
         ) : dbs.error ? (
@@ -190,12 +200,14 @@ export function RolesDatabases() {
             </TableBody>
           </Table>
         )}
+        </CardContent>
       </Card>
 
       {/* Roles */}
-      <Card
-        title="Users & roles"
-        actions={
+      <Card>
+        <CardHeader>
+          <CardTitle>Users &amp; roles</CardTitle>
+          <CardAction>
           <>
             <Button variant="outline" size="sm" onClick={() => setFlow({ kind: "readonly" })}>
               + Read-only user
@@ -204,8 +216,9 @@ export function RolesDatabases() {
               + Login user
             </Button>
           </>
-        }
-      >
+          </CardAction>
+        </CardHeader>
+        <CardContent>
         {roles.loading ? (
           <Spinner />
         ) : roles.error ? (
@@ -275,6 +288,7 @@ export function RolesDatabases() {
             </TableBody>
           </Table>
         )}
+        </CardContent>
       </Card>
 
       {/* Create flows */}
@@ -426,7 +440,11 @@ function ConnectionURLCard({
   };
 
   return (
-    <Card title="Connection URL">
+    <Card>
+      <CardHeader>
+        <CardTitle>Connection URL</CardTitle>
+      </CardHeader>
+      <CardContent>
       {loading ? (
         <Spinner />
       ) : error ? (
@@ -437,8 +455,8 @@ function ConnectionURLCard({
           hint="Create a database and login user first, or use New app to create both."
         />
       ) : (
-        <div className="flex flex-col gap-4">
-          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+        <FieldGroup className="gap-4">
+          <FieldGroup className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
             <Field>
               <FieldLabel htmlFor="connection-database">Database</FieldLabel>
               <Select value={database} onValueChange={setDatabase}>
@@ -488,18 +506,24 @@ function ConnectionURLCard({
               <CopyIcon data-icon="inline-start" />
               {copied ? "Copied" : "Copy URL"}
             </Button>
-          </div>
+          </FieldGroup>
           <div className="flex flex-col gap-1">
-            <code className="overflow-x-auto whitespace-nowrap rounded-md border bg-muted px-2.5 py-2 font-mono text-xs">
-              {url}
-            </code>
+            <InputGroup>
+              <InputGroupInput
+                readOnly
+                aria-label="Connection URL"
+                className="font-mono text-xs"
+                value={url}
+              />
+            </InputGroup>
             <p className="text-sm text-muted-foreground">
               Uses loopback Postgres on {connectionInfo?.host}:{connectionInfo?.port}. Paste a
               one-time password here to copy a complete URL; otherwise the URL keeps a password placeholder.
             </p>
           </div>
-        </div>
+        </FieldGroup>
       )}
+      </CardContent>
     </Card>
   );
 }
@@ -666,21 +690,24 @@ function ConfigureAccessModal({
           placeholder="public"
         />
         <Field>
-          <FieldLabel htmlFor="access-level">Access level</FieldLabel>
-          <Select value={level} onValueChange={(v) => setLevel(v as typeof level)} disabled={busy}>
-            <SelectTrigger id="access-level" className="w-full" aria-describedby="access-level-hint">
-              <SelectValue placeholder="Select access level" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {accessLevels.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          <FieldLabel id="access-level-label">Access level</FieldLabel>
+          <ToggleGroup
+            type="single"
+            value={level}
+            onValueChange={(v) => v && setLevel(v as typeof level)}
+            variant="outline"
+            size="sm"
+            spacing={0}
+            disabled={busy}
+            aria-labelledby="access-level-label"
+            aria-describedby="access-level-hint"
+          >
+            {accessLevels.map((item) => (
+              <ToggleGroupItem key={item.value} value={item.value}>
+                {item.label}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
           <FieldDescription id="access-level-hint">{selectedLevel?.help}</FieldDescription>
         </Field>
       </FieldGroup>
@@ -795,38 +822,42 @@ function CreateReadonlyModal({
         it up so it can automatically read <em>future</em> tables, so you don&apos;t have to
         re-grant access every time you add one.
       </p>
-      <form id="create-form" onSubmit={submit} className="mt-4 flex flex-col gap-5">
-        {error ? <ErrorNotice error={error} /> : null}
-        <NameField
-          id="ro-user-name"
-          label="User name"
-          value={username}
-          onChange={setUsername}
-          placeholder="readonly_user"
-        />
-        <Field>
-          <FieldLabel htmlFor="ro-database">Database</FieldLabel>
-          <Select value={database} onValueChange={setDatabase} disabled={databases.length === 0}>
-            <SelectTrigger
-              id="ro-database"
-              className="w-full"
-              aria-describedby={databases.length === 0 ? "ro-database-hint" : undefined}
-            >
-              <SelectValue placeholder="Select a database" />
-            </SelectTrigger>
-            <SelectContent>
-              {databases.map((db) => (
-                <SelectItem key={db.name} value={db.name}>
-                  {db.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {databases.length === 0 ? (
-            <FieldDescription id="ro-database-hint">No databases — create one first.</FieldDescription>
-          ) : null}
-        </Field>
-        <NameField id="ro-schema" label="Schema" value={schema} onChange={setSchema} placeholder="public" />
+      <form id="create-form" onSubmit={submit} className="mt-4">
+        <FieldGroup className="gap-5">
+          {error ? <ErrorNotice error={error} /> : null}
+          <NameField
+            id="ro-user-name"
+            label="User name"
+            value={username}
+            onChange={setUsername}
+            placeholder="readonly_user"
+          />
+          <Field>
+            <FieldLabel htmlFor="ro-database">Database</FieldLabel>
+            <Select value={database} onValueChange={setDatabase} disabled={databases.length === 0}>
+              <SelectTrigger
+                id="ro-database"
+                className="w-full"
+                aria-describedby={databases.length === 0 ? "ro-database-hint" : undefined}
+              >
+                <SelectValue placeholder="Select a database" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {databases.map((db) => (
+                    <SelectItem key={db.name} value={db.name}>
+                      {db.name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            {databases.length === 0 ? (
+              <FieldDescription id="ro-database-hint">No databases — create one first.</FieldDescription>
+            ) : null}
+          </Field>
+          <NameField id="ro-schema" label="Schema" value={schema} onChange={setSchema} placeholder="public" />
+        </FieldGroup>
       </form>
     </Modal>
   );
@@ -876,29 +907,33 @@ function CreateDatabaseModal({
         />
       }
     >
-      <form id="create-form" onSubmit={submit} className="flex flex-col gap-5">
-        {error ? <ErrorNotice error={error} /> : null}
-        <NameField id="db-name" label="Database name" value={name} onChange={setName} placeholder="myapp" />
-        <Field>
-          <FieldLabel htmlFor="db-owner">Owner</FieldLabel>
-          <Select value={owner} onValueChange={setOwner} disabled={owners.length === 0}>
-            <SelectTrigger id="db-owner" className="w-full" aria-describedby="db-owner-hint">
-              <SelectValue placeholder="Select an owner" />
-            </SelectTrigger>
-            <SelectContent>
-              {owners.map((r) => (
-                <SelectItem key={r.name} value={r.name}>
-                  {r.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <FieldDescription id="db-owner-hint">
-            {owners.length === 0
-              ? "No suitable roles — create a user first."
-              : "The owner can fully manage this database."}
-          </FieldDescription>
-        </Field>
+      <form id="create-form" onSubmit={submit}>
+        <FieldGroup className="gap-5">
+          {error ? <ErrorNotice error={error} /> : null}
+          <NameField id="db-name" label="Database name" value={name} onChange={setName} placeholder="myapp" />
+          <Field>
+            <FieldLabel htmlFor="db-owner">Owner</FieldLabel>
+            <Select value={owner} onValueChange={setOwner} disabled={owners.length === 0}>
+              <SelectTrigger id="db-owner" className="w-full" aria-describedby="db-owner-hint">
+                <SelectValue placeholder="Select an owner" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {owners.map((r) => (
+                    <SelectItem key={r.name} value={r.name}>
+                      {r.name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <FieldDescription id="db-owner-hint">
+              {owners.length === 0
+                ? "No suitable roles — create a user first."
+                : "The owner can fully manage this database."}
+            </FieldDescription>
+          </Field>
+        </FieldGroup>
       </form>
     </Modal>
   );

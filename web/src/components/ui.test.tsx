@@ -125,22 +125,22 @@ describe("SecretValue", () => {
     const reveal = screen.getByRole("button", { name: "Reveal" });
     expect(reveal).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(reveal);
-    expect(screen.getByText("hunter2")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("hunter2")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Hide" }),
     ).toHaveAttribute("aria-pressed", "true");
 
     // toggles to a Hide affordance.
     fireEvent.click(screen.getByRole("button", { name: "Hide" }));
-    expect(screen.queryByText("hunter2")).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue("hunter2")).not.toBeInTheDocument();
   });
 
-  it("renders reveal/copy as shadcn outline buttons", () => {
+  it("renders reveal/copy as shadcn input-group buttons", () => {
     render(<SecretValue label="DSN" value="postgres://x" />);
     for (const name of ["Reveal", "Copy"]) {
       const btn = screen.getByRole("button", { name });
       expect(btn).toHaveAttribute("data-slot", "button");
-      expect(btn).toHaveAttribute("data-variant", "outline");
+      expect(btn).toHaveAttribute("data-variant", "ghost");
     }
   });
 });

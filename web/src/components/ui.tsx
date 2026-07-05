@@ -6,6 +6,13 @@ import { toast } from "sonner";
 import { ApiError } from "@/api/client";
 import { Badge as ShadcnBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner as ShadcnSpinner } from "@/components/ui/spinner";
 import {
   Alert,
@@ -13,19 +20,19 @@ import {
   AlertTitle,
 } from "@/components/ui/alert";
 import {
-  Card as ShadcnCard,
-  CardAction,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
   Empty,
   EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableRow,
+} from "@/components/ui/table";
+import { cn } from "@/lib/utils";
 
 // --- Badges ----------------------------------------------------------------
 
@@ -76,32 +83,6 @@ export function ResultBadge({ result }: { result: string }) {
     return <Badge tone="danger">{result}</Badge>;
   }
   return <Badge>{result}</Badge>;
-}
-
-// --- Cards -----------------------------------------------------------------
-
-export function Card({
-  title,
-  children,
-  actions,
-  className,
-}: {
-  title?: ReactNode;
-  children: ReactNode;
-  actions?: ReactNode;
-  className?: string;
-}) {
-  return (
-    <ShadcnCard className={className}>
-      {title || actions ? (
-        <CardHeader>
-          {title ? <CardTitle>{title}</CardTitle> : <span />}
-          {actions ? <CardAction>{actions}</CardAction> : null}
-        </CardHeader>
-      ) : null}
-      <CardContent>{children}</CardContent>
-    </ShadcnCard>
-  );
 }
 
 // --- Callouts --------------------------------------------------------------
@@ -264,6 +245,97 @@ export function PageHeader({
   );
 }
 
+// --- Key/value data --------------------------------------------------------
+
+export function KeyValueTable({
+  children,
+  label,
+}: {
+  children: ReactNode;
+  label: string;
+}) {
+  return (
+    <Table aria-label={label}>
+      <TableBody>{children}</TableBody>
+    </Table>
+  );
+}
+
+export function KeyValueRow({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <TableRow>
+      <TableCell className="text-muted-foreground">{label}</TableCell>
+      <TableCell className="text-right font-medium">{children}</TableCell>
+    </TableRow>
+  );
+}
+
+// --- Code/output blocks ----------------------------------------------------
+
+export function CodeBlock({
+  value,
+  copyValue = value,
+  copyLabel = "Copy",
+  copiedLabel = "Copied",
+  className,
+  preClassName,
+  wrap = false,
+}: {
+  value: string;
+  copyValue?: string;
+  copyLabel?: string;
+  copiedLabel?: string;
+  className?: string;
+  preClassName?: string;
+  wrap?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(copyValue);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error("Couldn't copy to the clipboard.");
+    }
+  };
+
+  return (
+    <div className={cn("relative", className)}>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="absolute right-2 top-2 h-7"
+        onClick={copy}
+      >
+        {copied ? copiedLabel : copyLabel}
+      </Button>
+      <ScrollArea className="max-h-64 rounded-md border bg-muted/40">
+        <pre
+          className={cn(
+            "p-3 pr-20 text-[13px] leading-relaxed text-foreground",
+            wrap ? "whitespace-pre-wrap break-all" : "overflow-x-auto",
+            preClassName,
+          )}
+        >
+          {value}
+        </pre>
+      </ScrollArea>
+    </div>
+  );
+}
+
 // --- Secret reveal ---------------------------------------------------------
 
 /**
@@ -298,23 +370,27 @@ export function SecretValue({ label, value }: { label: string; value: string }) 
   return (
     <div className="flex flex-col gap-1">
       <div className="text-sm font-medium">{label}</div>
-      <div className="flex items-center gap-2">
-        <code className="flex-1 overflow-x-auto whitespace-nowrap rounded-md border bg-muted px-2.5 py-2 font-mono text-xs">
-          {revealed ? value : "•".repeat(Math.min(value.length, 24))}
-        </code>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          aria-pressed={revealed}
-          onClick={() => setRevealed((r) => !r)}
-        >
-          {revealed ? "Hide" : "Reveal"}
-        </Button>
-        <Button type="button" variant="outline" size="sm" onClick={copy}>
-          {copied ? "Copied" : "Copy"}
-        </Button>
-      </div>
+      <InputGroup>
+        <InputGroupInput
+          readOnly
+          aria-label={label}
+          className="font-mono text-xs"
+          value={revealed ? value : "•".repeat(Math.min(value.length, 24))}
+        />
+        <InputGroupAddon align="inline-end">
+          <InputGroupButton
+            type="button"
+            variant="ghost"
+            aria-pressed={revealed}
+            onClick={() => setRevealed((r) => !r)}
+          >
+            {revealed ? "Hide" : "Reveal"}
+          </InputGroupButton>
+          <InputGroupButton type="button" variant="ghost" onClick={copy}>
+            {copied ? "Copied" : "Copy"}
+          </InputGroupButton>
+        </InputGroupAddon>
+      </InputGroup>
     </div>
   );
 }

@@ -150,7 +150,7 @@ export function TypedConfirmDialog({
           </AlertDialogDescription>
         </AlertDialogHeader>
         {consequence ? <Callout tone="danger">{consequence}</Callout> : null}
-        <Field>
+        <Field data-invalid={typed.length > 0 && !matches}>
           <FieldLabel htmlFor="typed-confirm-name">
             Type <code>{objectName}</code> to confirm
           </FieldLabel>

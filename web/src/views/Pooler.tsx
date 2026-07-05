@@ -16,12 +16,17 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   Badge,
   Callout,
-  Card,
   EmptyState,
   ErrorNotice,
   Spinner,
 } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Field,
@@ -110,20 +115,25 @@ export function Pooler() {
   const roles = useAsync<RoleInfo[]>(() => api.listRoles(), []);
 
   return (
-    <Card title="Connection pooler (PgBouncer)">
-      {status.loading ? (
-        <Spinner label="Loading pooler status…" />
-      ) : status.error ? (
-        <ErrorNotice error={status.error} />
-      ) : status.data ? (
-        <PoolerPanel
-          status={status.data}
-          roles={roles.data ?? []}
-          rolesLoading={roles.loading}
-          rolesError={roles.error}
-          onChanged={status.reload}
-        />
-      ) : null}
+    <Card>
+      <CardHeader>
+        <CardTitle>Connection pooler (PgBouncer)</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {status.loading ? (
+          <Spinner label="Loading pooler status…" />
+        ) : status.error ? (
+          <ErrorNotice error={status.error} />
+        ) : status.data ? (
+          <PoolerPanel
+            status={status.data}
+            roles={roles.data ?? []}
+            rolesLoading={roles.loading}
+            rolesError={roles.error}
+            onChanged={status.reload}
+          />
+        ) : null}
+      </CardContent>
     </Card>
   );
 }

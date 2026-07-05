@@ -90,7 +90,7 @@ describe("RolesDatabases", () => {
     render(<RolesDatabases />);
 
     expect(
-      await screen.findByText("postgresql://app_user:<password>@127.0.0.1:5432/myapp?sslmode=disable"),
+      await screen.findByDisplayValue("postgresql://app_user:<password>@127.0.0.1:5432/myapp?sslmode=disable"),
     ).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "p@ss/word" } });

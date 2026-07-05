@@ -23,10 +23,13 @@ import {
   Badge,
   Callout,
   ErrorNotice,
+  KeyValueRow,
+  KeyValueTable,
   PageHeader,
   ResultBadge,
   StaleBanner,
 } from "@/components/ui";
+import { Progress } from "@/components/ui/progress";
 import { DashboardUpgradeBanner } from "@/views/Version";
 import type { DashboardData } from "@/api/types";
 
@@ -87,25 +90,25 @@ export function Dashboard() {
             <CardTitle>Postgres</CardTitle>
           </CardHeader>
           <CardContent>
-            <dl className="flex flex-col" aria-label="Postgres details">
-              <Kv label="Status">
+            <KeyValueTable label="Postgres details">
+              <KeyValueRow label="Status">
                 {pg.running ? <Badge tone="ok">Running</Badge> : <Badge tone="danger">Stopped</Badge>}
-              </Kv>
+              </KeyValueRow>
               {pg.version ? (
-                <Kv label="Version">
+                <KeyValueRow label="Version">
                   <span title={pg.version}>{pg.version.split(" ")[0]}</span>
-                </Kv>
+                </KeyValueRow>
               ) : null}
               {/* Connections lives once, in the Server card below, as a tinted
                   saturation gauge alongside CPU/Memory/Disk — keeping it here too
                   was a duplicate with no extra signal. */}
-              <Kv label="Cache hit ratio">{ratioPct(s.cache_hit_ratio)}</Kv>
-              <Kv label="Transactions / sec">{s.tps.toFixed(1)}</Kv>
-              <Kv label="Deadlocks">{count(s.deadlocks)}</Kv>
-              <Kv label="Replication lag">
+              <KeyValueRow label="Cache hit ratio">{ratioPct(s.cache_hit_ratio)}</KeyValueRow>
+              <KeyValueRow label="Transactions / sec">{s.tps.toFixed(1)}</KeyValueRow>
+              <KeyValueRow label="Deadlocks">{count(s.deadlocks)}</KeyValueRow>
+              <KeyValueRow label="Replication lag">
                 {s.replication_lag_seconds > 0 ? `${s.replication_lag_seconds.toFixed(1)}s` : "none"}
-              </Kv>
-            </dl>
+              </KeyValueRow>
+            </KeyValueTable>
           </CardContent>
         </Card>
 
@@ -115,16 +118,16 @@ export function Dashboard() {
           </CardHeader>
           <CardContent>
             {last_backup ? (
-              <dl className="flex flex-col" aria-label="Latest backup details">
-                <Kv label="Result">
+              <KeyValueTable label="Latest backup details">
+                <KeyValueRow label="Result">
                   <ResultBadge result={last_backup.result} />
-                </Kv>
-                <Kv label="Type">{last_backup.backup_type}</Kv>
-                <Kv label="When">{dateTime(last_backup.started_at)}</Kv>
-                <Kv label="Age">{agoSeconds(s.last_backup_age_seconds)}</Kv>
-                <Kv label="Backup size">{bytes(last_backup.size_bytes)}</Kv>
-                <Kv label="Compressed in repo">{bytes(last_backup.repo_bytes)}</Kv>
-              </dl>
+                </KeyValueRow>
+                <KeyValueRow label="Type">{last_backup.backup_type}</KeyValueRow>
+                <KeyValueRow label="When">{dateTime(last_backup.started_at)}</KeyValueRow>
+                <KeyValueRow label="Age">{agoSeconds(s.last_backup_age_seconds)}</KeyValueRow>
+                <KeyValueRow label="Backup size">{bytes(last_backup.size_bytes)}</KeyValueRow>
+                <KeyValueRow label="Compressed in repo">{bytes(last_backup.repo_bytes)}</KeyValueRow>
+              </KeyValueTable>
             ) : (
               <Callout tone="warn">
                 No successful backup yet. Run one from the Backups page to protect your data.
@@ -144,24 +147,28 @@ export function Dashboard() {
             <StatCard
               label="CPU"
               value={pct(s.cpu_percent)}
+              progress={s.cpu_percent}
               sub={`load ${s.load1.toFixed(2)}`}
               tone={s.cpu_percent > 90 ? "danger" : s.cpu_percent > 75 ? "warn" : "neutral"}
             />
             <StatCard
               label="Memory"
               value={pct(memPct)}
+              progress={memPct}
               sub={`${bytes(s.mem_used_bytes)} of ${bytes(s.mem_total_bytes)}`}
               tone={memPct > 90 ? "danger" : memPct > 80 ? "warn" : "neutral"}
             />
             <StatCard
               label="Disk"
               value={pct(diskPct)}
+              progress={diskPct}
               sub={`${bytes(s.disk_used_bytes)} of ${bytes(s.disk_total_bytes)}`}
               tone={diskPct > 90 ? "danger" : diskPct > 80 ? "warn" : "neutral"}
             />
             <StatCard
               label="Connections"
               value={`${count(s.connections)}/${count(s.max_connections)}`}
+              progress={connPct}
               sub={pct(connPct)}
               tone={connPct > 90 ? "danger" : connPct > 75 ? "warn" : "neutral"}
             />
@@ -175,31 +182,23 @@ export function Dashboard() {
   );
 }
 
-/** A labeled key/value row inside a card. */
-function Kv({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex justify-between gap-4 border-b border-dashed py-[7px] last:border-b-0">
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="text-right font-medium">{children}</dd>
-    </div>
-  );
-}
-
 /** A single labeled host metric, tinted when it crosses a threshold. */
 function StatCard({
   label,
   value,
+  progress,
   sub,
   tone = "neutral",
 }: {
   label: string;
   value: ReactNode;
+  progress: number;
   sub?: ReactNode;
   tone?: "neutral" | "warn" | "danger";
 }) {
   return (
-    <Card size="sm" className="gap-1 bg-muted/40">
-      <CardContent className="flex flex-col gap-0.5">
+    <Card size="sm">
+      <CardContent className="flex flex-col gap-2">
         <span className="text-xs uppercase tracking-wide text-muted-foreground">{label}</span>
         <span
           className={cn(
@@ -210,6 +209,7 @@ function StatCard({
         >
           {value}
         </span>
+        <Progress value={Math.min(100, Math.max(0, progress))} />
         {sub ? <span className="text-xs text-muted-foreground">{sub}</span> : null}
       </CardContent>
     </Card>

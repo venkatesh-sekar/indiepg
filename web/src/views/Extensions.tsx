@@ -12,23 +12,38 @@ import { toast } from "sonner";
 import {
   Badge,
   Callout,
-  Card,
+  CodeBlock,
   EmptyState,
   ErrorNotice,
   PageHeader,
   Spinner,
 } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
 import {
   Field,
   FieldDescription,
+  FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
 import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -148,7 +163,11 @@ export function Extensions() {
       </Callout>
 
       {/* Target database selector */}
-      <Card title="Target database">
+      <Card>
+        <CardHeader>
+          <CardTitle>Target database</CardTitle>
+        </CardHeader>
+        <CardContent>
         <Field className="max-w-sm">
           <FieldLabel htmlFor="ext-database">Database</FieldLabel>
           <Select
@@ -160,21 +179,28 @@ export function Extensions() {
               <SelectValue placeholder="Select a database" />
             </SelectTrigger>
             <SelectContent>
-              {databases.map((db) => (
-                <SelectItem key={db.name} value={db.name}>
-                  {db.name}
-                </SelectItem>
-              ))}
+              <SelectGroup>
+                {databases.map((db) => (
+                  <SelectItem key={db.name} value={db.name}>
+                    {db.name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
             </SelectContent>
           </Select>
           <FieldDescription>
             Extensions are listed and managed for this database.
           </FieldDescription>
         </Field>
+        </CardContent>
       </Card>
 
       {/* Installed */}
-      <Card title="Installed">
+      <Card>
+        <CardHeader>
+          <CardTitle>Installed</CardTitle>
+        </CardHeader>
+        <CardContent>
         {exts.loading ? (
           <Spinner />
         ) : exts.error ? (
@@ -240,13 +266,18 @@ export function Extensions() {
             </TableBody>
           </Table>
         )}
+        </CardContent>
       </Card>
 
       {/* Available */}
-      <Card
-        title="Available to add"
-        actions={<AddByName database={database} onInstalled={() => exts.reload()} />}
-      >
+      <Card>
+        <CardHeader>
+          <CardTitle>Available to add</CardTitle>
+          <CardAction>
+            <AddByName database={database} onInstalled={() => exts.reload()} />
+          </CardAction>
+        </CardHeader>
+        <CardContent>
         {exts.loading ? (
           <Spinner />
         ) : exts.error ? (
@@ -298,6 +329,7 @@ export function Extensions() {
             </TableBody>
           </Table>
         )}
+        </CardContent>
       </Card>
 
       {/* Add dialog for Tier 2 / Tier 3 */}
@@ -394,27 +426,37 @@ function AddByName({
   };
 
   return (
-    <form onSubmit={submit} className="flex items-center gap-2">
-      <Input
-        type="text"
-        value={name}
-        placeholder="add by name…"
-        aria-label="Add extension by name"
-        autoComplete="off"
-        spellCheck={false}
-        className="h-8 w-44"
-        onChange={(e) => setName(e.target.value)}
-      />
-      <Button type="submit" variant="outline" size="sm" disabled={busy || !name.trim()}>
-        {busy ? (
-          <>
-            <InlineSpinner data-icon="inline-start" />
-            Adding…
-          </>
-        ) : (
-          "Add"
-        )}
-      </Button>
+    <form onSubmit={submit}>
+      <FieldGroup>
+        <Field>
+          <FieldLabel htmlFor="extension-name" className="sr-only">
+            Add extension by name
+          </FieldLabel>
+          <InputGroup>
+            <InputGroupInput
+              id="extension-name"
+              type="text"
+              value={name}
+              placeholder="add by name…"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <InputGroupAddon align="inline-end">
+              <InputGroupButton type="submit" variant="outline" disabled={busy || !name.trim()}>
+                {busy ? (
+                  <>
+                    <InlineSpinner data-icon="inline-start" />
+                    Adding…
+                  </>
+                ) : (
+                  "Add"
+                )}
+              </InputGroupButton>
+            </InputGroupAddon>
+          </InputGroup>
+        </Field>
+      </FieldGroup>
     </form>
   );
 }
@@ -579,14 +621,16 @@ function AddExtensionDialog({
           )}
           <p className="mt-2 text-[13px] text-muted-foreground">
             Prefer to run these yourself?{" "}
-            <button
+            <Button
               type="button"
-              className="underline underline-offset-2 hover:text-foreground"
+              variant="link"
+              size="sm"
+              className="h-auto px-0 text-[13px]"
               onClick={() => setStage("manual")}
               disabled={busy}
             >
               See the commands and do it manually
-            </button>
+            </Button>
           </p>
           {needsRestart ? (
             <>
@@ -597,7 +641,7 @@ function AddExtensionDialog({
                 restarts. If it doesn&apos;t come back up, the panel automatically rolls
                 the change back — it&apos;s never left down.
               </Callout>
-              <Field className="mt-4">
+              <Field className="mt-4" data-invalid={typed.length > 0 && !confirmOk}>
                 <FieldLabel htmlFor="ext-restart-confirm">
                   Type <code>{ext.name}</code> to confirm the restart
                 </FieldLabel>
@@ -622,38 +666,11 @@ function AddExtensionDialog({
 }
 
 function CommandList({ commands }: { commands: string[] }) {
-  const [copied, setCopied] = useState(false);
-
   if (commands.length === 0) {
     return <p className="mt-3 text-muted-foreground">No commands were recorded.</p>;
   }
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(commands.join("\n"));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error("Couldn't copy to the clipboard.");
-    }
-  };
-
-  return (
-    <div className="relative mt-3">
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        className="absolute right-2 top-2 h-7"
-        onClick={copy}
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
-      <pre className="overflow-x-auto rounded-md border bg-muted/40 p-3 pr-20 text-[13px] leading-relaxed text-foreground">
-        {commands.join("\n")}
-      </pre>
-    </div>
-  );
+  return <CodeBlock value={commands.join("\n")} className="mt-3" />;
 }
 
 // Derives the steps the panel will run for a Tier 2/3 install. Used only for the

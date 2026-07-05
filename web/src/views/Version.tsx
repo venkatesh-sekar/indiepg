@@ -7,10 +7,11 @@
 // While an operation is in flight — or a major upgrade is awaiting finalize —
 // the panel refuses to start a second one (a single global lock, server-side).
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError, api } from "@/api/client";
 import { useAsync, usePolling } from "@/lib/hooks";
 import { bytes } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { Modal } from "@/components/Modal";
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
@@ -18,14 +19,23 @@ import { backupFreshness, RunningDuration } from "@/views/Backups";
 import {
   Badge,
   Callout,
-  Card,
+  CodeBlock,
   EmptyState,
   ErrorNotice,
+  KeyValueRow,
+  KeyValueTable,
   PageHeader,
   Spinner,
   StaleBanner,
 } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
@@ -159,30 +169,26 @@ export function Version() {
 
 function RunningVersionCard({ info }: { info: PGVersionInfo }) {
   return (
-    <Card title="Running version">
-      <dl className="flex flex-col" aria-label="PostgreSQL version">
-        <Row label="Status">
+    <Card>
+      <CardHeader>
+        <CardTitle>Running version</CardTitle>
+      </CardHeader>
+      <CardContent>
+      <KeyValueTable label="PostgreSQL version">
+        <KeyValueRow label="Status">
           {info.running ? (
             <Badge tone="ok">Running</Badge>
           ) : (
             <Badge tone="danger">Stopped</Badge>
           )}
-        </Row>
-        <Row label="Major version">{info.current.major || "—"}</Row>
-        <Row label="Full version">
+        </KeyValueRow>
+        <KeyValueRow label="Major version">{info.current.major || "—"}</KeyValueRow>
+        <KeyValueRow label="Full version">
           <span className="font-mono text-sm">{info.current.full || "—"}</span>
-        </Row>
-      </dl>
+        </KeyValueRow>
+      </KeyValueTable>
+      </CardContent>
     </Card>
-  );
-}
-
-function Row({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex justify-between gap-4 border-b border-dashed py-[7px] last:border-b-0">
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="text-right font-medium">{children}</dd>
-    </div>
   );
 }
 
@@ -197,7 +203,11 @@ function MinorUpdateCard({
 }) {
   const { minor } = info.available;
   return (
-    <Card title="Minor update">
+    <Card>
+      <CardHeader>
+        <CardTitle>Minor update</CardTitle>
+      </CardHeader>
+      <CardContent>
       {minor.available ? (
         <div className="flex flex-col gap-3">
           <p className="text-muted-foreground">
@@ -222,6 +232,7 @@ function MinorUpdateCard({
           hint={`You're on the latest minor release for PostgreSQL ${info.current.major}.`}
         />
       )}
+      </CardContent>
     </Card>
   );
 }
@@ -237,7 +248,11 @@ function MajorUpgradeCard({
 }) {
   const majors = info.available.majors;
   return (
-    <Card title="Major upgrade">
+    <Card>
+      <CardHeader>
+        <CardTitle>Major upgrade</CardTitle>
+      </CardHeader>
+      <CardContent>
       {majors.length === 0 ? (
         <EmptyState
           title="On the latest major"
@@ -262,6 +277,7 @@ function MajorUpgradeCard({
           </div>
         </div>
       )}
+      </CardContent>
     </Card>
   );
 }
@@ -420,14 +436,16 @@ function MajorUpgradeWizard({
   };
 
   return (
-    <Card
-      title={`Upgrade to PostgreSQL ${target}`}
-      actions={
-        <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
-          Cancel
-        </Button>
-      }
-    >
+    <Card>
+      <CardHeader>
+        <CardTitle>Upgrade to PostgreSQL {target}</CardTitle>
+        <CardAction>
+          <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
+            Cancel
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
       <p className="text-muted-foreground">
         Moving from major <strong>{current}</strong> to <strong>{target}</strong>. The panel
         installs PostgreSQL {target} alongside your current version (safe and reversible) and runs
@@ -503,6 +521,7 @@ function MajorUpgradeWizard({
           </div>
         </div>
       ) : null}
+      </CardContent>
     </Card>
   );
 }
@@ -552,17 +571,17 @@ function UpgradePreviewView({ result }: { result: PreflightResult }) {
   return (
     <div className="flex flex-col gap-2">
       <h3 className="text-sm font-semibold text-muted-foreground">What will happen</h3>
-      <dl className="flex flex-col rounded-md border p-3">
-        <Row label="Upgrade">
+      <KeyValueTable label="Major upgrade preview">
+        <KeyValueRow label="Upgrade">
           PostgreSQL {p.from_major} <span aria-hidden="true">→</span> {p.to_major}
-        </Row>
-        <Row label="Disk required">
-          <span className={diskTight ? "text-destructive" : undefined}>
+        </KeyValueRow>
+        <KeyValueRow label="Disk required">
+          <span className={cn(diskTight && "text-destructive")}>
             {bytes(p.disk_required_bytes)}
           </span>
-        </Row>
-        <Row label="Disk free">{bytes(p.disk_free_bytes)}</Row>
-        <Row label="Extensions carried over">
+        </KeyValueRow>
+        <KeyValueRow label="Disk free">{bytes(p.disk_free_bytes)}</KeyValueRow>
+        <KeyValueRow label="Extensions carried over">
           {p.extensions.length > 0 ? (
             <span className="flex flex-wrap justify-end gap-1">
               {p.extensions.map((e) => (
@@ -574,8 +593,8 @@ function UpgradePreviewView({ result }: { result: PreflightResult }) {
           ) : (
             "none"
           )}
-        </Row>
-      </dl>
+        </KeyValueRow>
+      </KeyValueTable>
       <ul className="flex list-disc flex-col gap-1.5 pl-5 text-sm text-muted-foreground">
         <li>
           <strong>Downtime:</strong> your database is offline only while it upgrades — usually a
@@ -610,7 +629,11 @@ const KIND_TITLES: Record<UpgradeOperation["kind"], string> = {
 
 function UpgradeProgress({ op }: { op: UpgradeOperation }) {
   return (
-    <Card title={KIND_TITLES[op.kind] ?? "Upgrade in progress"}>
+    <Card>
+      <CardHeader>
+        <CardTitle>{KIND_TITLES[op.kind] ?? "Upgrade in progress"}</CardTitle>
+      </CardHeader>
+      <CardContent>
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-3">
           <Spinner label={op.phase || "Working…"} />
@@ -624,6 +647,7 @@ function UpgradeProgress({ op }: { op: UpgradeOperation }) {
         </p>
         {(op.log?.length ?? 0) > 0 ? <OpLog log={op.log ?? []} /> : null}
       </div>
+      </CardContent>
     </Card>
   );
 }
@@ -646,20 +670,7 @@ function FailedOpBanner({ op, onDismiss }: { op: UpgradeOperation; onDismiss: ()
 }
 
 function OpLog({ log }: { log: string[] }) {
-  const ref = useRef<HTMLPreElement>(null);
-  // Keep the newest output in view as lines stream in.
-  useEffect(() => {
-    const el = ref.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [log]);
-  return (
-    <pre
-      ref={ref}
-      className="mt-2 max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 text-[13px] leading-relaxed text-foreground"
-    >
-      {log.join("\n")}
-    </pre>
-  );
+  return <CodeBlock value={log.join("\n")} className="mt-2" copyLabel="Copy log" />;
 }
 
 // --- Pending finalization (shared with the dashboard) -----------------------
@@ -804,7 +815,7 @@ function FinalizeDialog({
         PostgreSQL {pending.to_major}. Your pgBackRest backups are unaffected — this only removes
         the instant one-click rollback.
       </Callout>
-      <Field className="mt-4">
+      <Field className="mt-4" data-invalid={typed.length > 0 && !matches}>
         <FieldLabel htmlFor="finalize-confirm">
           Type <code>{expected}</code> (the old major) to confirm
         </FieldLabel>
@@ -896,7 +907,7 @@ function RollbackDialog({
         since then — new rows, edits, deletes — is discarded and cannot be recovered.</strong> If
         your app has been live on the new version, do not roll back without understanding this.
       </Callout>
-      <Field className="mt-4">
+      <Field className="mt-4" data-invalid={typed.length > 0 && !matches}>
         <FieldLabel htmlFor="rollback-confirm">
           Type <code>{expected}</code> (the version you&apos;re abandoning) to confirm you accept
           losing those writes
