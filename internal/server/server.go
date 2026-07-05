@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -254,6 +255,20 @@ func New(opts Options) (*Server, error) {
 // which decides whether it is fatal. The render is deterministic, so an unchanged
 // config is a cheap no-op that does not re-run stanza-create.
 func (s *Server) ensureBackupConfigured(ctx context.Context, cfg config.Config) (bool, error) {
+	prefixChanged, err := ensureNamespacedBackupPrefix(ctx, s.store, &cfg, s.log)
+	if err != nil {
+		return false, err
+	}
+	if prefixChanged {
+		if err := cfg.Validate(); err != nil {
+			return false, err
+		}
+		if err := config.Save(ctx, s.store, cfg); err != nil {
+			return false, err
+		}
+		s.backups.Reconfigure(cfg, backupOwnerFor(ctx, s.store, cfg, s.log))
+	}
+
 	dataDir, err := s.pg.DataDirectory(ctx)
 	if err != nil {
 		return false, core.InternalError("server: discover Postgres data directory for backup config").Wrap(err)
@@ -308,7 +323,31 @@ func (s *Server) ensureBackupConfigured(ctx context.Context, cfg config.Config) 
 		return false, err
 	}
 
-	return cfgChanged || archChanged, nil
+	return prefixChanged || cfgChanged || archChanged, nil
+}
+
+// ensureNamespacedBackupPrefix makes a remote backup target collision-proof when
+// the operator leaves Prefix blank. Blank means "use indiepg's safe default",
+// not "write at bucket root": a root repo makes every fresh install share
+// backup/main and pgBackRest rejects the first stanza-create if that bucket was
+// used by another cluster. Explicit prefixes are preserved for operators who are
+// intentionally separating repos themselves.
+func ensureNamespacedBackupPrefix(ctx context.Context, st *store.Store, cfg *config.Config, log *core.Logger) (bool, error) {
+	if cfg.Backup.Bucket == "" && cfg.Backup.Endpoint == "" {
+		return false, nil
+	}
+	if strings.TrimSpace(cfg.Backup.Prefix) != "" {
+		return false, nil
+	}
+	id, err := identity.Load(ctx, st)
+	if err != nil {
+		return false, core.InternalError("server: namespace remote backup prefix").Wrap(err)
+	}
+	cfg.Backup.Prefix = id.DefaultPrefix("")
+	if log != nil {
+		log.InfoCtx(ctx, "namespaced blank backup prefix by instance id", "prefix", cfg.Backup.Prefix)
+	}
+	return true, nil
 }
 
 // backupOwnerFor builds the single-writer ownership guard for the configured S3

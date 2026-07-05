@@ -60,16 +60,22 @@ func TestBackupFull(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, total, 0, "the backup must write objects into the MinIO bucket")
 
-	// The stanza's backup metadata and at least one archived WAL must be present.
-	backupInfo, err := env.S3.ObjectExists("backup/main/backup.info")
-	require.NoError(t, err)
-	require.True(t, backupInfo, "backup/main/backup.info must exist in the bucket")
+	prefix := panelRepoPrefix(t, env)
 
-	backupSet, err := env.S3.CountObjects("backup/main/")
+	// The stanza's backup metadata and at least one archived WAL must be present.
+	backupInfo, err := env.S3.ObjectExists(prefix + "/backup/main/backup.info")
+	require.NoError(t, err)
+	require.True(t, backupInfo, "%s/backup/main/backup.info must exist in the bucket", prefix)
+
+	rootBackupInfo, err := env.S3.ObjectExists("backup/main/backup.info")
+	require.NoError(t, err)
+	require.False(t, rootBackupInfo, "blank UI prefix must not write pgBackRest metadata at bucket root")
+
+	backupSet, err := env.S3.CountObjects(prefix + "/backup/main/")
 	require.NoError(t, err)
 	require.Greater(t, backupSet, 1, "a full backup set (not just backup.info) must be present")
 
-	archived, err := env.S3.CountObjects("archive/main/")
+	archived, err := env.S3.CountObjects(prefix + "/archive/main/")
 	require.NoError(t, err)
 	require.Greater(t, archived, 0, "WAL must be archived to the repo")
 
@@ -82,4 +88,12 @@ func TestBackupFull(t *testing.T) {
 	require.Equal(t, "full", listed.BackupType)
 	require.NotEmpty(t, listed.Label, "a successful backup should record its pgBackRest label")
 	require.Greater(t, listed.RepoBytes, int64(0), "info enrichment should record a non-zero repo size")
+}
+
+func panelRepoPrefix(t *testing.T, env *harness.Env) string {
+	t.Helper()
+	inst, err := env.Panel.Instance()
+	require.NoError(t, err)
+	require.NotEmpty(t, inst.InstanceID)
+	return "panel/" + inst.InstanceID
 }

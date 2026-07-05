@@ -253,6 +253,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	// Capture the S3 target BEFORE the overlay so we can detect a re-point below.
 	prevBackup := cfg.Backup
 	applyConfigUpdate(&cfg, req)
+	if _, err := ensureNamespacedBackupPrefix(ctx, s.store, &cfg, s.log); err != nil {
+		writeError(w, err)
+		return
+	}
 
 	if err := cfg.Validate(); err != nil {
 		writeError(w, err)

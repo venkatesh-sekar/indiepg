@@ -78,9 +78,10 @@ func TestBackupChain(t *testing.T) {
 	require.Equalf(t, "success", fullRec.Result, "full backup must succeed; error=%q", fullRec.Error)
 	require.Equal(t, "full", fullRec.BackupType)
 
-	countAfterFull, err := env.S3.CountObjects("backup/main")
+	prefix := panelRepoPrefix(t, env)
+	countAfterFull, err := env.S3.CountObjects(prefix + "/backup/main")
 	require.NoError(t, err)
-	require.Greater(t, countAfterFull, 0, "the full backup must write objects under backup/main")
+	require.Greater(t, countAfterFull, 0, "the full backup must write objects under %s/backup/main", prefix)
 
 	// ---- Link 2: INCR (after 500 more rows) ----
 	require.NoError(t, env.PG.Exec(
@@ -94,10 +95,10 @@ func TestBackupChain(t *testing.T) {
 	require.Equalf(t, "success", incrRec.Result, "incr backup must succeed; error=%q", incrRec.Error)
 	require.Equal(t, "incr", incrRec.BackupType)
 
-	countAfterIncr, err := env.S3.CountObjects("backup/main")
+	countAfterIncr, err := env.S3.CountObjects(prefix + "/backup/main")
 	require.NoError(t, err)
 	require.Greaterf(t, countAfterIncr, countAfterFull,
-		"the incr backup must add objects under backup/main (full=%d incr=%d)", countAfterFull, countAfterIncr)
+		"the incr backup must add objects under %s/backup/main (full=%d incr=%d)", prefix, countAfterFull, countAfterIncr)
 
 	// ---- Link 3: DIFF (after 200 more rows) ----
 	require.NoError(t, env.PG.Exec(
@@ -111,10 +112,10 @@ func TestBackupChain(t *testing.T) {
 	require.Equalf(t, "success", diffRec.Result, "diff backup must succeed; error=%q", diffRec.Error)
 	require.Equal(t, "diff", diffRec.BackupType)
 
-	countAfterDiff, err := env.S3.CountObjects("backup/main")
+	countAfterDiff, err := env.S3.CountObjects(prefix + "/backup/main")
 	require.NoError(t, err)
 	require.Greaterf(t, countAfterDiff, countAfterIncr,
-		"the diff backup must add objects under backup/main (incr=%d diff=%d)", countAfterIncr, countAfterDiff)
+		"the diff backup must add objects under %s/backup/main (incr=%d diff=%d)", prefix, countAfterIncr, countAfterDiff)
 
 	// ---- Ground truth: the pgBackRest repo's own chain metadata ----
 	infoJSON, err := env.ExecAsUser("postgres", "pgbackrest", "--stanza=main", "info", "--output=json")

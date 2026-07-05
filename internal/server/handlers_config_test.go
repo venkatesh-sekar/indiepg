@@ -1,11 +1,14 @@
 package server
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/venkatesh-sekar/indiepg/internal/config"
+	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
 
 func strp(s string) *string { return &s }
@@ -87,4 +90,34 @@ func TestApplyConfigUpdateEmptyRequestIsNoop(t *testing.T) {
 	before := cfg
 	applyConfigUpdate(&cfg, updateConfigRequest{})
 	require.Equal(t, before, cfg)
+}
+
+func TestEnsureNamespacedBackupPrefixUsesInstanceDefaultForBlankRemotePrefix(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	require.NoError(t, st.SaveInstance(ctx, store.Instance{InstanceID: "inst-123", Hostname: "box"}))
+
+	cfg := config.Default()
+	cfg.Backup.Bucket = "my-backups"
+	cfg.Backup.Prefix = ""
+
+	changed, err := ensureNamespacedBackupPrefix(ctx, st, &cfg, core.Discard())
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "panel/inst-123", cfg.Backup.Prefix)
+}
+
+func TestEnsureNamespacedBackupPrefixPreservesExplicitPrefix(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	require.NoError(t, st.SaveInstance(ctx, store.Instance{InstanceID: "inst-123", Hostname: "box"}))
+
+	cfg := config.Default()
+	cfg.Backup.Bucket = "my-backups"
+	cfg.Backup.Prefix = "operator/chosen"
+
+	changed, err := ensureNamespacedBackupPrefix(ctx, st, &cfg, core.Discard())
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, "operator/chosen", cfg.Backup.Prefix)
 }
