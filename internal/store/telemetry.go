@@ -60,6 +60,53 @@ func (s *Store) RecentSamples(ctx context.Context, metric string, since time.Tim
 	return out, nil
 }
 
+// AggregateSamples returns compact time buckets for a metric since the given
+// time, oldest first. Bucketing is done in SQLite so a 30-day analytics view can
+// stay small even when the collector samples every few seconds.
+func (s *Store) AggregateSamples(ctx context.Context, metric string, since time.Time, bucket time.Duration) ([]TelemetryPoint, error) {
+	if bucket <= 0 {
+		return nil, core.ValidationError("telemetry bucket must be positive")
+	}
+	bucketSeconds := int64(bucket.Seconds())
+	if bucketSeconds <= 0 {
+		return nil, core.ValidationError("telemetry bucket must be at least one second")
+	}
+	sinceArg := "0000-01-01T00:00:00Z"
+	if !since.IsZero() {
+		sinceArg = since.UTC().Format(time.RFC3339Nano)
+	}
+
+	r, err := s.db.QueryContext(ctx, `
+		SELECT bucket, AVG(value), MIN(value), MAX(value), COUNT(*)
+		FROM (
+			SELECT ((CAST(strftime('%s', ts) AS INTEGER) / ?) * ?) AS bucket, value
+			FROM telemetry_buffer
+			WHERE metric = ? AND ts >= ? AND strftime('%s', ts) IS NOT NULL
+		)
+		GROUP BY bucket
+		ORDER BY bucket ASC`,
+		bucketSeconds, bucketSeconds, metric, sinceArg)
+	if err != nil {
+		return nil, core.InternalError("aggregate telemetry").Wrap(err)
+	}
+	defer r.Close()
+
+	var out []TelemetryPoint
+	for r.Next() {
+		var bucketUnix int64
+		var point TelemetryPoint
+		if err := r.Scan(&bucketUnix, &point.Value, &point.Min, &point.Max, &point.Count); err != nil {
+			return nil, core.InternalError("scan telemetry aggregate").Wrap(err)
+		}
+		point.TS = time.Unix(bucketUnix, 0).UTC()
+		out = append(out, point)
+	}
+	if err := r.Err(); err != nil {
+		return nil, core.InternalError("iterate telemetry aggregate").Wrap(err)
+	}
+	return out, nil
+}
+
 // PruneTelemetry deletes buffered samples older than the cutoff and returns the
 // number of rows removed. Used by the scheduler to bound buffer growth.
 func (s *Store) PruneTelemetry(ctx context.Context, olderThan time.Time) (int64, error) {

@@ -595,3 +595,31 @@ func TestTelemetryBuffer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(3), n)
 }
+
+func TestAggregateSamplesBucketsTelemetry(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	base := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
+	values := []float64{10, 20, 30, 100}
+	for i, v := range values {
+		require.NoError(t, s.InsertSample(ctx, TelemetrySample{
+			TS:     base.Add(time.Duration(i*30) * time.Second),
+			Metric: "host.cpu.percent",
+			Value:  v,
+		}))
+	}
+
+	points, err := s.AggregateSamples(ctx, "host.cpu.percent", base.Add(-time.Minute), time.Minute)
+	require.NoError(t, err)
+	require.Len(t, points, 2)
+	require.Equal(t, base, points[0].TS)
+	require.Equal(t, 15.0, points[0].Value)
+	require.Equal(t, 10.0, points[0].Min)
+	require.Equal(t, 20.0, points[0].Max)
+	require.Equal(t, 2, points[0].Count)
+	require.Equal(t, 65.0, points[1].Value)
+	require.Equal(t, 30.0, points[1].Min)
+	require.Equal(t, 100.0, points[1].Max)
+	require.Equal(t, 2, points[1].Count)
+}

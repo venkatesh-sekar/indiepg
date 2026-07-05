@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -24,6 +25,9 @@ type Collector struct {
 	// would leave that row at the prior success and silence the alert. When wired,
 	// the in-memory outcome wins whenever it is more recent than the newest row.
 	backupOutcome BackupOutcomeSource
+
+	pruneMu   sync.Mutex
+	lastPrune time.Time
 }
 
 // BackupOutcomeSource reports the most recent backup result observed in memory,
@@ -211,5 +215,30 @@ func (c *Collector) buffer(ctx context.Context, snap Snapshot) {
 		if err := c.store.InsertSample(ctx, s); err != nil {
 			c.log.Warn("buffer telemetry sample failed", "metric", s.Metric, "error", err)
 		}
+	}
+	c.pruneTelemetry(ctx)
+}
+
+const (
+	telemetryBufferRetention = 30 * 24 * time.Hour
+	telemetryPruneInterval   = 6 * time.Hour
+)
+
+func (c *Collector) pruneTelemetry(ctx context.Context) {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+
+	now := time.Now()
+	if !c.lastPrune.IsZero() && now.Sub(c.lastPrune) < telemetryPruneInterval {
+		return
+	}
+	n, err := c.store.PruneTelemetry(ctx, now.Add(-telemetryBufferRetention))
+	if err != nil {
+		c.log.Warn("prune telemetry buffer failed", "error", err)
+		return
+	}
+	c.lastPrune = now
+	if n > 0 {
+		c.log.Debug("pruned telemetry buffer", "rows", n)
 	}
 }

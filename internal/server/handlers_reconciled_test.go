@@ -45,6 +45,7 @@ func TestReconciledRoutesRequireAuth(t *testing.T) {
 		method, path string
 	}{
 		{http.MethodGet, "/api/dashboard"},
+		{http.MethodGet, "/api/analytics"},
 		{http.MethodPost, "/api/query"},
 		{http.MethodGet, "/api/databases"},
 		{http.MethodPost, "/api/databases"},

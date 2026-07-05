@@ -64,6 +64,7 @@ func (s *Server) buildRouter() http.Handler {
 
 			// Dashboard (host + Postgres telemetry snapshot).
 			pr.Get("/dashboard", s.handleDashboard)
+			pr.Get("/analytics", s.handleAnalytics)
 
 			// Query box (read-only, guard-enforced).
 			pr.Post("/query", s.handleQuery)

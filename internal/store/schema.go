@@ -102,6 +102,7 @@ var schemaStatements = []string{
 		labels      TEXT    NOT NULL DEFAULT '{}'
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_telemetry_metric_ts ON telemetry_buffer (metric, ts)`,
+	`CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_buffer (ts)`,
 
 	// migrations — the source of truth for this panel's database-migration jobs
 	// (direct-pull single-db/cluster + ssh-less handshake). The S3 session doc is

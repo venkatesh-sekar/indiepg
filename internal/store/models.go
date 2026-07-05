@@ -163,3 +163,14 @@ type TelemetrySample struct {
 	Value  float64   `json:"value"`
 	Labels string    `json:"labels"`
 }
+
+// TelemetryPoint is one compacted bucket of telemetry samples. Value is the
+// average sample value inside the bucket; Min/Max preserve the observed bounds
+// so callers can show spikes without shipping every raw row.
+type TelemetryPoint struct {
+	TS    time.Time `json:"ts"`
+	Value float64   `json:"value"`
+	Min   float64   `json:"min"`
+	Max   float64   `json:"max"`
+	Count int       `json:"count"`
+}

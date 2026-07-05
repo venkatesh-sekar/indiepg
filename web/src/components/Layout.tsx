@@ -8,6 +8,7 @@ import {
   ArrowUpCircle,
   Bell,
   Blocks,
+  ChartNoAxesColumnIncreasing,
   Database,
   LayoutDashboard,
   LogOut,
@@ -43,6 +44,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  { to: "/analytics", label: "Analytics", icon: ChartNoAxesColumnIncreasing },
   { to: "/data", label: "Data", icon: Table2 },
   { to: "/roles", label: "Roles & Databases", icon: Database },
   { to: "/extensions", label: "Extensions", icon: Blocks },

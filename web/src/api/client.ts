@@ -7,6 +7,8 @@
 import type {
   AlertRule,
   AlertsConfig,
+  AnalyticsData,
+  AnalyticsRange,
   ApiErrorBody,
   ApplyTuningRequest,
   AuthStatus,
@@ -209,6 +211,9 @@ export const api = {
   // dashboard --------------------------------------------------------------
   dashboard(signal?: AbortSignal): Promise<DashboardData> {
     return request<DashboardData>("/dashboard", { signal });
+  },
+  analytics(range: AnalyticsRange = "24h", signal?: AbortSignal): Promise<AnalyticsData> {
+    return request<AnalyticsData>(`/analytics?range=${encodeURIComponent(range)}`, { signal });
   },
 
   // query ------------------------------------------------------------------

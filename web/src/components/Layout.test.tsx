@@ -38,6 +38,7 @@ describe("Layout shell", () => {
     renderShell("/");
     for (const label of [
       "Dashboard",
+      "Analytics",
       "Data",
       "Roles & Databases",
       "Backups",

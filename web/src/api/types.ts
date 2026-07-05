@@ -125,6 +125,54 @@ export interface DashboardData {
   health_reasons?: string[];
 }
 
+export type AnalyticsRange = "1h" | "6h" | "24h" | "7d" | "30d";
+
+export interface AnalyticsPoint {
+  ts: string;
+  value: number;
+  min: number;
+  max: number;
+  count: number;
+}
+
+export interface AnalyticsSeries {
+  metric: string;
+  label: string;
+  unit: string;
+  points: AnalyticsPoint[];
+  latest: number;
+  avg: number;
+  min: number;
+  max: number;
+}
+
+export interface AnalyticsSlowQuery {
+  query_id: string;
+  query: string;
+  calls: number;
+  total_ms: number;
+  mean_ms: number;
+  max_ms: number;
+  rows: number;
+  shared_blks_read: number;
+}
+
+export interface AnalyticsSlowQueryBlock {
+  available: boolean;
+  reason?: string;
+  rows: AnalyticsSlowQuery[];
+}
+
+export interface AnalyticsData {
+  range: AnalyticsRange;
+  range_label: string;
+  from: string;
+  to: string;
+  bucket_seconds: number;
+  series: AnalyticsSeries[];
+  slow_queries: AnalyticsSlowQueryBlock;
+}
+
 // ---------------------------------------------------------------------------
 // Query (internal/pg/guard, internal/pg)
 // ---------------------------------------------------------------------------
