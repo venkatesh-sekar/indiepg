@@ -29,7 +29,7 @@ function channel(over: Partial<ChannelConfig> = {}): ChannelConfig {
 }
 
 function stub(cfg: Partial<AlertsConfig> = {}) {
-  vi.spyOn(api, "alerts").mockResolvedValue({ channels: [], rules: [], ...cfg });
+  vi.spyOn(api, "alerts").mockResolvedValue({ channels: [], rules: [], history: [], ...cfg });
 }
 
 beforeEach(() => {
@@ -46,10 +46,10 @@ describe("Alerts", () => {
     // Pushover is configured → its Send test is enabled.
     expect(within(pushover as HTMLElement).getByRole("button", { name: "Send test" })).toBeEnabled();
 
-    // Webhook has no config → not set up, Send test disabled.
-    const webhook = screen.getByText("Webhook").closest("[data-slot=card]")!;
-    expect(within(webhook as HTMLElement).getByText("Not set up")).toBeInTheDocument();
-    expect(within(webhook as HTMLElement).getByRole("button", { name: "Send test" })).toBeDisabled();
+    // Telegram has no config → not set up, Send test disabled.
+    const telegram = screen.getByText("Telegram").closest("[data-slot=card]")!;
+    expect(within(telegram as HTMLElement).getByText("Not set up")).toBeInTheDocument();
+    expect(within(telegram as HTMLElement).getByRole("button", { name: "Send test" })).toBeDisabled();
   });
 
   it("blocks saving a new enabled channel with no credentials, then allows it once filled", async () => {
@@ -147,5 +147,62 @@ describe("Alerts", () => {
     render(<Alerts />);
     fireEvent.click(await screen.findByRole("button", { name: "+ Add rule" }));
     expect(await screen.findByRole("dialog")).toHaveTextContent("Add alert rule");
+  });
+
+  it("renders recent alert history with delivery outcome", async () => {
+    stub({
+      history: [
+        {
+          id: 7,
+          ts: "2026-06-25T12:00:00Z",
+          rule_id: "r1",
+          rule_name: "Disk almost full",
+          state: "firing",
+          severity: "warning",
+          metric: "host.disk_percent",
+          value: 92,
+          threshold: 90,
+          message: "Disk almost full: host.disk_percent > 92 (threshold 90)",
+          channel: "telegram",
+          result: "sent",
+          error: "",
+        },
+      ],
+    });
+    render(<Alerts />);
+
+    await screen.findByText("Recent alert history");
+    const history = screen.getByText("Recent alert history").closest("[data-slot=card]")!;
+    expect(within(history as HTMLElement).getByText("Disk almost full")).toBeInTheDocument();
+    expect(within(history as HTMLElement).getByText("Telegram")).toBeInTheDocument();
+    expect(within(history as HTMLElement).getByText("Sent")).toBeInTheDocument();
+  });
+
+  it("saves Telegram as a first-class channel", async () => {
+    const saveChannel = vi.spyOn(api, "saveChannel").mockResolvedValue({ ok: true } as never);
+    stub();
+    render(<Alerts />);
+
+    const telegram = (await screen.findByText("Telegram")).closest("[data-slot=card]")!;
+    fireEvent.click(within(telegram as HTMLElement).getByRole("button", { name: "Set up" }));
+
+    const dialog = await screen.findByRole("dialog");
+    const save = within(dialog).getByRole("button", { name: "Save channel" });
+    expect(save).toBeDisabled();
+
+    fireEvent.change(within(dialog).getByLabelText("Bot token"), { target: { value: "bot123" } });
+    fireEvent.change(within(dialog).getByLabelText("Chat ID"), { target: { value: "-10042" } });
+    fireEvent.click(save);
+
+    await waitFor(() =>
+      expect(saveChannel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "telegram",
+          enabled: true,
+          telegram_bot_token: "bot123",
+          telegram_chat_id: "-10042",
+        }),
+      ),
+    );
   });
 });

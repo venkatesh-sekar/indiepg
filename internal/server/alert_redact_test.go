@@ -16,11 +16,18 @@ func secretChannels() []alertChannelConfig {
 	return []alertChannelConfig{
 		{Kind: "pushover", Enabled: true, PushoverToken: "SENTINEL-pushover-token-DEADBEEF", PushoverUser: "ugroupkey"},
 		{Kind: "webhook", Enabled: true, WebhookURL: "https://hooks.example/SENTINEL-webhook-secret-CAFEBABE"},
+		{Kind: "telegram", Enabled: true, TelegramBotToken: "SENTINEL-telegram-token-BEEFCAFE", TelegramChatID: "-10042"},
+		{Kind: "email", Enabled: true, EmailSMTPHost: "smtp.example.com", EmailUsername: "user", EmailPassword: "SENTINEL-email-password-F00DBABE", EmailFrom: "alerts@example.com", EmailTo: "ops@example.com"},
 	}
 }
 
 func channelSecrets() []string {
-	return []string{"SENTINEL-pushover-token-DEADBEEF", "SENTINEL-webhook-secret-CAFEBABE"}
+	return []string{
+		"SENTINEL-pushover-token-DEADBEEF",
+		"SENTINEL-webhook-secret-CAFEBABE",
+		"SENTINEL-telegram-token-BEEFCAFE",
+		"SENTINEL-email-password-F00DBABE",
+	}
 }
 
 func assertNoChannelSecrets(t *testing.T, where, out string) {

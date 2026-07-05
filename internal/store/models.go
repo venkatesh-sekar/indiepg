@@ -104,6 +104,24 @@ type AlertRecord struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+// AlertHistoryRecord is one alert state/delivery outcome. It records both the
+// rule transition and what happened when indiepg tried to notify a channel.
+type AlertHistoryRecord struct {
+	ID        int64     `json:"id"`
+	TS        time.Time `json:"ts"`
+	RuleID    string    `json:"rule_id"`
+	RuleName  string    `json:"rule_name"`
+	State     string    `json:"state"`
+	Severity  string    `json:"severity"`
+	Metric    string    `json:"metric"`
+	Value     float64   `json:"value"`
+	Threshold float64   `json:"threshold"`
+	Message   string    `json:"message"`
+	Channel   string    `json:"channel"`
+	Result    string    `json:"result"`
+	Error     string    `json:"error"`
+}
+
 // MigrationRecord is the local-store source of truth for one database-migration
 // job — direct-pull (single-db/cluster) or ssh-less handshake. Source passwords
 // are NEVER stored here; SourceSummary holds only a redacted "user@host:port/db".

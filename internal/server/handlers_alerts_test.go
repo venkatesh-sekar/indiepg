@@ -25,28 +25,22 @@ func writeAlertChannels(t *testing.T, st *store.Store, channels ...alertChannelC
 	require.NoError(t, st.SetConfig(context.Background(), alertChannelsConfigKey, string(raw)))
 }
 
-// TestTestAlertChannel_RejectsUnknownKind pins the input-validation gate
-// (handlers_alerts.go:300): a request kind outside {pushover, webhook} is
+// TestTestAlertChannel_RejectsUnknownKind pins the input-validation gate: a
+// request kind outside the supported channel registry is
 // rejected with CodeValidation *before* any channel is loaded or any notifier
-// built. This is the guard that keeps req.Kind ∈ {pushover,webhook}, which in
-// turn keeps the credential switch (:327) from ever leaving `notifier` nil and
-// panicking on SendTest. Drop or weaken the validation and this request instead
-// falls through to a 404 (no channel of that kind) — a distinct code — so the
-// mutation reds here.
+// built.
 func TestTestAlertChannel_RejectsUnknownKind(t *testing.T) {
 	srv, _ := newTestServer(t)
 	token := login(t, srv, testPassword)
 
 	rec := authedRequest(t, srv, http.MethodPost, "/api/alerts/channels/test", token,
-		map[string]any{"kind": "slack"})
+		map[string]any{"kind": "pager"})
 
 	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
 	var ae apiError
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ae))
 	require.Equal(t, core.CodeValidation, ae.Code)
-	// The message must name both accepted kinds so the operator knows what to fix.
-	require.Contains(t, ae.Message, "pushover")
-	require.Contains(t, ae.Message, "webhook")
+	require.Contains(t, ae.Message, "unsupported alert channel kind")
 }
 
 // TestTestAlertChannel_RequiresChannelOfExactRequestedKind pins the selection
@@ -165,4 +159,50 @@ func TestSaveAlertChannel_PreservesMaskedSecretOnReSave(t *testing.T) {
 	})
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 	require.Equal(t, "rotated-token", readChannels()[0].PushoverToken, "a new token must overwrite")
+}
+
+func TestSaveAlertChannel_PreservesAllMaskedSecretsOnReSave(t *testing.T) {
+	srv, st := newTestServer(t)
+	token := login(t, srv, testPassword)
+	ctx := context.Background()
+
+	readChannels := func() []alertChannelConfig {
+		raw, err := st.GetConfig(ctx, alertChannelsConfigKey)
+		require.NoError(t, err)
+		var ch []alertChannelConfig
+		require.NoError(t, json.Unmarshal([]byte(raw), &ch))
+		return ch
+	}
+
+	rec := authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "telegram", "enabled": true,
+		"telegram_bot_token": "bot-token-123", "telegram_chat_id": "-10042",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+
+	rec = authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "telegram", "enabled": true,
+		"telegram_bot_token": "", "telegram_chat_id": "-10042",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	require.Equal(t, "bot-token-123", readChannels()[0].TelegramBotToken)
+
+	rec = authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "email", "enabled": true,
+		"email_smtp_host": "smtp.example.com", "email_smtp_port": 587,
+		"email_username": "user", "email_password": "smtp-secret",
+		"email_from": "alerts@example.com", "email_to": "ops@example.com",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+
+	rec = authedRequest(t, srv, http.MethodPut, "/api/alerts/channels", token, map[string]any{
+		"kind": "email", "enabled": true,
+		"email_smtp_host": "smtp.example.com", "email_smtp_port": 587,
+		"email_username": "user", "email_password": "",
+		"email_from": "alerts@example.com", "email_to": "ops@example.com",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	ch := readChannels()
+	require.Len(t, ch, 2)
+	require.Equal(t, "smtp-secret", ch[1].EmailPassword)
 }

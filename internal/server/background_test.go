@@ -160,6 +160,13 @@ func TestRunTelemetryCycleFiresAndDispatches(t *testing.T) {
 		}
 	}
 	require.True(t, firing, "backup-failed should be persisted as firing")
+
+	history, err := st.ListAlertHistory(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.Equal(t, "backup-failed", history[0].RuleID)
+	require.Equal(t, "webhook", history[0].Channel)
+	require.Equal(t, "sent", history[0].Result)
 }
 
 // TestRunTelemetryCycleWithoutChannelsDoesNotError proves a firing rule with no
@@ -186,4 +193,11 @@ func TestRunTelemetryCycleWithoutChannelsDoesNotError(t *testing.T) {
 		}
 	}
 	require.True(t, firing, "rule should fire and persist even with no channel to notify")
+
+	history, err := st.ListAlertHistory(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.Equal(t, "backup-failed", history[0].RuleID)
+	require.Equal(t, "skipped", history[0].Result)
+	require.Contains(t, history[0].Error, "no enabled notification channels")
 }

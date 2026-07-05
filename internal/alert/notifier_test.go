@@ -293,10 +293,68 @@ func TestConstructorsUseDefaultClient(t *testing.T) {
 	w := NewWebhook(nil, "https://hooks.example.com/x")
 	require.NotNil(t, w)
 	require.Equal(t, "webhook", w.Name())
+
+	s := NewSlack(nil, "https://hooks.slack.com/services/x")
+	require.NotNil(t, s)
+	require.Equal(t, "slack", s.Name())
+
+	d := NewDiscord(nil, "https://discord.com/api/webhooks/x")
+	require.NotNil(t, d)
+	require.Equal(t, "discord", d.Name())
+
+	tg := NewTelegram(nil, "bot-token", "chat-id")
+	require.NotNil(t, tg)
+	require.Equal(t, "telegram", tg.Name())
+
+	e := NewEmail("smtp.example.com", 587, "user", "pass", "from@example.com", "to@example.com")
+	require.NotNil(t, e)
+	require.Equal(t, "email", e.Name())
+}
+
+func TestSlackDiscordUseWebhookPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    *WebhookNotifier
+	}{
+		{name: "slack", n: &WebhookNotifier{client: &fakeDoer{}, name: "slack", url: "https://hooks.slack.com/services/x"}},
+		{name: "discord", n: &WebhookNotifier{client: &fakeDoer{}, name: "discord", url: "https://discord.com/api/webhooks/x"}},
+	} {
+		fd := tc.n.client.(*fakeDoer)
+		require.NoError(t, tc.n.Send(context.Background(), sampleEvent()))
+		require.Equal(t, tc.name, tc.n.Name())
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fd.lastBody), &raw))
+		require.NotEmpty(t, raw["text"])
+		require.NotEmpty(t, raw["content"])
+	}
+}
+
+func TestTelegramSend(t *testing.T) {
+	fd := &fakeDoer{}
+	n := &TelegramNotifier{client: fd, apiURL: telegramAPIURL, token: "tok", chatID: "123"}
+
+	require.NoError(t, n.Send(context.Background(), sampleEvent()))
+	require.Equal(t, http.MethodPost, fd.lastReq.Method)
+	require.Contains(t, fd.lastReq.URL.String(), "/bottok/sendMessage")
+	form, err := url.ParseQuery(fd.lastBody)
+	require.NoError(t, err)
+	require.Equal(t, "123", form.Get("chat_id"))
+	require.Contains(t, form.Get("text"), "CPU high")
+}
+
+func TestTelegramMissingCredentials(t *testing.T) {
+	fd := &fakeDoer{}
+	n := &TelegramNotifier{client: fd}
+	err := n.SendTest(context.Background())
+	require.Error(t, err)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	require.Equal(t, 0, fd.calls)
 }
 
 // compile-time assertions that both notifiers satisfy the Notifier interface.
 var (
 	_ Notifier = (*PushoverNotifier)(nil)
 	_ Notifier = (*WebhookNotifier)(nil)
+	_ Notifier = (*TelegramNotifier)(nil)
+	_ Notifier = (*EmailNotifier)(nil)
 )

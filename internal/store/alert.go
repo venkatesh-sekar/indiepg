@@ -84,6 +84,64 @@ func (s *Store) DeleteAlert(ctx context.Context, id string) error {
 	return nil
 }
 
+// AppendAlertHistory inserts one alert state/delivery outcome and returns its id.
+func (s *Store) AppendAlertHistory(ctx context.Context, e AlertHistoryRecord) (int64, error) {
+	ts := nowRFC3339()
+	if !e.TS.IsZero() {
+		ts = e.TS.UTC().Format(time.RFC3339Nano)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO alert_history (
+			ts, rule_id, rule_name, state, severity, metric, value, threshold,
+			message, channel, result, error
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ts, e.RuleID, e.RuleName, e.State, e.Severity, e.Metric, e.Value, e.Threshold,
+		e.Message, e.Channel, e.Result, e.Error)
+	if err != nil {
+		return 0, core.InternalError("append alert history").Wrap(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, core.InternalError("alert history last insert id").Wrap(err)
+	}
+	return id, nil
+}
+
+// ListAlertHistory returns up to limit alert history entries, newest first. A
+// limit <= 0 defaults to 100.
+func (s *Store) ListAlertHistory(ctx context.Context, limit int) ([]AlertHistoryRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, ts, rule_id, rule_name, state, severity, metric, value, threshold,
+		       message, channel, result, error
+		FROM alert_history ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, core.InternalError("list alert history").Wrap(err)
+	}
+	defer rows.Close()
+
+	var out []AlertHistoryRecord
+	for rows.Next() {
+		var e AlertHistoryRecord
+		var ts string
+		if err := rows.Scan(&e.ID, &ts, &e.RuleID, &e.RuleName, &e.State, &e.Severity,
+			&e.Metric, &e.Value, &e.Threshold, &e.Message, &e.Channel, &e.Result, &e.Error); err != nil {
+			return nil, core.InternalError("scan alert history").Wrap(err)
+		}
+		var err error
+		if e.TS, err = parseTime(ts); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, core.InternalError("iterate alert history").Wrap(err)
+	}
+	return out, nil
+}
+
 func scanAlert(rows rowScanner) (AlertRecord, error) {
 	var a AlertRecord
 	var enabled int

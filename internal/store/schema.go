@@ -93,6 +93,26 @@ var schemaStatements = []string{
 		updated_at    TEXT    NOT NULL
 	)`,
 
+	// alert_history — append-only alert state/delivery outcomes for operator
+	// visibility. This records both successful sends and failed/skipped delivery.
+	`CREATE TABLE IF NOT EXISTS alert_history (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts          TEXT    NOT NULL,
+		rule_id     TEXT    NOT NULL DEFAULT '',
+		rule_name   TEXT    NOT NULL DEFAULT '',
+		state       TEXT    NOT NULL DEFAULT '',
+		severity    TEXT    NOT NULL DEFAULT '',
+		metric      TEXT    NOT NULL DEFAULT '',
+		value       REAL    NOT NULL DEFAULT 0,
+		threshold   REAL    NOT NULL DEFAULT 0,
+		message     TEXT    NOT NULL DEFAULT '',
+		channel     TEXT    NOT NULL DEFAULT '',
+		result      TEXT    NOT NULL DEFAULT '',
+		error       TEXT    NOT NULL DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_alert_history_ts ON alert_history (ts)`,
+	`CREATE INDEX IF NOT EXISTS idx_alert_history_rule_ts ON alert_history (rule_id, ts)`,
+
 	// telemetry_buffer — recent metric samples for the in-panel dashboard.
 	`CREATE TABLE IF NOT EXISTS telemetry_buffer (
 		id          INTEGER PRIMARY KEY AUTOINCREMENT,

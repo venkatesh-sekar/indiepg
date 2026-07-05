@@ -1,5 +1,5 @@
-// Alerts: notification channels (Pushover + webhook) each with a "send test"
-// button, and a rules list with thresholds, severity and anti-spam controls.
+// Alerts: notification channels each with a "send test" button, rules with
+// thresholds and anti-spam controls, and recent delivery/state history.
 
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, api } from "@/api/client";
@@ -55,6 +55,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type {
+  AlertHistoryEntry,
   AlertOp,
   AlertRule,
   AlertsConfig,
@@ -83,6 +84,15 @@ const METRIC_LABELS: Record<string, string> = {
 };
 
 const METRIC_OPTIONS = Object.keys(METRIC_LABELS);
+
+const CHANNELS: Array<{ kind: ChannelKind; title: string; desc: string }> = [
+  { kind: "pushover", title: "Pushover", desc: "Push notifications to your phone." },
+  { kind: "telegram", title: "Telegram", desc: "Send alerts through a bot to a chat or group." },
+  { kind: "discord", title: "Discord", desc: "Post alerts to a Discord channel webhook." },
+  { kind: "slack", title: "Slack", desc: "Post alerts to a Slack incoming webhook." },
+  { kind: "email", title: "Email", desc: "Send plain-text alerts through your SMTP server." },
+  { kind: "webhook", title: "Webhook", desc: "Post structured JSON to n8n, Zapier, or any URL." },
+];
 
 export function Alerts() {
   const cfg = useAsync<AlertsConfig>(() => api.alerts(), []);
@@ -161,23 +171,18 @@ export function Alerts() {
               Set up at least one channel so you actually hear about problems. Use{" "}
               <strong>Send test</strong> to make sure it reaches your phone before you rely on it.
             </p>
-            <div className="mt-3 grid gap-4 sm:grid-cols-2">
-              <ChannelCard
-                title="Pushover"
-                desc="Push notifications to your phone."
-                config={channel("pushover")}
-                onEdit={() => setEditing("pushover")}
-                onTest={() => sendTest("pushover")}
-                testing={testBusy === "pushover"}
-              />
-              <ChannelCard
-                title="Webhook"
-                desc="Post to Slack, Discord, n8n, or any URL."
-                config={channel("webhook")}
-                onEdit={() => setEditing("webhook")}
-                onTest={() => sendTest("webhook")}
-                testing={testBusy === "webhook"}
-              />
+            <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {CHANNELS.map((ch) => (
+                <ChannelCard
+                  key={ch.kind}
+                  title={ch.title}
+                  desc={ch.desc}
+                  config={channel(ch.kind)}
+                  onEdit={() => setEditing(ch.kind)}
+                  onTest={() => sendTest(ch.kind)}
+                  testing={testBusy === ch.kind}
+                />
+              ))}
             </div>
             </CardContent>
           </Card>
@@ -185,7 +190,7 @@ export function Alerts() {
           {rulesWontFire ? (
             <Callout tone="warn" title="Your rules won't fire">
               No notification channel is enabled, so these alert rules can't reach you.
-              Set up and enable Pushover or a Webhook above first.
+              Set up and enable at least one channel above first.
             </Callout>
           ) : null}
 
@@ -264,6 +269,15 @@ export function Alerts() {
                 </TableBody>
               </Table>
             )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Recent alert history</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <AlertHistoryTable history={cfg.data.history ?? []} />
             </CardContent>
           </Card>
         </>
@@ -370,6 +384,14 @@ function ChannelModal({
   const [token, setToken] = useState(config?.pushover_token ?? "");
   const [user, setUser] = useState(config?.pushover_user ?? "");
   const [url, setUrl] = useState(config?.webhook_url ?? "");
+  const [telegramToken, setTelegramToken] = useState(config?.telegram_bot_token ?? "");
+  const [telegramChat, setTelegramChat] = useState(config?.telegram_chat_id ?? "");
+  const [smtpHost, setSmtpHost] = useState(config?.email_smtp_host ?? "");
+  const [smtpPort, setSmtpPort] = useState(String(config?.email_smtp_port ?? 587));
+  const [emailUser, setEmailUser] = useState(config?.email_username ?? "");
+  const [emailPassword, setEmailPassword] = useState(config?.email_password ?? "");
+  const [emailFrom, setEmailFrom] = useState(config?.email_from ?? "");
+  const [emailTo, setEmailTo] = useState(config?.email_to ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
@@ -379,18 +401,35 @@ function ChannelModal({
   // channel while it's enabled. Scoped to new channels only (`!config`): on an
   // existing channel the secret fields come back blank (write-only/masked), so a
   // blank token there means "keep the stored one", not "no credentials".
-  const requiredMissing =
-    kind === "pushover" ? !token.trim() || !user.trim() : !url.trim();
+  const requiredMissing = channelRequiredMissing(kind, {
+    token,
+    user,
+    url,
+    telegramToken,
+    telegramChat,
+    smtpHost,
+    emailFrom,
+    emailTo,
+  });
   const blockEmptyNew = !config && enabled && requiredMissing;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const payload: ChannelConfig =
-      kind === "pushover"
-        ? { kind, enabled, pushover_token: token.trim(), pushover_user: user.trim() }
-        : { kind, enabled, webhook_url: url.trim() };
+    const payload: ChannelConfig = channelPayload(kind, enabled, {
+      token,
+      user,
+      url,
+      telegramToken,
+      telegramChat,
+      smtpHost,
+      smtpPort,
+      emailUser,
+      emailPassword,
+      emailFrom,
+      emailTo,
+    });
     try {
       await api.saveChannel(payload);
       toast.success("Channel saved.");
@@ -405,7 +444,7 @@ function ChannelModal({
   return (
     <Modal
       open
-      title={kind === "pushover" ? "Pushover notifications" : "Webhook notifications"}
+      title={`${channelTitle(kind)} notifications`}
       onClose={onClose}
       footer={
         <>
@@ -418,9 +457,7 @@ function ChannelModal({
             disabled={busy || blockEmptyNew}
             title={
               blockEmptyNew
-                ? kind === "pushover"
-                  ? "Enter the application token and user key first"
-                  : "Enter the webhook URL first"
+                ? channelMissingTitle(kind)
                 : undefined
             }
           >
@@ -466,14 +503,115 @@ function ChannelModal({
                 />
               </Field>
             </>
+          ) : kind === "telegram" ? (
+            <>
+              <Callout tone="info">
+                Create a Telegram bot with BotFather, add it to the chat, and paste the bot token
+                plus the chat ID here.
+              </Callout>
+              <Field>
+                <FieldLabel htmlFor="channel-telegram-token">Bot token</FieldLabel>
+                <Input
+                  id="channel-telegram-token"
+                  type="text"
+                  value={telegramToken}
+                  autoComplete="off"
+                  onChange={(e) => setTelegramToken(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="channel-telegram-chat">Chat ID</FieldLabel>
+                <Input
+                  id="channel-telegram-chat"
+                  type="text"
+                  value={telegramChat}
+                  autoComplete="off"
+                  onChange={(e) => setTelegramChat(e.target.value)}
+                />
+              </Field>
+            </>
+          ) : kind === "email" ? (
+            <>
+              <FieldGroup className="grid gap-4 sm:grid-cols-[2fr_1fr]">
+                <Field>
+                  <FieldLabel htmlFor="channel-smtp-host">SMTP host</FieldLabel>
+                  <Input
+                    id="channel-smtp-host"
+                    type="text"
+                    value={smtpHost}
+                    placeholder="smtp.example.com"
+                    autoComplete="off"
+                    onChange={(e) => setSmtpHost(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="channel-smtp-port">Port</FieldLabel>
+                  <Input
+                    id="channel-smtp-port"
+                    type="number"
+                    min="1"
+                    value={smtpPort}
+                    onChange={(e) => setSmtpPort(e.target.value)}
+                  />
+                </Field>
+              </FieldGroup>
+              <FieldGroup className="grid gap-4 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="channel-email-user">Username</FieldLabel>
+                  <Input
+                    id="channel-email-user"
+                    type="text"
+                    value={emailUser}
+                    autoComplete="off"
+                    onChange={(e) => setEmailUser(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="channel-email-password">Password</FieldLabel>
+                  <Input
+                    id="channel-email-password"
+                    type="password"
+                    value={emailPassword}
+                    autoComplete="off"
+                    onChange={(e) => setEmailPassword(e.target.value)}
+                  />
+                </Field>
+              </FieldGroup>
+              <FieldGroup className="grid gap-4 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel htmlFor="channel-email-from">From</FieldLabel>
+                  <Input
+                    id="channel-email-from"
+                    type="email"
+                    value={emailFrom}
+                    autoComplete="off"
+                    onChange={(e) => setEmailFrom(e.target.value)}
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="channel-email-to">To</FieldLabel>
+                  <Input
+                    id="channel-email-to"
+                    type="text"
+                    value={emailTo}
+                    autoComplete="off"
+                    onChange={(e) => setEmailTo(e.target.value)}
+                  />
+                  <FieldDescription>Use commas for multiple recipients.</FieldDescription>
+                </Field>
+              </FieldGroup>
+            </>
           ) : (
             <>
               <Callout tone="info">
-                Paste any incoming-webhook URL — Slack, Discord, n8n, or your own endpoint. We send a
-                small JSON payload describing the alert.
+                {kind === "slack"
+                  ? "Paste a Slack incoming webhook URL. We send text plus structured alert fields."
+                  : kind === "discord"
+                    ? "Paste a Discord channel webhook URL. We send content plus structured alert fields."
+                    : "Paste any incoming-webhook URL — n8n, Zapier, or your own endpoint. We send a small JSON payload describing the alert."}
               </Callout>
               <Field>
-                <FieldLabel htmlFor="channel-url">Webhook URL</FieldLabel>
+                <FieldLabel htmlFor="channel-url">{channelTitle(kind)} URL</FieldLabel>
                 <Input
                   id="channel-url"
                   type="url"
@@ -499,6 +637,86 @@ function ChannelModal({
       </form>
     </Modal>
   );
+}
+
+function channelTitle(kind: ChannelKind) {
+  return CHANNELS.find((c) => c.kind === kind)?.title ?? kind;
+}
+
+function channelMissingTitle(kind: ChannelKind) {
+  if (kind === "pushover") return "Enter the application token and user key first";
+  if (kind === "telegram") return "Enter the bot token and chat ID first";
+  if (kind === "email") return "Enter the SMTP host, from address, and recipient first";
+  return "Enter the webhook URL first";
+}
+
+function channelRequiredMissing(
+  kind: ChannelKind,
+  values: {
+    token: string;
+    user: string;
+    url: string;
+    telegramToken: string;
+    telegramChat: string;
+    smtpHost: string;
+    emailFrom: string;
+    emailTo: string;
+  },
+) {
+  if (kind === "pushover") return !values.token.trim() || !values.user.trim();
+  if (kind === "telegram") return !values.telegramToken.trim() || !values.telegramChat.trim();
+  if (kind === "email") {
+    return !values.smtpHost.trim() || !values.emailFrom.trim() || !values.emailTo.trim();
+  }
+  return !values.url.trim();
+}
+
+function channelPayload(
+  kind: ChannelKind,
+  enabled: boolean,
+  values: {
+    token: string;
+    user: string;
+    url: string;
+    telegramToken: string;
+    telegramChat: string;
+    smtpHost: string;
+    smtpPort: string;
+    emailUser: string;
+    emailPassword: string;
+    emailFrom: string;
+    emailTo: string;
+  },
+): ChannelConfig {
+  if (kind === "pushover") {
+    return {
+      kind,
+      enabled,
+      pushover_token: values.token.trim(),
+      pushover_user: values.user.trim(),
+    };
+  }
+  if (kind === "telegram") {
+    return {
+      kind,
+      enabled,
+      telegram_bot_token: values.telegramToken.trim(),
+      telegram_chat_id: values.telegramChat.trim(),
+    };
+  }
+  if (kind === "email") {
+    return {
+      kind,
+      enabled,
+      email_smtp_host: values.smtpHost.trim(),
+      email_smtp_port: Math.max(1, Math.round(Number(values.smtpPort) || 587)),
+      email_username: values.emailUser.trim(),
+      email_password: values.emailPassword,
+      email_from: values.emailFrom.trim(),
+      email_to: values.emailTo.trim(),
+    };
+  }
+  return { kind, enabled, webhook_url: values.url.trim() };
 }
 
 function RuleModal({
@@ -698,6 +916,54 @@ function SeverityBadge({ severity }: { severity: Severity }) {
   if (severity === "critical") return <Badge tone="danger">Critical</Badge>;
   if (severity === "warning") return <Badge tone="warn">Warning</Badge>;
   return <Badge tone="info">Info</Badge>;
+}
+
+function AlertHistoryTable({ history }: { history: AlertHistoryEntry[] }) {
+  if (history.length === 0) {
+    return (
+      <EmptyState
+        title="No alert history yet"
+        hint="Rule evaluations and notification delivery attempts appear here after an alert fires or a test is sent."
+      />
+    );
+  }
+
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead>When</TableHead>
+          <TableHead>What happened</TableHead>
+          <TableHead>Channel</TableHead>
+          <TableHead>Result</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {history.map((entry) => (
+          <TableRow key={entry.id}>
+            <TableCell className="whitespace-nowrap">{dateTime(entry.ts)}</TableCell>
+            <TableCell>
+              <span className="font-medium">{entry.rule_name || "Test notification"}</span>
+              <div className="text-sm text-muted-foreground">{entry.message}</div>
+            </TableCell>
+            <TableCell>{entry.channel ? channelTitle(entry.channel) : "No channel"}</TableCell>
+            <TableCell>
+              <div className="flex flex-col gap-1">
+                <HistoryResultBadge result={entry.result} />
+                {entry.error ? <span className="text-xs text-muted-foreground">{entry.error}</span> : null}
+              </div>
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
+
+function HistoryResultBadge({ result }: { result: AlertHistoryEntry["result"] }) {
+  if (result === "sent") return <Badge tone="ok">Sent</Badge>;
+  if (result === "failed") return <Badge tone="danger">Failed</Badge>;
+  return <Badge tone="warn">Skipped</Badge>;
 }
 
 function StateBadge({ state, enabled }: { state?: AlertRule["state"]; enabled: boolean }) {

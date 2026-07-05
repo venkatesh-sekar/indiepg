@@ -9,6 +9,7 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/config"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/scheduler"
+	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
 
 // Scheduler job names.
@@ -275,15 +276,21 @@ func (s *Server) dispatchAlertEvents(ctx context.Context, events []alert.Event) 
 		// is nowhere to push it. Make that loud in the log so a blank channel list
 		// during an incident is not a silent black hole.
 		s.log.Warn("alert events fired but no notification channels are configured", "events", len(events))
+		for _, ev := range events {
+			s.recordAlertHistory(ctx, alertHistoryFromEvent(ev, "", "skipped", "no enabled notification channels"))
+		}
 		return
 	}
 
 	for _, ev := range events {
 		for _, n := range notifiers {
 			if err := n.Send(ctx, ev); err != nil {
+				s.recordAlertHistory(ctx, alertHistoryFromEvent(ev, n.Name(), "failed", alertHistoryError(err)))
 				s.log.Error("alert notification failed",
 					"channel", n.Name(), "rule", ev.Rule.ID, "state", string(ev.State), "err", err)
+				continue
 			}
+			s.recordAlertHistory(ctx, alertHistoryFromEvent(ev, n.Name(), "sent", ""))
 		}
 	}
 }
@@ -304,16 +311,42 @@ func (s *Server) activeNotifiers(ctx context.Context) []alert.Notifier {
 		if !ch.Enabled {
 			continue
 		}
-		switch ch.Kind {
-		case "pushover":
-			out = append(out, alert.NewPushover(nil, ch.PushoverToken, ch.PushoverUser))
-		case "webhook":
-			out = append(out, alert.NewWebhook(nil, ch.WebhookURL))
-		default:
-			// A kind that passed handleSaveAlertChannel's validation but is unknown
-			// here would otherwise be silently dropped during an incident. Surface it.
-			s.log.Warn("unknown alert channel kind; skipping during dispatch", "kind", ch.Kind)
+		n, err := alertNotifierForChannel(ch, nil)
+		if err != nil {
+			s.log.Warn("invalid alert channel; skipping during dispatch", "kind", ch.Kind, "err", err)
+			continue
 		}
+		out = append(out, n)
 	}
 	return out
+}
+
+func alertHistoryFromEvent(ev alert.Event, channel, result, errMsg string) store.AlertHistoryRecord {
+	return store.AlertHistoryRecord{
+		TS:        ev.FiredAt.UTC(),
+		RuleID:    ev.Rule.ID,
+		RuleName:  ev.Rule.Name,
+		State:     string(ev.State),
+		Severity:  string(ev.Rule.Severity),
+		Metric:    ev.Rule.Metric,
+		Value:     ev.Value,
+		Threshold: ev.Rule.Threshold,
+		Message:   ev.Message,
+		Channel:   channel,
+		Result:    result,
+		Error:     errMsg,
+	}
+}
+
+func (s *Server) recordAlertHistory(ctx context.Context, e store.AlertHistoryRecord) {
+	if _, err := s.store.AppendAlertHistory(ctx, e); err != nil {
+		s.log.Error("could not record alert history", "rule", e.RuleID, "channel", e.Channel, "result", e.Result, "err", err)
+	}
+}
+
+func alertHistoryError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

@@ -24,16 +24,34 @@ const alertChannelsConfigKey = "alerts.channels"
 // alertTestClientTimeout bounds the synthetic test-notification request so a
 // hung collector cannot block the handler indefinitely.
 const alertTestClientTimeout = 10 * time.Second
+const alertHistoryLimit = 100
+
+var supportedAlertChannelKinds = map[string]bool{
+	"pushover": true,
+	"webhook":  true,
+	"slack":    true,
+	"discord":  true,
+	"telegram": true,
+	"email":    true,
+}
 
 // alertChannelConfig is one notification channel as stored and exposed to the
 // SPA. Tokens are kept as-is: this is single-admin local state. The kind
 // discriminates which credential fields are meaningful.
 type alertChannelConfig struct {
-	Kind          string `json:"kind"` // "pushover" | "webhook"
-	Enabled       bool   `json:"enabled"`
-	PushoverToken string `json:"pushover_token,omitempty"`
-	PushoverUser  string `json:"pushover_user,omitempty"`
-	WebhookURL    string `json:"webhook_url,omitempty"`
+	Kind             string `json:"kind"` // pushover | webhook | slack | discord | telegram | email
+	Enabled          bool   `json:"enabled"`
+	PushoverToken    string `json:"pushover_token,omitempty"`
+	PushoverUser     string `json:"pushover_user,omitempty"`
+	WebhookURL       string `json:"webhook_url,omitempty"`
+	TelegramBotToken string `json:"telegram_bot_token,omitempty"`
+	TelegramChatID   string `json:"telegram_chat_id,omitempty"`
+	EmailSMTPHost    string `json:"email_smtp_host,omitempty"`
+	EmailSMTPPort    int    `json:"email_smtp_port,omitempty"`
+	EmailUsername    string `json:"email_username,omitempty"`
+	EmailPassword    string `json:"email_password,omitempty"`
+	EmailFrom        string `json:"email_from,omitempty"`
+	EmailTo          string `json:"email_to,omitempty"`
 }
 
 // String renders the channel with its credentials — the Pushover application
@@ -44,8 +62,10 @@ type alertChannelConfig struct {
 // non-secret user/group key (the mask keeps it), so it stays visible.
 func (c alertChannelConfig) String() string {
 	return fmt.Sprintf(
-		"alertChannelConfig{Kind:%q Enabled:%t PushoverToken:%s PushoverUser:%q WebhookURL:%s}",
+		"alertChannelConfig{Kind:%q Enabled:%t PushoverToken:%s PushoverUser:%q WebhookURL:%s TelegramBotToken:%s TelegramChatID:%q EmailSMTPHost:%q EmailSMTPPort:%d EmailUsername:%q EmailPassword:%s EmailFrom:%q EmailTo:%q}",
 		c.Kind, c.Enabled, core.Redact(c.PushoverToken), c.PushoverUser, core.Redact(c.WebhookURL),
+		core.Redact(c.TelegramBotToken), c.TelegramChatID, c.EmailSMTPHost, c.EmailSMTPPort,
+		c.EmailUsername, core.Redact(c.EmailPassword), c.EmailFrom, c.EmailTo,
 	)
 }
 
@@ -79,8 +99,9 @@ type alertRuleResponse struct {
 
 // alertsConfigResponse is the aggregate payload for GET /alerts.
 type alertsConfigResponse struct {
-	Channels []alertChannelConfig `json:"channels"`
-	Rules    []alertRuleResponse  `json:"rules"`
+	Channels []alertChannelConfig       `json:"channels"`
+	Rules    []alertRuleResponse        `json:"rules"`
+	History  []store.AlertHistoryRecord `json:"history"`
 }
 
 // alertRuleRequest is the inbound shape for PUT /alerts/rules. Durations arrive
@@ -100,7 +121,7 @@ type alertRuleRequest struct {
 
 // alertTestChannelRequest is the inbound shape for POST /alerts/channels/test.
 type alertTestChannelRequest struct {
-	Kind string `json:"kind"` // "pushover" | "webhook"
+	Kind string `json:"kind"`
 }
 
 // handleGetAlerts returns the full alerting configuration: the configured
@@ -131,9 +152,16 @@ func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
 		rules = append(rules, alertRuleToResponse(rule, rec))
 	}
 
+	history, err := s.store.ListAlertHistory(ctx, alertHistoryLimit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
 	writeData(w, http.StatusOK, alertsConfigResponse{
 		Channels: maskAlertChannels(channels),
 		Rules:    rules,
+		History:  history,
 	})
 }
 
@@ -147,9 +175,77 @@ func maskAlertChannels(in []alertChannelConfig) []alertChannelConfig {
 	for i, c := range in {
 		c.PushoverToken = ""
 		c.WebhookURL = ""
+		c.TelegramBotToken = ""
+		c.EmailPassword = ""
 		out[i] = c
 	}
 	return out
+}
+
+func preserveAlertChannelSecrets(next, prev alertChannelConfig) alertChannelConfig {
+	if next.PushoverToken == "" {
+		next.PushoverToken = prev.PushoverToken
+	}
+	if next.WebhookURL == "" {
+		next.WebhookURL = prev.WebhookURL
+	}
+	if next.TelegramBotToken == "" {
+		next.TelegramBotToken = prev.TelegramBotToken
+	}
+	if next.EmailPassword == "" {
+		next.EmailPassword = prev.EmailPassword
+	}
+	return next
+}
+
+func validateAlertChannel(c alertChannelConfig) error {
+	if !supportedAlertChannelKinds[c.Kind] {
+		return core.ValidationError("unsupported alert channel kind %q", c.Kind)
+	}
+	if !c.Enabled {
+		return nil
+	}
+	switch c.Kind {
+	case "pushover":
+		if c.PushoverToken == "" || c.PushoverUser == "" {
+			return core.ValidationError("pushover channel requires an application token and user key")
+		}
+	case "webhook", "slack", "discord":
+		if c.WebhookURL == "" {
+			return core.ValidationError("%s channel requires a webhook URL", c.Kind)
+		}
+	case "telegram":
+		if c.TelegramBotToken == "" || c.TelegramChatID == "" {
+			return core.ValidationError("telegram channel requires a bot token and chat id")
+		}
+	case "email":
+		if c.EmailSMTPHost == "" || c.EmailFrom == "" || c.EmailTo == "" {
+			return core.ValidationError("email channel requires an SMTP host, from address, and recipient")
+		}
+	}
+	return nil
+}
+
+func alertNotifierForChannel(c alertChannelConfig, client *http.Client) (alert.Notifier, error) {
+	if err := validateAlertChannel(c); err != nil {
+		return nil, err
+	}
+	switch c.Kind {
+	case "pushover":
+		return alert.NewPushover(client, c.PushoverToken, c.PushoverUser), nil
+	case "webhook":
+		return alert.NewWebhook(client, c.WebhookURL), nil
+	case "slack":
+		return alert.NewSlack(client, c.WebhookURL), nil
+	case "discord":
+		return alert.NewDiscord(client, c.WebhookURL), nil
+	case "telegram":
+		return alert.NewTelegram(client, c.TelegramBotToken, c.TelegramChatID), nil
+	case "email":
+		return alert.NewEmail(c.EmailSMTPHost, c.EmailSMTPPort, c.EmailUsername, c.EmailPassword, c.EmailFrom, c.EmailTo), nil
+	default:
+		return nil, core.ValidationError("unsupported alert channel kind %q", c.Kind)
+	}
 }
 
 // handleSaveAlertRule upserts a single alert rule. The seconds-based durations
@@ -247,8 +343,8 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if req.Kind != "pushover" && req.Kind != "webhook" {
-		writeError(w, core.ValidationError("alert channel kind must be \"pushover\" or \"webhook\""))
+	if !supportedAlertChannelKinds[req.Kind] {
+		writeError(w, core.ValidationError("unsupported alert channel kind %q", req.Kind))
 		return
 	}
 
@@ -262,18 +358,13 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request) 
 	for i := range channels {
 		if channels[i].Kind == req.Kind {
 			// Honor the write-only/masked-secret contract: GET /alerts blanks
-			// PushoverToken and WebhookURL (maskAlertChannels), so an edit that
+			// credential fields (maskAlertChannels), so an edit that
 			// doesn't re-type the secret arrives blank and MEANS "keep the stored
 			// one". Overwriting with the empty value would silently wipe a working
 			// channel's credentials — the channel keeps showing "Configured" while
 			// every real alert (backup failed, disk full) fails to send. Preserve
 			// the stored secret whenever the incoming value is blank.
-			if req.PushoverToken == "" {
-				req.PushoverToken = channels[i].PushoverToken
-			}
-			if req.WebhookURL == "" {
-				req.WebhookURL = channels[i].WebhookURL
-			}
+			req = preserveAlertChannelSecrets(req, channels[i])
 			channels[i] = req
 			replaced = true
 			break
@@ -281,6 +372,11 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request) 
 	}
 	if !replaced {
 		channels = append(channels, req)
+	}
+
+	if err := validateAlertChannel(req); err != nil {
+		writeError(w, err)
+		return
 	}
 
 	raw, err := json.Marshal(channels)
@@ -310,8 +406,8 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if req.Kind != "pushover" && req.Kind != "webhook" {
-		writeError(w, core.ValidationError("alert channel kind must be \"pushover\" or \"webhook\""))
+	if !supportedAlertChannelKinds[req.Kind] {
+		writeError(w, core.ValidationError("unsupported alert channel kind %q", req.Kind))
 		return
 	}
 
@@ -336,20 +432,34 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) 
 	}
 
 	client := &http.Client{Timeout: alertTestClientTimeout}
-	var notifier alert.Notifier
-	switch ch.Kind {
-	case "pushover":
-		notifier = alert.NewPushover(client, ch.PushoverToken, ch.PushoverUser)
-	case "webhook":
-		notifier = alert.NewWebhook(client, ch.WebhookURL)
-	}
-
-	if err := notifier.SendTest(ctx); err != nil {
+	notifier, err := alertNotifierForChannel(*ch, client)
+	if err != nil {
 		s.audit(ctx, "test_alert_channel", req.Kind, "failure", "test alert channel "+req.Kind, core.CodeOf(err))
 		writeError(w, err)
 		return
 	}
 
+	if err := notifier.SendTest(ctx); err != nil {
+		s.recordAlertHistory(ctx, store.AlertHistoryRecord{
+			TS:      time.Now().UTC(),
+			State:   "test",
+			Message: "test notification failed",
+			Channel: req.Kind,
+			Result:  "failed",
+			Error:   alertHistoryError(err),
+		})
+		s.audit(ctx, "test_alert_channel", req.Kind, "failure", "test alert channel "+req.Kind, core.CodeOf(err))
+		writeError(w, err)
+		return
+	}
+
+	s.recordAlertHistory(ctx, store.AlertHistoryRecord{
+		TS:      time.Now().UTC(),
+		State:   "test",
+		Message: "test notification sent",
+		Channel: req.Kind,
+		Result:  "sent",
+	})
 	s.audit(ctx, "test_alert_channel", req.Kind, "success", "tested alert channel "+req.Kind, "")
 	writeData(w, http.StatusOK, core.Ok("test notification sent"))
 }

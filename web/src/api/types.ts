@@ -646,7 +646,7 @@ export interface AlertRule {
   last_eval_at?: string | null;
 }
 
-export type ChannelKind = "pushover" | "webhook";
+export type ChannelKind = "pushover" | "webhook" | "slack" | "discord" | "telegram" | "email";
 
 export interface ChannelConfig {
   kind: ChannelKind;
@@ -656,11 +656,38 @@ export interface ChannelConfig {
   pushover_user?: string;
   /** Webhook. */
   webhook_url?: string;
+  /** Telegram. */
+  telegram_bot_token?: string;
+  telegram_chat_id?: string;
+  /** Email. */
+  email_smtp_host?: string;
+  email_smtp_port?: number;
+  email_username?: string;
+  email_password?: string;
+  email_from?: string;
+  email_to?: string;
+}
+
+export interface AlertHistoryEntry {
+  id: number;
+  ts: string;
+  rule_id: string;
+  rule_name: string;
+  state: AlertState | "test";
+  severity: Severity | "";
+  metric: string;
+  value: number;
+  threshold: number;
+  message: string;
+  channel: ChannelKind | "";
+  result: "sent" | "failed" | "skipped";
+  error: string;
 }
 
 export interface AlertsConfig {
   channels: ChannelConfig[];
   rules: AlertRule[];
+  history: AlertHistoryEntry[];
 }
 
 export interface TestChannelRequest {

@@ -3,10 +3,13 @@ package alert
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/smtp"
 	"net/url"
 	"strconv"
 	"strings"
@@ -38,6 +41,13 @@ func defaultClient(client *http.Client) httpDoer {
 		return client
 	}
 	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func eventTitle(ev Event) string {
+	if ev.State == StateResolved {
+		return fmt.Sprintf("[RESOLVED] %s", ev.Rule.Name)
+	}
+	return fmt.Sprintf("[%s] %s", strings.ToUpper(string(ev.Rule.Severity)), ev.Rule.Name)
 }
 
 // pushoverPriority maps a severity to a Pushover priority value.
@@ -83,11 +93,7 @@ func (n *PushoverNotifier) Name() string { return "pushover" }
 
 // Send delivers an event to Pushover.
 func (n *PushoverNotifier) Send(ctx context.Context, ev Event) error {
-	title := fmt.Sprintf("[%s] %s", strings.ToUpper(string(ev.Rule.Severity)), ev.Rule.Name)
-	if ev.State == StateResolved {
-		title = fmt.Sprintf("[RESOLVED] %s", ev.Rule.Name)
-	}
-	return n.post(ctx, title, ev.Message, pushoverPriority(ev.Rule.Severity))
+	return n.post(ctx, eventTitle(ev), ev.Message, pushoverPriority(ev.Rule.Severity))
 }
 
 // SendTest delivers a synthetic test notification.
@@ -133,6 +139,7 @@ func (n *PushoverNotifier) post(ctx context.Context, title, message string, prio
 // the event.
 type WebhookNotifier struct {
 	client httpDoer
+	name   string
 	url    string
 }
 
@@ -140,12 +147,36 @@ type WebhookNotifier struct {
 func NewWebhook(client *http.Client, url string) *WebhookNotifier {
 	return &WebhookNotifier{
 		client: defaultClient(client),
+		name:   "webhook",
+		url:    url,
+	}
+}
+
+// NewSlack constructs a Slack incoming-webhook notifier.
+func NewSlack(client *http.Client, url string) *WebhookNotifier {
+	return &WebhookNotifier{
+		client: defaultClient(client),
+		name:   "slack",
+		url:    url,
+	}
+}
+
+// NewDiscord constructs a Discord incoming-webhook notifier.
+func NewDiscord(client *http.Client, url string) *WebhookNotifier {
+	return &WebhookNotifier{
+		client: defaultClient(client),
+		name:   "discord",
 		url:    url,
 	}
 }
 
 // Name identifies the channel.
-func (n *WebhookNotifier) Name() string { return "webhook" }
+func (n *WebhookNotifier) Name() string {
+	if n.name != "" {
+		return n.name
+	}
+	return "webhook"
+}
 
 // webhookPayload is the JSON body POSTed to the webhook URL.
 //
@@ -219,7 +250,7 @@ func (n *WebhookNotifier) SendTest(ctx context.Context) error {
 
 func (n *WebhookNotifier) post(ctx context.Context, payload webhookPayload) error {
 	if n.url == "" {
-		return core.ValidationError("webhook notifier missing url")
+		return core.ValidationError("%s notifier missing url", n.Name())
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -232,8 +263,8 @@ func (n *WebhookNotifier) post(ctx context.Context, payload webhookPayload) erro
 		// returned to the operator's "send test", so it must never carry the URL —
 		// neither interpolated (%q) nor via the wrapped url.Parse error, whose text
 		// re-embeds the raw URL. Fail loud with a redaction-safe, actionable message.
-		return core.ValidationError("the configured webhook URL is not a valid request target").
-			WithHint("re-check the webhook URL for this channel")
+		return core.ValidationError("the configured %s URL is not a valid request target", n.Name()).
+			WithHint("re-check the URL for this channel")
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -242,17 +273,187 @@ func (n *WebhookNotifier) post(ctx context.Context, payload webhookPayload) erro
 		// Do NOT wrap err: a transport failure from http.Client is a *url.Error
 		// whose text embeds the full request URL (token and all). Surface a
 		// redaction-safe message instead of leaking it to the logs / API response.
-		return core.ExecError("webhook request failed").
-			WithHint("the webhook endpoint could not be reached; verify the URL and that the endpoint is up")
+		return core.ExecError("%s request failed", n.Name()).
+			WithHint("the endpoint could not be reached; verify the URL and that the endpoint is up")
 	}
 	defer drainClose(resp.Body)
 
 	if resp.StatusCode/100 != 2 {
 		rb, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return core.ExecError("webhook returned status %d", resp.StatusCode).
+		return core.ExecError("%s returned status %d", n.Name(), resp.StatusCode).
 			WithDetail("body", strings.TrimSpace(string(rb)))
 	}
 	return nil
+}
+
+const telegramAPIURL = "https://api.telegram.org/bot%s/sendMessage"
+
+// TelegramNotifier sends messages through a Telegram bot into a chat id.
+type TelegramNotifier struct {
+	client httpDoer
+	apiURL string
+	token  string
+	chatID string
+}
+
+// NewTelegram constructs a Telegram Bot API notifier.
+func NewTelegram(client *http.Client, token, chatID string) *TelegramNotifier {
+	return &TelegramNotifier{
+		client: defaultClient(client),
+		apiURL: telegramAPIURL,
+		token:  token,
+		chatID: chatID,
+	}
+}
+
+func (n *TelegramNotifier) Name() string { return "telegram" }
+
+func (n *TelegramNotifier) Send(ctx context.Context, ev Event) error {
+	return n.post(ctx, eventTitle(ev)+"\n"+ev.Message)
+}
+
+func (n *TelegramNotifier) SendTest(ctx context.Context) error {
+	return n.post(ctx, "indiepg test alert\nThis is a test notification from indiepg. If you can read this, Telegram is configured correctly.")
+}
+
+func (n *TelegramNotifier) post(ctx context.Context, message string) error {
+	if n.token == "" || n.chatID == "" {
+		return core.ValidationError("telegram notifier missing bot token or chat id")
+	}
+	form := url.Values{}
+	form.Set("chat_id", n.chatID)
+	form.Set("text", message)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf(n.apiURL, n.token),
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		return core.ValidationError("the configured telegram bot token is not a valid request target").
+			WithHint("re-check the bot token for this channel")
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return core.ExecError("telegram request failed").
+			WithHint("Telegram could not be reached; verify the bot token and network connectivity")
+	}
+	defer drainClose(resp.Body)
+
+	if resp.StatusCode/100 != 2 {
+		rb, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return core.ExecError("telegram returned status %d", resp.StatusCode).
+			WithDetail("body", strings.TrimSpace(string(rb)))
+	}
+	return nil
+}
+
+// EmailNotifier sends plain-text alert emails via an SMTP server. SMTP is part
+// of the standard library, so email can be first-class without a new dependency.
+type EmailNotifier struct {
+	addr     string
+	host     string
+	username string
+	password string
+	from     string
+	to       string
+	timeout  time.Duration
+}
+
+// NewEmail constructs an SMTP email notifier.
+func NewEmail(host string, port int, username, password, from, to string) *EmailNotifier {
+	if port == 0 {
+		port = 587
+	}
+	return &EmailNotifier{
+		addr:     net.JoinHostPort(host, strconv.Itoa(port)),
+		host:     host,
+		username: username,
+		password: password,
+		from:     from,
+		to:       to,
+		timeout:  15 * time.Second,
+	}
+}
+
+func (n *EmailNotifier) Name() string { return "email" }
+
+func (n *EmailNotifier) Send(ctx context.Context, ev Event) error {
+	return n.send(ctx, eventTitle(ev), ev.Message)
+}
+
+func (n *EmailNotifier) SendTest(ctx context.Context) error {
+	return n.send(ctx, "indiepg test alert", "This is a test notification from indiepg. If you can read this, email alerts are configured correctly.")
+}
+
+func (n *EmailNotifier) send(ctx context.Context, subject, body string) error {
+	if n.host == "" || n.from == "" || n.to == "" {
+		return core.ValidationError("email notifier missing smtp host, from, or to")
+	}
+	if n.timeout <= 0 {
+		n.timeout = 15 * time.Second
+	}
+
+	dialer := &net.Dialer{Timeout: n.timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", n.addr)
+	if err != nil {
+		return core.ExecError("email smtp connection failed").
+			WithHint("the SMTP server could not be reached; verify the host, port, and firewall")
+	}
+	defer conn.Close()
+
+	c, err := smtp.NewClient(conn, n.host)
+	if err != nil {
+		return core.ExecError("email smtp handshake failed").Wrap(err)
+	}
+	defer c.Close()
+
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: n.host, MinVersion: tls.VersionTLS12}); err != nil {
+			return core.ExecError("email starttls failed").Wrap(err)
+		}
+	}
+	if n.username != "" || n.password != "" {
+		if err := c.Auth(smtp.PlainAuth("", n.username, n.password, n.host)); err != nil {
+			return core.ExecError("email smtp auth failed")
+		}
+	}
+	if err := c.Mail(n.from); err != nil {
+		return core.ExecError("email sender rejected").Wrap(err)
+	}
+	for _, rcpt := range strings.Split(n.to, ",") {
+		rcpt = strings.TrimSpace(rcpt)
+		if rcpt == "" {
+			continue
+		}
+		if err := c.Rcpt(rcpt); err != nil {
+			return core.ExecError("email recipient rejected").Wrap(err)
+		}
+	}
+	w, err := c.Data()
+	if err != nil {
+		return core.ExecError("email data command failed").Wrap(err)
+	}
+	msg := "From: " + n.from + "\r\n" +
+		"To: " + n.to + "\r\n" +
+		"Subject: " + sanitizeHeader(subject) + "\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+		body + "\r\n"
+	if _, err := io.WriteString(w, msg); err != nil {
+		_ = w.Close()
+		return core.ExecError("email write failed").Wrap(err)
+	}
+	if err := w.Close(); err != nil {
+		return core.ExecError("email send failed").Wrap(err)
+	}
+	if err := c.Quit(); err != nil {
+		return core.ExecError("email quit failed").Wrap(err)
+	}
+	return nil
+}
+
+func sanitizeHeader(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return s
 }
 
 // drainClose drains and closes a response body so the underlying connection can
