@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import {
+  Backups,
   backupDestination,
   backupFreshness,
   BackupStatusSummary,
@@ -13,7 +14,47 @@ import {
   restoreTestStatus,
   RunningDuration,
 } from "./Backups";
-import type { BackupRecord, RestoreTestRecord, S3Target } from "@/api/types";
+import type {
+  BackupHistory,
+  BackupRecord,
+  ConfigResponse,
+  RestoreTestRecord,
+  S3Target,
+} from "@/api/types";
+
+const apiMock = vi.hoisted(() => ({
+  backupHistory: vi.fn(),
+  getConfig: vi.fn(),
+  restore: vi.fn(),
+  runBackup: vi.fn(),
+  runRestoreTest: vi.fn(),
+}));
+
+vi.mock("@/api/client", () => {
+  class ApiError extends Error {
+    status: number;
+    code: string;
+    hint?: string;
+
+    constructor(status: number, body: { code?: string; message?: string; hint?: string }) {
+      super(body.message || "Request failed");
+      this.name = "ApiError";
+      this.status = status;
+      this.code = body.code || "internal";
+      this.hint = body.hint;
+    }
+
+    get isAuth() {
+      return this.code === "auth" || this.status === 401;
+    }
+
+    get isLocked() {
+      return this.code === "locked";
+    }
+  }
+
+  return { api: apiMock, ApiError };
+});
 
 // s3 builds an S3Target; override only the fields a case cares about. Defaults to
 // an empty (unconfigured) target so "configured" cases are explicit.
@@ -64,6 +105,60 @@ function rec(over: Partial<BackupRecord>): BackupRecord {
     ...over,
   };
 }
+
+function configResponse(over: Partial<ConfigResponse> = {}): ConfigResponse {
+  return {
+    config: {
+      bind_addr: "127.0.0.1:7420",
+      force_public_bind: false,
+      otlp_endpoint: "",
+      otlp_insecure: false,
+      stanza: "main",
+      backup: s3(),
+      retention_days: 30,
+      schedules: {
+        full_backup: "",
+        incremental_backup: "",
+        restore_test: "",
+        telemetry_sample: "",
+        digest: "",
+      },
+      statement_timeout: 5000,
+      query_limit: 500,
+      pg_socket_dir: "/var/run/postgresql",
+    },
+    backup_secret_is_set: false,
+    backup_cipher_is_set: false,
+    ...over,
+  };
+}
+
+function backupHistory(over: Partial<BackupHistory> = {}): BackupHistory {
+  return {
+    backups: [],
+    restore_tests: [],
+    ...over,
+  };
+}
+
+describe("Backups", () => {
+  it("shows backup storage as a first-class header action", async () => {
+    apiMock.backupHistory.mockResolvedValue(backupHistory());
+    apiMock.getConfig.mockResolvedValue(configResponse());
+
+    render(
+      <MemoryRouter>
+        <Backups />
+      </MemoryRouter>,
+    );
+
+    const storage = await screen.findByRole("button", { name: /^backup storage$/i });
+    expect(storage).toBeVisible();
+
+    fireEvent.click(storage);
+    expect(await screen.findByRole("dialog", { name: /^backup storage$/i })).toBeInTheDocument();
+  });
+});
 
 describe("backupDestination", () => {
   it("reports loading until the config response has arrived", () => {

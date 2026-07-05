@@ -162,9 +162,9 @@ export function Backups() {
           </>
         }
         actions={
-          // One primary action stays a button; the rest (a second backup mode,
-          // verification, restore, storage config) collapse into a single menu so
-          // the header isn't a wall of six equal-weight buttons.
+          // Storage is a first-class setup/maintenance action, not an advanced
+          // overflow item. Keep the less common backup/verification/restore
+          // actions in one menu so the header still scans cleanly.
           <div className="flex flex-wrap items-center gap-2">
             <Button
               onClick={() => setRunType("incr")}
@@ -177,11 +177,10 @@ export function Backups() {
             >
               Back up now
             </Button>
+            <Button variant="outline" onClick={() => setStorageOpen(true)}>
+              Backup storage
+            </Button>
             <DropdownMenu>
-              {/* Style the trigger's own <button> via buttonVariants rather than
-                  `asChild` + <Button>: this is React 18, and our Button isn't a
-                  forwardRef component, so Radix can't get a ref through `asChild`
-                  to anchor/toggle the menu — the trigger would be unclickable. */}
               <DropdownMenuTrigger className={buttonVariants({ variant: "outline" })}>
                 More
                 <ChevronDownIcon data-icon="inline-end" />
@@ -212,9 +211,6 @@ export function Backups() {
 
                 <DropdownMenuSeparator />
                 <DropdownMenuGroup>
-                  <DropdownMenuItem onSelect={() => setStorageOpen(true)}>
-                    Backup storage…
-                  </DropdownMenuItem>
                   <DropdownMenuItem
                     variant="destructive"
                     onSelect={() => setRestoreOpen(true)}
