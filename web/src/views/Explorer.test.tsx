@@ -146,6 +146,24 @@ describe("Explorer", () => {
     expect(screen.getByRole("button", { name: /clear filters/i })).toBeInTheDocument();
   });
 
+  it("opens the column picker and hides a selected column", async () => {
+    renderExplorer();
+    await screen.findByText("alice@example.com");
+
+    fireEvent.keyDown(screen.getByRole("button", { name: /^columns$/i }), { key: "Enter" });
+    const emailOption = await screen.findByRole("menuitemcheckbox", { name: "email" });
+    expect(emailOption).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(emailOption);
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /sort by email/i })).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText("alice@example.com")).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.getByRole("button", { name: /columns 1\/2/i })).toBeInTheDocument();
+  });
+
   it("pages forward only when the page came back full", async () => {
     // A full page (row_count == limit) means there may be more.
     const fullPage = rowsResult({
