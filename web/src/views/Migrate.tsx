@@ -11,6 +11,7 @@
 // overwrites require typing the database name (or OVERWRITE for a cluster).
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { CheckIcon, ClipboardIcon } from "lucide-react";
 import { ApiError, api } from "@/api/client";
 import { bytes, count, dateTime, duration, ago } from "@/lib/format";
 import { usePolling } from "@/lib/hooks";
@@ -1333,6 +1334,20 @@ function isDropTerminal(status: DropoffStatus): boolean {
 // The push command + URLs are minted ONCE and never re-served, so a resumed
 // session (re-attached from the pending list after a reload) has no commands.
 type DropoffCommands = { docker: string; native: string };
+type DropoffCommandVariant = keyof DropoffCommands;
+type DockerDropoffSource = {
+  database: string;
+  container: string;
+  user: string;
+  password: string;
+};
+type NativeDropoffSource = {
+  database: string;
+  host: string;
+  port: string;
+  user: string;
+  password: string;
+};
 
 export function DropoffProgress({
   code,
@@ -1700,34 +1715,247 @@ function DropStatusBadge({ status }: { status: DropoffStatus }) {
  *  these commands and are sensitive, but must be copy-pasteable, so they're shown
  *  in full with a Copy button (the callout above frames them as a password). */
 function DropoffCommand({ commands }: { commands: DropoffCommands }) {
-  const [variant, setVariant] = useState<"docker" | "native">("docker");
-  const command = variant === "docker" ? commands.docker : commands.native;
+  const [variant, setVariant] = useState<DropoffCommandVariant>("docker");
+  const [docker, setDocker] = useState<DockerDropoffSource>({
+    database: "",
+    container: "",
+    user: "postgres",
+    password: "",
+  });
+  const [native, setNative] = useState<NativeDropoffSource>({
+    database: "",
+    host: "",
+    port: "5432",
+    user: "postgres",
+    password: "",
+  });
+  const [generated, setGenerated] = useState(false);
+
+  const dockerReady =
+    docker.database.trim() !== "" && docker.container.trim() !== "" && docker.user.trim() !== "";
+  const nativeReady =
+    native.database.trim() !== "" &&
+    native.host.trim() !== "" &&
+    native.port.trim() !== "" &&
+    native.user.trim() !== "";
+  const ready = variant === "docker" ? dockerReady : nativeReady;
+  const command =
+    variant === "docker"
+      ? buildDockerDropoffCommand(commands.docker, docker)
+      : buildNativeDropoffCommand(commands.native, native);
+
+  const changeVariant = (next: string) => {
+    setVariant(next as DropoffCommandVariant);
+    setGenerated(false);
+  };
+
   return (
-    <div className="mt-3 flex flex-col gap-2">
-      <Tabs value={variant} onValueChange={(v) => setVariant(v as "docker" | "native")}>
+    <div className="mt-3 flex flex-col gap-4">
+      <Tabs value={variant} onValueChange={changeVariant}>
         <TabsList>
           <TabsTrigger value="docker">Docker container</TabsTrigger>
           <TabsTrigger value="native">Native (host / port)</TabsTrigger>
         </TabsList>
       </Tabs>
-      <CommandBlock command={command} />
-      <p className="text-sm text-muted-foreground">
-        {variant === "docker" ? (
-          <>
-            Replace <code>CONTAINER</code> with the Postgres container name and{" "}
-            <code>DBNAME</code> with the database to copy. If the container&apos;s Postgres
-            superuser isn&apos;t <code>postgres</code>, append <code>--user NAME</code>.
-          </>
-        ) : (
-          <>
-            Replace <code>SOURCE_HOST</code>, <code>POSTGRES_USER</code> and <code>DBNAME</code>. Set
-            the password first, e.g. <code>export PGPASSWORD=…</code> — it&apos;s read from the
-            environment or a terminal prompt, never a flag.
-          </>
-        )}
-      </p>
+      {variant === "docker" ? (
+        <DockerDropoffFields value={docker} onChange={setDocker} />
+      ) : (
+        <NativeDropoffFields value={native} onChange={setNative} />
+      )}
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" className="self-start" disabled={!ready} onClick={() => setGenerated(true)}>
+          {generated ? "Update command" : "Generate command"}
+        </Button>
+        <span className="text-sm text-muted-foreground">
+          The generated command is ready to paste as-is on the source server.
+        </span>
+      </div>
+      {generated ? (
+        <CommandBlock command={command} />
+      ) : (
+        <div className="rounded-md border bg-muted/30 p-3 text-sm text-muted-foreground">
+          Enter the source details to generate the copyable command.
+        </div>
+      )}
     </div>
   );
+}
+
+function DockerDropoffFields({
+  value,
+  onChange,
+}: {
+  value: DockerDropoffSource;
+  onChange: (next: DockerDropoffSource) => void;
+}) {
+  const upd = (patch: Partial<DockerDropoffSource>) => onChange({ ...value, ...patch });
+  return (
+    <FieldSet className="rounded-md border p-4">
+      <FieldLegend>Source container</FieldLegend>
+      <FieldGroup>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field>
+            <FieldLabel htmlFor="drop-source-db-docker">Database to copy</FieldLabel>
+            <Input
+              id="drop-source-db-docker"
+              value={value.database}
+              placeholder="myapp"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => upd({ database: e.target.value })}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="drop-source-container">Container name</FieldLabel>
+            <Input
+              id="drop-source-container"
+              value={value.container}
+              placeholder="postgres"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => upd({ container: e.target.value })}
+            />
+          </Field>
+        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field>
+            <FieldLabel htmlFor="drop-source-user-docker">Postgres user</FieldLabel>
+            <Input
+              id="drop-source-user-docker"
+              value={value.user}
+              placeholder="postgres"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => upd({ user: e.target.value })}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="drop-source-password-docker">Password</FieldLabel>
+            <Input
+              id="drop-source-password-docker"
+              type="password"
+              value={value.password}
+              autoComplete="new-password"
+              placeholder="Optional"
+              onChange={(e) => upd({ password: e.target.value })}
+            />
+            <FieldDescription>
+              Leave blank if the container allows local auth; otherwise it is included in the copied
+              command as <code>PGPASSWORD</code>.
+            </FieldDescription>
+          </Field>
+        </div>
+      </FieldGroup>
+    </FieldSet>
+  );
+}
+
+function NativeDropoffFields({
+  value,
+  onChange,
+}: {
+  value: NativeDropoffSource;
+  onChange: (next: NativeDropoffSource) => void;
+}) {
+  const upd = (patch: Partial<NativeDropoffSource>) => onChange({ ...value, ...patch });
+  return (
+    <FieldSet className="rounded-md border p-4">
+      <FieldLegend>Source Postgres</FieldLegend>
+      <FieldGroup>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[2fr_1fr]">
+          <Field>
+            <FieldLabel htmlFor="drop-source-host">Host</FieldLabel>
+            <Input
+              id="drop-source-host"
+              value={value.host}
+              placeholder="db.old-server or 127.0.0.1"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => upd({ host: e.target.value })}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="drop-source-port">Port</FieldLabel>
+            <Input
+              id="drop-source-port"
+              value={value.port}
+              placeholder="5432"
+              onChange={(e) => upd({ port: e.target.value })}
+            />
+          </Field>
+        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Field>
+            <FieldLabel htmlFor="drop-source-db-native">Database to copy</FieldLabel>
+            <Input
+              id="drop-source-db-native"
+              value={value.database}
+              placeholder="myapp"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => upd({ database: e.target.value })}
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="drop-source-user-native">Postgres user</FieldLabel>
+            <Input
+              id="drop-source-user-native"
+              value={value.user}
+              placeholder="postgres"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => upd({ user: e.target.value })}
+            />
+          </Field>
+        </div>
+        <Field>
+          <FieldLabel htmlFor="drop-source-password-native">Password</FieldLabel>
+          <Input
+            id="drop-source-password-native"
+            type="password"
+            value={value.password}
+            autoComplete="new-password"
+            placeholder="Optional"
+            onChange={(e) => upd({ password: e.target.value })}
+          />
+          <FieldDescription>
+            Leave blank to be prompted on the source server; otherwise it is included in the copied
+            command as <code>PGPASSWORD</code>.
+          </FieldDescription>
+        </Field>
+      </FieldGroup>
+    </FieldSet>
+  );
+}
+
+function buildDockerDropoffCommand(template: string, source: DockerDropoffSource): string {
+  const user = source.user.trim() || "postgres";
+  let command = template
+    .replace("--db DBNAME", `--db ${shellQuote(source.database.trim())}`)
+    .replace("--docker CONTAINER", `--docker ${shellQuote(source.container.trim())}`);
+  command += ` --user ${shellQuote(user)}`;
+  return withOptionalPGPassword(command, source.password);
+}
+
+function buildNativeDropoffCommand(template: string, source: NativeDropoffSource): string {
+  const port = source.port.trim() || "5432";
+  const user = source.user.trim() || "postgres";
+  const command = template
+    .replace("--db DBNAME", `--db ${shellQuote(source.database.trim())}`)
+    .replace("--host SOURCE_HOST", `--host ${shellQuote(source.host.trim())}`)
+    .replace("--port 5432", `--port ${shellQuote(port)}`)
+    .replace("--user POSTGRES_USER", `--user ${shellQuote(user)}`);
+  return withOptionalPGPassword(command, source.password);
+}
+
+function withOptionalPGPassword(command: string, password: string): string {
+  if (password === "") return command;
+  return command.replace("| INDIEPG_DUMP_URL=", `| PGPASSWORD=${shellQuote(password)} INDIEPG_DUMP_URL=`);
+}
+
+function shellQuote(value: string): string {
+  if (value === "") return "''";
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** A single-command copy block, matching the Extensions "exactly what ran" view. */
@@ -1751,6 +1979,7 @@ function CommandBlock({ command }: { command: string }) {
         className="absolute right-2 top-2 h-7"
         onClick={copy}
       >
+        {copied ? <CheckIcon data-icon="inline-start" /> : <ClipboardIcon data-icon="inline-start" />}
         {copied ? "Copied" : "Copy"}
       </Button>
       <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 pr-20 text-[13px] leading-relaxed text-foreground">

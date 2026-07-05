@@ -81,9 +81,9 @@ const CREATED: CreateDropoffResult = {
   // Far-future expiry so the countdown reads a positive "Expires in …".
   expires_at: "2999-01-01T00:00:00Z",
   command_docker:
-    "curl -fsSL https://example/migrate-push.sh | sh -s -- --dump-url 'https://s3/dump?sig=AAA' --meta-url 'https://s3/meta?sig=BBB' --db DBNAME --docker CONTAINER",
+    "curl -fsSL https://example/migrate-push.sh | INDIEPG_DUMP_URL='https://s3/dump?sig=AAA' INDIEPG_META_URL='https://s3/meta?sig=BBB' sh -s -- --db DBNAME --docker CONTAINER",
   command_native:
-    "curl -fsSL https://example/migrate-push.sh | sh -s -- --dump-url 'https://s3/dump?sig=AAA' --meta-url 'https://s3/meta?sig=BBB' --db DBNAME --host SOURCE_HOST --port 5432 --user POSTGRES_USER",
+    "curl -fsSL https://example/migrate-push.sh | INDIEPG_DUMP_URL='https://s3/dump?sig=AAA' INDIEPG_META_URL='https://s3/meta?sig=BBB' sh -s -- --db DBNAME --host SOURCE_HOST --port 5432 --user POSTGRES_USER",
 };
 
 const DROP: DropoffSession = {
@@ -345,16 +345,49 @@ describe("Migrate — drop-off link mode", () => {
     expect(startBtn()).toBeEnabled();
   });
 
-  it("shows the paste command with a Copy button and a live expiry countdown", () => {
+  it("generates a paste-ready Docker command before showing Copy", () => {
     pollState.current = state<DropoffSession>({ data: { ...DROP, status: "waiting_for_upload" } });
     render(<DropoffProgress {...mintedProps()} />);
 
-    // The full docker command (presigned URLs and all) is shown so it can be copied.
-    expect(screen.getByText(CREATED.command_docker)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /generate command/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /^copy$/i })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/database to copy/i), { target: { value: "shop" } });
+    fireEvent.change(screen.getByLabelText(/container name/i), { target: { value: "pg-main" } });
+    fireEvent.click(screen.getByRole("button", { name: /generate command/i }));
+
+    expect(
+      screen.getByText(
+        "curl -fsSL https://example/migrate-push.sh | INDIEPG_DUMP_URL='https://s3/dump?sig=AAA' INDIEPG_META_URL='https://s3/meta?sig=BBB' sh -s -- --db 'shop' --docker 'pg-main' --user 'postgres'",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(CREATED.command_docker)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^copy$/i })).toBeInTheDocument();
     expect(screen.getByText(/expires in/i)).toBeInTheDocument();
     // And the password-handling safety callout is present.
     expect(screen.getByText(/treat these links like a password/i)).toBeInTheDocument();
+  });
+
+  it("generates a native command with source fields, password, and shell quoting", () => {
+    pollState.current = state<DropoffSession>({ data: { ...DROP, status: "waiting_for_upload" } });
+    render(<DropoffProgress {...mintedProps()} />);
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /native/i }), { button: 0 });
+    fireEvent.change(screen.getByLabelText(/host/i), { target: { value: "db.old-server" } });
+    fireEvent.change(screen.getByLabelText(/port/i), { target: { value: "6543" } });
+    fireEvent.change(screen.getByLabelText(/database to copy/i), {
+      target: { value: "customer's db" },
+    });
+    fireEvent.change(screen.getByLabelText(/postgres user/i), { target: { value: "app user" } });
+    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "s'ec ret" } });
+    fireEvent.click(screen.getByRole("button", { name: /generate command/i }));
+
+    expect(
+      screen.getByText(
+        "curl -fsSL https://example/migrate-push.sh | PGPASSWORD='s'\\''ec ret' INDIEPG_DUMP_URL='https://s3/dump?sig=AAA' INDIEPG_META_URL='https://s3/meta?sig=BBB' sh -s -- --db 'customer'\\''s db' --host 'db.old-server' --port '6543' --user 'app user'",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(CREATED.command_native)).not.toBeInTheDocument();
   });
 
   it("an expired link swaps the command for a clear callout and offers Start another", () => {

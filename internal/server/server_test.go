@@ -33,6 +33,13 @@ func newTestServer(t *testing.T) (*Server, *store.Store) {
 	// Install an admin password so login works.
 	authn := auth.New(st, auth.DefaultLockoutPolicy(), defaultSessionTTL)
 	require.NoError(t, authn.SetPassword(ctx, testPassword))
+	require.NoError(t, st.SaveInstance(ctx, store.Instance{
+		InstanceID:   "test-instance",
+		Label:        "test panel",
+		Hostname:     "test-host",
+		PanelVersion: "test",
+		CreatedAt:    time.Now().UTC(),
+	}))
 
 	cfg := config.Default()
 	srv, err := newServer(cfg, st, core.Discard(), authn, testDist(), defaultSessionTTL)
