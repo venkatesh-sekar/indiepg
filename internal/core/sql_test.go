@@ -40,6 +40,43 @@ func TestValidateIdentifier(t *testing.T) {
 	}
 }
 
+func TestValidateCatalogName(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		// Names that exist in real databases and MUST be browsable even though
+		// ValidateIdentifier refuses them.
+		{"public schema", "public", false},
+		{"prisma User table", "User", false},
+		{"reserved word user", "user", false},
+		{"hyphenated", "my-app", false},
+		{"with space", "My Table", false},
+		{"mixed case", "OrderItems", false},
+		{"unicode", "café", false},
+		{"quote char is inert (bound/quoted downstream)", `a"b`, false},
+		{"sixty three ok", "a12345678901234567890123456789012345678901234567890123456789012", false},
+		// The only true impossibilities.
+		{"empty", "", true},
+		{"over max length", "a123456789012345678901234567890123456789012345678901234567890123", true},
+		{"newline", "a\nb", true},
+		{"nul", "a\x00b", true},
+		{"escape char", "a\x1bb", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCatalogName(tc.input, "table")
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Equal(t, CodeValidation, CodeOf(err))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestQuoteIdent(t *testing.T) {
 	require.Equal(t, `"users"`, QuoteIdent("users"))
 	require.Equal(t, `"My Table"`, QuoteIdent("My Table"))

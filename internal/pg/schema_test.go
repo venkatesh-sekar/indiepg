@@ -24,7 +24,14 @@ func TestListDatabases_NotConnected(t *testing.T) {
 
 func TestListTables_InvalidDatabase(t *testing.T) {
 	m := New(Options{Config: config.Default()})
-	_, err := m.ListTables(context.Background(), "bad name!")
+	// Catalog-name rules: an existing database may carry spaces/hyphens/mixed
+	// case, so only true impossibilities (empty, control chars, overlength) are
+	// validation errors.
+	_, err := m.ListTables(context.Background(), "bad\nname")
+	require.Error(t, err)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+
+	_, err = m.ListTables(context.Background(), "")
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
 }
@@ -44,11 +51,18 @@ func TestDescribeTable_ValidationOrder(t *testing.T) {
 		db, schema, tbl string
 		wantCode        core.Code
 	}{
-		{"bad database", "1bad", "app", "users", core.CodeValidation},
-		{"bad schema", "appdb", "pub lic", "users", core.CodeValidation},
-		{"reserved schema", "appdb", "public", "users", core.CodeValidation},
-		{"bad table", "appdb", "app", "drop;", core.CodeValidation},
-		{"reserved table", "appdb", "app", "select", core.CodeValidation},
+		// Catalog-name rules: these name EXISTING objects, so only true
+		// impossibilities are validation errors. Real-world names ("public",
+		// Prisma's "User", hyphens, spaces) pass validation and proceed to the
+		// not-connected guard (CodeInternal here, no live cluster in tests).
+		{"empty database", "", "app", "users", core.CodeValidation},
+		{"control-char schema", "appdb", "pub\nlic", "users", core.CodeValidation},
+		{"empty table", "appdb", "app", "", core.CodeValidation},
+		{"overlong table", "appdb", "app", strings.Repeat("x", 64), core.CodeValidation},
+		{"public schema browsable", "appdb", "public", "users", core.CodeInternal},
+		{"prisma User table browsable", "appdb", "public", "User", core.CodeInternal},
+		{"hyphenated database browsable", "my-app", "public", "users", core.CodeInternal},
+		{"reserved-word table browsable", "appdb", "public", "select", core.CodeInternal},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

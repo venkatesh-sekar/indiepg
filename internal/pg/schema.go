@@ -88,13 +88,16 @@ WHERE c.relkind IN ('r', 'p')
   AND n.nspname NOT LIKE 'pg_toast%'
 ORDER BY n.nspname, c.relname`
 
-// ListTables returns the user tables in the given database. The database name is
-// validated; because pgx pools are bound to a single database, listing a
-// database other than the pool's connect database requires opening a transient
-// connection to it over the same socket. To keep the read-only guarantee, that
-// transient connection also connects as the read-only role.
+// ListTables returns the user tables in the given database. The database name
+// is gated with ValidateCatalogName — it names an EXISTING database (possibly
+// migrated in with hyphens/mixed case), so the stricter create-time
+// ValidateIdentifier would wrongly refuse it. Because pgx pools are bound to a
+// single database, listing a database other than the pool's connect database
+// requires opening a transient connection to it over the same socket. To keep
+// the read-only guarantee, that transient connection also connects as the
+// read-only role.
 func (m *Manager) ListTables(ctx context.Context, database string) ([]TableInfo, error) {
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return nil, err
 	}
 	pool := m.ReadPool()
@@ -157,17 +160,19 @@ JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relname = $2`
 
 // DescribeTable returns a single table's columns plus its size and row
-// estimate. database/schema/table are all validated; the catalog lookups bind
+// estimate. database/schema/table name EXISTING objects, so they are gated
+// with ValidateCatalogName (ValidateIdentifier would refuse the "public"
+// schema or a Prisma-style "User" table); the catalog lookups bind
 // schema/table as query parameters. Returns *core.Error CodeNotFound if the
 // table does not exist.
 func (m *Manager) DescribeTable(ctx context.Context, database, schema, table string) (*TableInfo, error) {
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return nil, err
 	}
-	if err := core.ValidateIdentifier(schema, "schema"); err != nil {
+	if err := core.ValidateCatalogName(schema, "schema"); err != nil {
 		return nil, err
 	}
-	if err := core.ValidateIdentifier(table, "table"); err != nil {
+	if err := core.ValidateCatalogName(table, "table"); err != nil {
 		return nil, err
 	}
 	if m.ReadPool() == nil {

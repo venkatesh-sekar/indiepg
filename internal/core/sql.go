@@ -73,6 +73,37 @@ func ValidateIdentifier(value, kind string) error {
 	return nil
 }
 
+// ValidateCatalogName checks a name that refers to an EXISTING object read
+// back from the catalog (a database, schema, or table being browsed). Unlike
+// ValidateIdentifier — which gates names the panel *creates* — this must
+// accept anything Postgres itself allows as a quoted identifier: reserved
+// words ("user", "public"), mixed case, hyphens, spaces, unicode. A migrated
+// or externally-created database legitimately contains such names.
+//
+// It only rejects what can never be a live identifier: empty, longer than
+// Postgres's 63-byte limit, or containing NUL/control characters. Callers
+// must STILL bind the name as a query parameter or pass it through QuoteIdent
+// — this gate is not an injection defense, the quoting/binding is.
+func ValidateCatalogName(value, kind string) error {
+	if kind == "" {
+		kind = "identifier"
+	}
+	if value == "" {
+		return ValidationError("%s name cannot be empty", kind).
+			WithHint("provide a name")
+	}
+	if len(value) > MaxIdentifierLength {
+		return ValidationError("%s name exceeds maximum length (%d > %d)", kind, len(value), MaxIdentifierLength)
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return ValidationError("invalid %s name", kind).
+				WithHint("control characters are not allowed")
+		}
+	}
+	return nil
+}
+
 // IsValidIdentifier reports whether value passes ValidateIdentifier.
 func IsValidIdentifier(value string) bool {
 	return ValidateIdentifier(value, "identifier") == nil

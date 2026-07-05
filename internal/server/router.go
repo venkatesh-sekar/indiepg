@@ -74,6 +74,13 @@ func (s *Server) buildRouter() http.Handler {
 			pr.Post("/databases/new-app", s.handleNewApp)
 			pr.Delete("/databases/{name}", s.handleDropDatabase)
 
+			// Table explorer (read-only browsing on the readonly role): the
+			// per-database table list and filtered/sorted/paginated row pages.
+			// POST for the rows because the request is a structured body, but
+			// it never mutates — the server builds parameter-bound SQL only.
+			pr.Get("/databases/{name}/tables", s.handleListTables)
+			pr.Post("/databases/{name}/table-rows", s.handleTableRows)
+
 			// Extensions (per-database): list installed + available, install
 			// (tiered: plain / apt package / preload+restart), update, and drop.
 			pr.Get("/extensions", s.handleListExtensions)
