@@ -9,7 +9,7 @@ import { Layout } from "@/components/Layout";
 import { Spinner } from "@/components/ui";
 import { Login } from "@/views/Login";
 import { Dashboard } from "@/views/Dashboard";
-import { Query } from "@/views/Query";
+import { Data } from "@/views/Data";
 import { RolesDatabases } from "@/views/RolesDatabases";
 import { Extensions } from "@/views/Extensions";
 import { Backups } from "@/views/Backups";
@@ -31,7 +31,9 @@ export default function App() {
           }
         >
           <Route index element={<Dashboard />} />
-          <Route path="query" element={<Query />} />
+          <Route path="data" element={<Data />} />
+          {/* The old Query page merged into Data; keep bookmarks working. */}
+          <Route path="query" element={<Navigate to="/data?tab=sql" replace />} />
           <Route path="roles" element={<RolesDatabases />} />
           <Route path="extensions" element={<Extensions />} />
           <Route path="backups" element={<Backups />} />

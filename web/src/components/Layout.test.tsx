@@ -20,7 +20,7 @@ function renderShell(initial = "/") {
       <Routes>
         <Route element={<Layout />}>
           <Route index element={<div>Dashboard view</div>} />
-          <Route path="query" element={<div>Query view</div>} />
+          <Route path="data" element={<div>Data view</div>} />
           <Route path="settings" element={<div>Settings view</div>} />
         </Route>
         <Route path="/login" element={<div>Login screen</div>} />
@@ -38,7 +38,7 @@ describe("Layout shell", () => {
     renderShell("/");
     for (const label of [
       "Dashboard",
-      "Query",
+      "Data",
       "Roles & Databases",
       "Backups",
       "Alerts",
@@ -52,14 +52,14 @@ describe("Layout shell", () => {
   });
 
   it("shows the current view's label in the top bar", () => {
-    renderShell("/query");
-    // "Query" appears both as the nav link and the header title.
-    expect(screen.getAllByText("Query").length).toBeGreaterThanOrEqual(2);
+    renderShell("/data");
+    // "Data" appears both as the nav link and the header title.
+    expect(screen.getAllByText("Data").length).toBeGreaterThanOrEqual(2);
   });
 
   it("marks the current route's nav item as active", () => {
-    renderShell("/query");
-    expect(screen.getByRole("link", { name: "Query" })).toHaveAttribute(
+    renderShell("/data");
+    expect(screen.getByRole("link", { name: "Data" })).toHaveAttribute(
       "data-active",
       "true",
     );

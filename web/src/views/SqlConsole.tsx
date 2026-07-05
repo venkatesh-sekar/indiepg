@@ -1,18 +1,12 @@
-// Query view: read-only SQL editor with an explicit, unmissable read-only
-// affordance + a results table. The server enforces read-only at the DB level
+// SQL console: the read-only SQL editor + results table, embedded as the "SQL"
+// tab of the Data page. The server enforces read-only at the DB level
 // (indiepg_readonly role) and auto-LIMITs — this UI makes that visible.
 
 import { useState, type KeyboardEvent } from "react";
 import { ApiError, api } from "@/api/client";
 import { millis, count } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import {
-  Badge,
-  Callout,
-  ErrorNotice,
-  PageHeader,
-  ReadOnlyBadge,
-} from "@/components/ui";
+import { Badge, Callout, ErrorNotice } from "@/components/ui";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Spinner as InlineSpinner } from "@/components/ui/spinner";
@@ -32,7 +26,7 @@ const SAMPLES: Array<{ label: string; sql: string }> = [
   { label: "Database sizes", sql: "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size\nFROM pg_database\nORDER BY pg_database_size(datname) DESC;" },
 ];
 
-export function Query() {
+export function SqlConsole() {
   const [sql, setSql] = useState("SELECT now();");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
@@ -63,13 +57,7 @@ export function Query() {
   };
 
   return (
-    <div className="mx-auto flex max-w-[1100px] flex-col gap-5">
-      <PageHeader
-        title="Query"
-        description="Run SELECT queries against your database. This is a safe, look-only window."
-        actions={<ReadOnlyBadge />}
-      />
-
+    <div className="flex flex-col gap-5">
       <Callout tone="info" title="This editor is read-only">
         It connects through a role that <strong>cannot change or delete any data</strong> — even
         if you try. Long queries are stopped automatically and results are capped so nothing can

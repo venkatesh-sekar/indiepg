@@ -50,6 +50,9 @@ import type {
   RunBackupStarted,
   SessionInfo,
   SingleDBMigrationRequest,
+  TableInfo,
+  TableRowsRequest,
+  TableRowsResult,
   TestChannelRequest,
   UpdateConfigRequest,
   UpgradeStatus,
@@ -210,6 +213,26 @@ export const api = {
   // query ------------------------------------------------------------------
   runQuery(sql: string, signal?: AbortSignal): Promise<QueryResult> {
     return request<QueryResult>("/query", { method: "POST", body: { sql }, signal });
+  },
+
+  // table explorer (read-only browsing) --------------------------------------
+  listTables(database: string, signal?: AbortSignal): Promise<TableInfo[]> {
+    return request<TableInfo[]>(`/databases/${encodeURIComponent(database)}/tables`, {
+      signal,
+    });
+  },
+  // One filtered/sorted page of a table. POST because the request is a
+  // structured body; the server only ever builds parameter-bound read SQL on
+  // the read-only role.
+  tableRows(
+    database: string,
+    req: TableRowsRequest,
+    signal?: AbortSignal,
+  ): Promise<TableRowsResult> {
+    return request<TableRowsResult>(
+      `/databases/${encodeURIComponent(database)}/table-rows`,
+      { method: "POST", body: req, signal },
+    );
   },
 
   // roles & databases ------------------------------------------------------

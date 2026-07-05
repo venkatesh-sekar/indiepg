@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { Query } from "./Query";
+import { SqlConsole } from "./SqlConsole";
 import { api } from "@/api/client";
 import type { QueryResult } from "@/api/types";
 
@@ -27,10 +27,9 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Query", () => {
+describe("SqlConsole", () => {
   it("shows the read-only affordance and the editor", () => {
-    render(<Query />);
-    expect(screen.getByText("Read-only")).toBeInTheDocument();
+    render(<SqlConsole />);
     expect(screen.getByLabelText("SQL query editor")).toBeInTheDocument();
     // The read-only guarantee is stated, not hidden.
     expect(screen.getByText(/cannot change or delete any data/i)).toBeInTheDocument();
@@ -38,7 +37,7 @@ describe("Query", () => {
 
   it("runs the query and renders the results table with a NULL cell", async () => {
     vi.spyOn(api, "runQuery").mockResolvedValue(result());
-    render(<Query />);
+    render(<SqlConsole />);
 
     fireEvent.click(screen.getByRole("button", { name: /run query/i }));
 
@@ -52,7 +51,7 @@ describe("Query", () => {
   });
 
   it("loads a sample into the editor when its button is clicked", () => {
-    render(<Query />);
+    render(<SqlConsole />);
     fireEvent.click(screen.getByRole("button", { name: "Database sizes" }));
     const editor = screen.getByLabelText("SQL query editor") as HTMLTextAreaElement;
     expect(editor.value).toContain("pg_database_size");
@@ -60,7 +59,7 @@ describe("Query", () => {
 
   it("surfaces the auto-LIMIT safety messaging when results are capped", async () => {
     vi.spyOn(api, "runQuery").mockResolvedValue(result({ limited: true, row_count: 1, rows: [[1, "alice"]] }));
-    render(<Query />);
+    render(<SqlConsole />);
 
     fireEvent.click(screen.getByRole("button", { name: /run query/i }));
 
@@ -69,7 +68,7 @@ describe("Query", () => {
   });
 
   it("disables Run query when the editor is empty", () => {
-    render(<Query />);
+    render(<SqlConsole />);
     const editor = screen.getByLabelText("SQL query editor");
     fireEvent.change(editor, { target: { value: "   " } });
     expect(screen.getByRole("button", { name: /run query/i })).toBeDisabled();

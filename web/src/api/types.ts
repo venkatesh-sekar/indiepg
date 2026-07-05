@@ -148,6 +148,73 @@ export interface QueryResult {
 }
 
 // ---------------------------------------------------------------------------
+// Table explorer (internal/pg explore, internal/server handlers_explore)
+// ---------------------------------------------------------------------------
+
+export interface TableInfo {
+  schema: string;
+  name: string;
+  /** Planner estimate (reltuples) — cheap, may lag reality. */
+  row_estimate: number;
+  size_bytes: number;
+}
+
+export type ExploreFilterOp =
+  | "eq"
+  | "neq"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "like"
+  | "ilike"
+  | "in"
+  | "is_null"
+  | "not_null";
+
+export interface ExploreFilter {
+  column: string;
+  op: ExploreFilterOp;
+  /** Operand for scalar ops; ignored for is_null/not_null/in. */
+  value: string;
+  /** Operand list for "in". */
+  values?: string[];
+}
+
+export interface ExploreSort {
+  column: string;
+  desc: boolean;
+}
+
+export interface TableRowsRequest {
+  schema: string;
+  table: string;
+  filters: ExploreFilter[];
+  sort: ExploreSort[];
+  limit: number;
+  offset: number;
+}
+
+export interface ExploreColumn {
+  name: string;
+  data_type: string;
+  not_null: boolean;
+  default?: string;
+}
+
+/** How TableRowsResult.total should be read. */
+export type TotalKind = "exact" | "estimate" | "at_least";
+
+export interface TableRowsResult {
+  columns: ExploreColumn[];
+  rows: Array<Array<string | number | boolean | null>>;
+  row_count: number;
+  total: number;
+  total_kind: TotalKind;
+  duration_ms: number;
+}
+
+// ---------------------------------------------------------------------------
 // Roles & databases (internal/pg, internal/pg/admin)
 // ---------------------------------------------------------------------------
 

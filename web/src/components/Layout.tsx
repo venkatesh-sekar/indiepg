@@ -12,7 +12,7 @@ import {
   LayoutDashboard,
   LogOut,
   Settings,
-  SquareTerminal,
+  Table2,
   type LucideIcon,
 } from "lucide-react";
 import { useSession } from "@/auth/SessionContext";
@@ -43,7 +43,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
-  { to: "/query", label: "Query", icon: SquareTerminal },
+  { to: "/data", label: "Data", icon: Table2 },
   { to: "/roles", label: "Roles & Databases", icon: Database },
   { to: "/extensions", label: "Extensions", icon: Blocks },
   { to: "/backups", label: "Backups", icon: Archive },
