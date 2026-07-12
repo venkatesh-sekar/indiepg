@@ -144,12 +144,33 @@ func TestCreateDatabase(t *testing.T) {
 	})
 }
 
+func TestCreateSchema(t *testing.T) {
+	got, err := CreateSchema("app", "app_owner")
+	require.NoError(t, err)
+	require.Equal(t, `CREATE SCHEMA "app" AUTHORIZATION "app_owner";`, got)
+
+	_, err = CreateSchema("bad-name", "app_owner")
+	require.Error(t, err)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+
+	_, err = CreateSchema("app", "bad owner")
+	require.Error(t, err)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+}
+
 func TestGrant(t *testing.T) {
 	t.Run("readonly", func(t *testing.T) {
 		got, err := Grant(AccessReadonly, "ro", "appdb", "public")
 		require.NoError(t, err)
 		require.Len(t, got, 6)
 		require.Equal(t, `GRANT CONNECT ON DATABASE "appdb" TO "ro";`, got[0])
+	})
+	t.Run("create includes readwrite plus schema create", func(t *testing.T) {
+		got, err := Grant(AccessCreate, "builder", "appdb", "app")
+		require.NoError(t, err)
+		joined := strings.Join(got, "\n")
+		require.Contains(t, joined, `GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "app" TO "builder";`)
+		require.Contains(t, joined, `GRANT CREATE ON SCHEMA "app" TO "builder";`)
 	})
 	t.Run("readwrite includes readonly plus writes", func(t *testing.T) {
 		got, err := Grant(AccessReadwrite, "rw", "appdb", "public")
@@ -188,6 +209,13 @@ func TestRevoke(t *testing.T) {
 		require.Contains(t, joined, `REVOKE CONNECT ON DATABASE "appdb" FROM "ro";`)
 		require.Contains(t, joined, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "ro";`)
 		require.Contains(t, joined, `ALTER DEFAULT PRIVILEGES IN SCHEMA "public" REVOKE SELECT ON TABLES FROM "ro";`)
+	})
+	t.Run("create drops schema create and cumulative access", func(t *testing.T) {
+		got, err := Revoke(AccessCreate, "builder", "appdb", "app")
+		require.NoError(t, err)
+		joined := strings.Join(got, "\n")
+		require.Contains(t, joined, `REVOKE CREATE ON SCHEMA "app" FROM "builder";`)
+		require.Contains(t, joined, `REVOKE CONNECT ON DATABASE "appdb" FROM "builder";`)
 	})
 	t.Run("readwrite drops writes then readonly", func(t *testing.T) {
 		got, err := Revoke(AccessReadwrite, "rw", "appdb", "public")

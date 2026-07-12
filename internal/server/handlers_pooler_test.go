@@ -99,6 +99,15 @@ func TestPoolerEnable_EmptyRolesRejected(t *testing.T) {
 	require.False(t, enabled, "a rejected request must not enable the pooler")
 }
 
+func TestPoolerUpdateRequiresExplicitDatabaseAllowlist(t *testing.T) {
+	srv, _ := newTestServer(t)
+	token := login(t, srv, testPassword)
+	rec := authedRequest(t, srv, http.MethodPut, "/api/pooler", token,
+		map[string]any{"roles": []string{"app"}})
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), "database allowlist")
+}
+
 // A typo'd workload profile is a 400 (ParseWorkloadProfile refuses to silently
 // mis-size the pool), again before any install/PG side effect.
 func TestPoolerEnable_UnknownProfileRejected(t *testing.T) {

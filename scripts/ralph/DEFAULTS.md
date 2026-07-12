@@ -33,6 +33,11 @@ balanced). Parameters needing a restart: `shared_buffers`, `max_connections`,
 
 Most-secure default: local socket + loopback only, **no remote auth**.
 
+The panel may deliberately widen this after a typed confirmation. Private mode
+adds SCRAM rules only for RFC1918/ULA ranges followed by explicit reject rules;
+public mode adds SCRAM rules for all addresses. Neither opt-in mode enables
+`trust`/plain auth or TLS, and local-only remains the shipped default.
+
 ```
 local   all             postgres                                peer
 local   all             all                                     peer
@@ -72,6 +77,9 @@ Pool sizing math (coordinated with PG `max_connections`):
 
 Config writes: atomic, owner `pgbouncer`, perms `0640`, reload via SIGHUP
 (`systemctl reload`), restart as fallback; verify it's still running after.
+The panel may replace the catch-all route with an explicit database allowlist
+and may bind a confirmed IP/all-interface listener; the upstream PostgreSQL
+connection remains loopback-only and SCRAM auth remains mandatory.
 
 ## Safety conventions from `sm` worth preserving
 

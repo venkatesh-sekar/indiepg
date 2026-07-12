@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { PoolerPanel } from "./Pooler";
 import { api, ApiError } from "@/api/client";
-import type { PoolRecommendation, PoolerStatus, RoleInfo } from "@/api/types";
+import type { DatabaseInfo, PoolRecommendation, PoolerStatus, RoleInfo } from "@/api/types";
 
 function pool(over: Partial<PoolRecommendation> = {}): PoolRecommendation {
   return {
@@ -23,6 +23,10 @@ function status(over: Partial<PoolerStatus> = {}): PoolerStatus {
     host: "127.0.0.1",
     listen_port: 6432,
     pool: pool(),
+    pooled_roles: [],
+    databases: [],
+    listen_addr: "127.0.0.1",
+    profile: "mixed",
     ...over,
   };
 }
@@ -31,12 +35,17 @@ function role(name: string, over: Partial<RoleInfo> = {}): RoleInfo {
   return { name, can_login: true, is_superuser: false, ...over };
 }
 
+function database(name = "appdb"): DatabaseInfo {
+  return { name, owner: "app_owner", size_bytes: 1024 };
+}
+
 function renderPanel(props: Partial<Parameters<typeof PoolerPanel>[0]> = {}) {
   const onChanged = vi.fn();
   render(
     <PoolerPanel
       status={status()}
       roles={[role("app")]}
+      databases={[database()]}
       onChanged={onChanged}
       {...props}
     />,
@@ -66,6 +75,32 @@ describe("PoolerPanel — enabled", () => {
     expect(screen.getByText("The connection pooler is on")).toBeInTheDocument();
     expect(screen.getByText("Pool sizing unavailable")).toBeInTheDocument();
   });
+
+  it("adds roles and databases while running through a confirmed live configuration update", async () => {
+    const update = vi.spyOn(api, "updatePooler").mockResolvedValue({
+      pooled_roles: ["app", "worker"], pool: pool(), config_changed: true,
+      userlist_changed: true, reloaded: true, restarted: false, running: true,
+    });
+    const onChanged = vi.fn();
+    render(
+      <PoolerPanel
+        status={status({ enabled: true, pooled_roles: ["app"], databases: ["appdb"] })}
+        roles={[role("app"), role("worker")]}
+        databases={[database("appdb"), database("jobs")]}
+        onChanged={onChanged}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("worker"));
+    fireEvent.click(screen.getByLabelText("jobs"));
+    fireEvent.click(screen.getByRole("button", { name: "Save PgBouncer configuration" }));
+    expect(screen.getByText(/live reload without dropping established connections/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    expect(update).toHaveBeenCalledWith({
+      roles: ["app", "worker"], databases: ["appdb", "jobs"], profile: "mixed",
+      listen_addr: "127.0.0.1", confirm: "",
+    });
+  });
 });
 
 describe("PoolerPanel — disabled", () => {
@@ -93,6 +128,7 @@ describe("PoolerPanel — disabled", () => {
     const btn = screen.getByRole("button", { name: /enable connection pooler/i });
     expect(btn).toBeDisabled();
     fireEvent.click(screen.getByLabelText("app"));
+    fireEvent.click(screen.getByLabelText("appdb"));
     expect(btn).toBeEnabled();
   });
 
@@ -100,6 +136,7 @@ describe("PoolerPanel — disabled", () => {
     renderPanel({ status: status({ pool: null }), roles: [role("app")] });
     expect(screen.getByText("Postgres is unreachable")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("app"));
+    fireEvent.click(screen.getByLabelText("appdb"));
     expect(
       screen.getByRole("button", { name: /enable connection pooler/i }),
     ).toBeDisabled();
@@ -132,40 +169,41 @@ describe("PoolerPanel — disabled", () => {
         config_changed: true,
         userlist_changed: true,
         reloaded: false,
+        restarted: false,
         running: true,
       });
     const { onChanged } = renderPanel({ roles: [role("app")] });
 
     fireEvent.click(screen.getByLabelText("app"));
+    fireEvent.click(screen.getByLabelText("appdb"));
     fireEvent.click(
       screen.getByRole("button", { name: /enable connection pooler/i }),
     );
 
-    // The confirm spells out the three system effects + the routed role.
+    // The confirm spells out installation/startup and the routed allowlists.
     expect(screen.getByText("Enable the connection pooler?")).toBeInTheDocument();
-    expect(screen.getByText(/Install the PgBouncer package/)).toBeInTheDocument();
-    expect(screen.getByText(/Start the PgBouncer service/)).toBeInTheDocument();
-    expect(
-      screen.getByText(/Allow 1 role to connect through the pooler/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/installed, enabled at boot, and started now/i)).toBeInTheDocument();
+    expect(screen.getByText(/selected 1 database/i)).toBeInTheDocument();
     expect(
       screen.getByText((_, el) => el?.tagName === "STRONG" && el.textContent === "app"),
     ).toBeInTheDocument();
     // Honest about the blast radius: no Postgres restart, no data touched.
-    expect(screen.getByText(/does not touch your data/i)).toBeInTheDocument();
+    expect(screen.getByText(/does not touch data/i)).toBeInTheDocument();
     // Explicit that the user must repoint apps — the pooler does not reroute them.
     expect(
-      screen.getByText(/won't move any app over by itself/i),
+      screen.getByText(/not repointed automatically/i),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(/change an app's connection string/i),
-    ).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole("button", { name: "Enable pooler" }));
 
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
     // Roles are sent; max_connections is NOT (server sizes the pool).
-    expect(spy).toHaveBeenCalledWith({ roles: ["app"] });
+    expect(spy).toHaveBeenCalledWith({
+      roles: ["app"],
+      databases: ["appdb"],
+      profile: "mixed",
+      listen_addr: "127.0.0.1",
+      confirm: "",
+    });
   });
 
   it("surfaces a failed enable without closing the dialog or signalling success", async () => {
@@ -178,6 +216,7 @@ describe("PoolerPanel — disabled", () => {
     const { onChanged } = renderPanel({ roles: [role("app")] });
 
     fireEvent.click(screen.getByLabelText("app"));
+    fireEvent.click(screen.getByLabelText("appdb"));
     fireEvent.click(
       screen.getByRole("button", { name: /enable connection pooler/i }),
     );
@@ -201,6 +240,7 @@ describe("PoolerPanel — disabling (enabled view)", () => {
       <PoolerPanel
         status={status({ enabled: true })}
         roles={[role("app")]}
+        databases={[database()]}
         onChanged={vi.fn()}
       />,
     );
@@ -210,7 +250,7 @@ describe("PoolerPanel — disabling (enabled view)", () => {
 
     // Off: no disable affordance (the off view offers enable instead).
     rerender(
-      <PoolerPanel status={status()} roles={[role("app")]} onChanged={vi.fn()} />,
+      <PoolerPanel status={status()} roles={[role("app")]} databases={[database()]} onChanged={vi.fn()} />,
     );
     expect(
       screen.queryByRole("button", { name: /disable connection pooler/i }),

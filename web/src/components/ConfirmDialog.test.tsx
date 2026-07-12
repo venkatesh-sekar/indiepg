@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { ConfirmDialog, TypedConfirmDialog } from "./ConfirmDialog";
+import { ConfirmDialog, PhraseConfirmDialog, TypedConfirmDialog } from "./ConfirmDialog";
 
 // These dialogs are the panel's last line of defence before a notable or
 // irreversible action. The tests below lock in two invariants the usability
@@ -174,5 +174,29 @@ describe("TypedConfirmDialog", () => {
     expect(button).toBeDisabled();
     fireEvent.click(button);
     expect(onConfirm).not.toHaveBeenCalled();
+  });
+});
+
+describe("PhraseConfirmDialog", () => {
+  it("gates a risky non-destructive action on an exact phrase", () => {
+    const onConfirm = vi.fn();
+    render(
+      <PhraseConfirmDialog
+        open
+        title="Open the listener?"
+        phrase="EXPOSE"
+        message="Traffic will not use TLS."
+        confirmLabel="Open listener"
+        onConfirm={onConfirm}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Traffic will not use TLS.")).toBeInTheDocument();
+    expect(screen.queryByText(/permanently removes/i)).toBeNull();
+    const button = screen.getByRole("button", { name: "Open listener" });
+    expect(button).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "EXPOSE" } });
+    fireEvent.click(button);
+    expect(onConfirm).toHaveBeenCalledWith("EXPOSE");
   });
 });

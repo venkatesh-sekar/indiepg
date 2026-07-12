@@ -116,6 +116,18 @@ describe("RolesDatabases", () => {
     expect(within(dialog).getByText("The owner can fully manage this database.")).toBeInTheDocument();
   });
 
+  it("creates an explicitly-owned schema from its database row", async () => {
+    const create = vi.spyOn(api, "createSchema").mockResolvedValue({ ok: true, message: "created" });
+    stub({ dbs: [db("myapp")], roles: [role("app_owner", { can_login: false })] });
+    render(<RolesDatabases />);
+    const row = (await screen.findByText("myapp")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /schema/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Schema name"), { target: { value: "billing" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create schema" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith("myapp", { name: "billing", owner: "app_owner" }));
+  });
+
   it("requires typing the database name before the destructive drop confirms", async () => {
     stub({ dbs: [db("myapp")] });
     render(<RolesDatabases />);
@@ -194,5 +206,40 @@ describe("RolesDatabases", () => {
         schema: "public",
       });
     });
+  });
+
+  it("offers create-object access without requiring ownership", async () => {
+    const grantSpy = vi.spyOn(api, "grant").mockResolvedValue({ ok: true, message: "granted" });
+    stub({ dbs: [db("myapp")], roles: [role("builder")] });
+    render(<RolesDatabases />);
+    const row = (await screen.findByText("builder")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /configure access/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Create objects" }));
+    expect(within(dialog).getByText(/create tables, indexes, sequences/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: /grant access/i }));
+    await waitFor(() => expect(grantSpy).toHaveBeenCalledWith({
+      level: "create", role: "builder", database: "myapp", schema: "public",
+    }));
+  });
+
+  it("gates full ownership transfer behind a consequence confirmation", async () => {
+    const grantSpy = vi.spyOn(api, "grant").mockResolvedValue({ ok: true, message: "owner changed" });
+    stub({ dbs: [db("myapp")], roles: [role("new_owner", { can_login: false })] });
+    render(<RolesDatabases />);
+    const row = (await screen.findByText("new_owner")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /configure access/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Owner" }));
+    expect(within(dialog).getByText("Ownership is full control")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: /revoke access/i })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: /grant access/i }));
+    expect(grantSpy).not.toHaveBeenCalled();
+    const confirm = await screen.findByRole("alertdialog");
+    expect(within(confirm).getByText(/ability to alter and drop objects/i)).toBeInTheDocument();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Transfer ownership" }));
+    await waitFor(() => expect(grantSpy).toHaveBeenCalledWith({
+      level: "owner", role: "new_owner", database: "myapp", schema: "public",
+    }));
   });
 });

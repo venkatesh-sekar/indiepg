@@ -158,6 +158,36 @@ func (m *Manager) AdminCreateDatabase(ctx context.Context, name, owner string) (
 	return core.Ok(fmt.Sprintf("database %q created", name)).WithStatements(recorded), nil
 }
 
+// AdminCreateSchema creates a schema inside database in one transaction. The
+// database is selected by the privileged connection, never interpolated into
+// SQL; the schema and owner are validated and quoted by admin.CreateSchema.
+func (m *Manager) AdminCreateSchema(ctx context.Context, database, name, owner string) (core.Result, error) {
+	if err := core.ValidateIdentifier(database, "database"); err != nil {
+		return core.Result{}, err
+	}
+	stmt, err := admin.CreateSchema(name, owner)
+	if err != nil {
+		return core.Result{}, err
+	}
+	ownerToAdmin, err := admin.GrantRoleMembership(owner, AdminRole)
+	if err != nil {
+		return core.Result{}, err
+	}
+	pool, release, err := m.acquirePriv(ctx, database)
+	if err != nil {
+		return core.Result{}, err
+	}
+	defer release()
+	// PostgreSQL requires the creator to be able to SET ROLE to an explicit
+	// schema owner. Keep the same owner-role membership used by the one-click app
+	// flow so later guided ownership/grant changes remain possible.
+	recorded, err := m.runStmtsTx(ctx, pool, []string{ownerToAdmin, stmt})
+	if err != nil {
+		return core.Result{}, err
+	}
+	return core.Ok(fmt.Sprintf("schema %q created in %q", name, database)).WithStatements(recorded...), nil
+}
+
 // AdminNewApp materializes a full "new app" bundle: an owner group role, a
 // database owned by it, and read-write + read-only login users with their
 // grants. It sequences the work across the maintenance pool (roles + CREATE
@@ -308,6 +338,16 @@ func (m *Manager) AdminGrant(ctx context.Context, level admin.AccessLevel, role,
 	stmts, err := admin.Grant(level, role, database, schema)
 	if err != nil {
 		return core.Result{}, err
+	}
+	if level == admin.AccessOwner {
+		membership, err := admin.GrantRoleMembership(role, AdminRole)
+		if err != nil {
+			return core.Result{}, err
+		}
+		// PostgreSQL requires the executing non-superuser to be able to SET ROLE
+		// to a new owner. Retain membership so later guided ownership transfers
+		// can still be performed, matching the one-click app owner flow.
+		stmts = append([]string{membership}, stmts...)
 	}
 	pool, release, err := m.acquirePriv(ctx, database)
 	if err != nil {

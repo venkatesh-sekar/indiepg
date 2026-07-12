@@ -51,6 +51,12 @@ type EnableParams struct {
 	// Profile selects the workload sizing (an unrecognised value falls back to
 	// Mixed inside RecommendPool).
 	Profile pg.WorkloadProfile
+	// Databases is the explicit allowlist of database routes exposed through the
+	// pooler. Empty preserves the legacy catch-all for backward compatibility.
+	Databases []string
+	// ListenAddr is a comma-separated set of client-facing IP literals, or * for
+	// all interfaces. Empty retains the loopback-only secure default.
+	ListenAddr string
 
 	// PGPort / ListenPort override the loopback ports; zero uses the safe defaults
 	// (5432 upstream, 6432 listener).
@@ -66,6 +72,7 @@ type EnableResult struct {
 	ConfigChanged   bool               `json:"config_changed"`
 	UserlistChanged bool               `json:"userlist_changed"`
 	Reloaded        bool               `json:"reloaded"`
+	Restarted       bool               `json:"restarted"`
 	Running         bool               `json:"running"`
 }
 
@@ -129,22 +136,37 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	if p.PGMaxConnections < 1 {
 		return res, core.ValidationError("pgbouncer: PGMaxConnections must be positive to size the pool")
 	}
-
-	if err := m.InstallPackage(ctx); err != nil {
+	settings, err := NormalizeSettings(Settings{
+		Roles: p.RoleNames, Databases: p.Databases, ListenAddr: p.ListenAddr,
+		ListenPort: p.ListenPort, Profile: p.Profile,
+	})
+	if err != nil {
+		return res, err
+	}
+	wasEnabled, err := IsEnabled(ctx, state)
+	if err != nil {
+		return res, err
+	}
+	previous, err := LoadSettings(ctx, state)
+	if err != nil {
 		return res, err
 	}
 
-	// The apt install ships a pristine default pgbouncer.ini that carries no
-	// managed marker; on a clean box EnsureConfig's marker guard would 409 on it
-	// and block the enable. Clear that (and any other UNTOUCHED package conffile we
-	// manage) BEFORE EnsureConfig so it can write the managed config. A genuinely
-	// operator-edited conffile is detected by its changed md5 and left in place, so
-	// the marker guard still refuses to clobber a hand-edited config.
-	if err := m.ResetPackageConffiles(ctx); err != nil {
-		return res, err
+	if !wasEnabled {
+		if err := m.InstallPackage(ctx); err != nil {
+			return res, err
+		}
+
+		// The apt install ships a pristine default pgbouncer.ini that carries no
+		// managed marker; on a clean box EnsureConfig's marker guard would 409 on it
+		// and block the enable. Clear only untouched package conffiles. Once enabled,
+		// edits skip apt/dpkg entirely and go straight to the managed config reload.
+		if err := m.ResetPackageConffiles(ctx); err != nil {
+			return res, err
+		}
 	}
 
-	verifiers, err := src.RoleVerifiers(ctx, p.RoleNames)
+	verifiers, err := src.RoleVerifiers(ctx, settings.Roles)
 	if err != nil {
 		return res, err
 	}
@@ -163,12 +185,14 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	// secret-adjacent SCRAM verifiers into /etc/pgbouncer until the marker guard
 	// has confirmed indiepg owns that directory. Config-first makes a foreign
 	// config a hard stop with NO auth_file left behind.
-	pool := RecommendPool(p.PGMaxConnections, p.Profile)
+	pool := RecommendPool(p.PGMaxConnections, settings.Profile)
 	res.Pool = pool
 	configChanged, err := m.EnsureConfig(ctx, ConfigParams{
 		Pool:       pool,
 		PGPort:     p.PGPort,
-		ListenPort: p.ListenPort,
+		ListenPort: settings.ListenPort,
+		ListenAddr: settings.ListenAddr,
+		Databases:  settings.Databases,
 		// Point the config's auth_file at the file we actually install, so the two
 		// stay consistent even when confDir is overridden (tests; non-default dir).
 		AuthFile: m.UserlistPath(),
@@ -199,10 +223,19 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	}
 
 	if configChanged || userlistChanged {
-		if err := m.Reload(ctx); err != nil {
+		// PgBouncer only applies listener changes at process start. Role/database
+		// allowlists and pool sizing are reloadable without dropping clients.
+		listenerChanged := wasEnabled && (previous.ListenAddr != settings.ListenAddr || previous.ListenPort != settings.ListenPort)
+		if listenerChanged {
+			if err := m.Restart(ctx); err != nil {
+				return res, err
+			}
+			res.Restarted = true
+		} else if err := m.Reload(ctx); err != nil {
 			return res, err
+		} else {
+			res.Reloaded = true
 		}
-		res.Reloaded = true
 	}
 
 	running, err := m.IsRunning(ctx)
@@ -215,13 +248,16 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 			WithHint("check `systemctl status pgbouncer` and the pgbouncer log")
 	}
 
+	if err := saveSettings(ctx, state, settings); err != nil {
+		return res, err
+	}
 	if err := state.SetConfig(ctx, EnabledConfigKey, enabledValue); err != nil {
 		return res, err
 	}
 
 	m.log.InfoCtx(ctx, "PgBouncer pooler enabled",
 		"roles", len(roles), "config_changed", configChanged,
-		"userlist_changed", userlistChanged, "reloaded", res.Reloaded)
+		"userlist_changed", userlistChanged, "reloaded", res.Reloaded, "restarted", res.Restarted)
 	return res, nil
 }
 

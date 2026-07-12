@@ -19,6 +19,7 @@ import type {
   ConfigResponse,
   TuningStatus,
   CreateDatabaseRequest,
+	CreateSchemaRequest,
   CreateDropoffRequest,
   CreateDropoffResult,
   CreateReadonlyUserRequest,
@@ -28,6 +29,9 @@ import type {
   DropoffSession,
   DashboardData,
   DatabaseInfo,
+	DatabaseNetworkResult,
+	DatabaseNetworkStatus,
+	DatabaseNetworkUpdate,
   DropRequest,
   ErrorCode,
   ExportSessionRequest,
@@ -260,6 +264,9 @@ export const api = {
   createDatabase(req: CreateDatabaseRequest): Promise<Result> {
     return request<Result>("/databases", { method: "POST", body: req });
   },
+  createSchema(database: string, req: CreateSchemaRequest): Promise<Result> {
+    return request<Result>(`/databases/${encodeURIComponent(database)}/schemas`, { method: "POST", body: req });
+  },
   createNewApp(req: NewAppRequest): Promise<CredentialResult> {
     return request<CredentialResult>("/databases/new-app", { method: "POST", body: req });
   },
@@ -368,11 +375,20 @@ export const api = {
   enablePooler(req: PoolerEnableRequest): Promise<PoolerEnableResult> {
     return request<PoolerEnableResult>("/pooler/enable", { method: "POST", body: req });
   },
+  updatePooler(req: PoolerEnableRequest): Promise<PoolerEnableResult> {
+    return request<PoolerEnableResult>("/pooler", { method: "PUT", body: req });
+  },
   // Turns the pooler off: stops and disables the PgBouncer service. The service is
   // stopped before the off state is recorded server-side, so a failure leaves the
   // pooler reported as still on. Reversible — re-enable at any time.
   disablePooler(): Promise<PoolerStatus> {
     return request<PoolerStatus>("/pooler/disable", { method: "POST" });
+  },
+  databaseNetwork(): Promise<DatabaseNetworkStatus> {
+    return request<DatabaseNetworkStatus>("/network");
+  },
+  updateDatabaseNetwork(req: DatabaseNetworkUpdate): Promise<DatabaseNetworkResult> {
+    return request<DatabaseNetworkResult>("/network", { method: "PUT", body: req });
   },
 
   // alerts -----------------------------------------------------------------

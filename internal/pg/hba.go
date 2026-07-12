@@ -138,7 +138,9 @@ func writePreserving(path string, data []byte, info os.FileInfo) error {
 	// the postgres process can read it). Best-effort: a platform without the
 	// syscall stat shape simply keeps the current owner.
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		_ = os.Chown(tmpName, int(st.Uid), int(st.Gid))
+		if err := os.Chown(tmpName, int(st.Uid), int(st.Gid)); err != nil {
+			return core.InternalError("pg: preserve pg_hba.conf ownership").Wrap(err)
+		}
 	}
 
 	if err := os.Rename(tmpName, path); err != nil {

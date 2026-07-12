@@ -22,8 +22,10 @@ type credentialResult struct {
 	ConnectionURLs map[string]string `json:"connection_urls,omitempty"`
 }
 
-// connectionInfoResponse gives the SPA the non-secret defaults needed to build
-// app connection URLs. The managed Postgres is intentionally loopback-only.
+// connectionInfoResponse gives the SPA the non-secret safe local defaults used
+// to build connection URLs. Even when remote access is explicitly enabled, the
+// panel keeps generating the universally-valid same-host loopback URL rather
+// than guessing which external interface/DNS name an app should use.
 type connectionInfoResponse struct {
 	Scheme  string `json:"scheme"`
 	Host    string `json:"host"`
@@ -183,6 +185,31 @@ func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(ctx, "create_database", req.Name, "success", "database created", "")
+	writeData(w, http.StatusOK, res)
+}
+
+type createSchemaRequest struct {
+	Name  string `json:"name"`
+	Owner string `json:"owner"`
+}
+
+// handleCreateSchema creates an explicitly-owned schema inside the database
+// named in the URL. It is a guided DDL action and is audit logged.
+func (s *Server) handleCreateSchema(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	database := chi.URLParam(r, "name")
+	var req createSchemaRequest
+	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.pg.AdminCreateSchema(ctx, database, req.Name, req.Owner)
+	if err != nil {
+		s.audit(ctx, "create_schema", database+"."+req.Name, "failure", "create schema failed", core.CodeOf(err))
+		writeError(w, err)
+		return
+	}
+	s.audit(ctx, "create_schema", database+"."+req.Name, "success", "schema created", "")
 	writeData(w, http.StatusOK, res)
 }
 
@@ -441,7 +468,7 @@ type grantRequest struct {
 	Schema   string `json:"schema"`
 }
 
-// handleGrant applies an access grant (readonly/readwrite/owner) to a role on a
+// handleGrant applies an access grant (readonly/readwrite/create/owner) to a role on a
 // database/schema.
 func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()

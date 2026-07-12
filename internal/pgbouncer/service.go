@@ -152,6 +152,28 @@ func (m *Manager) Reload(ctx context.Context) error {
 	return nil
 }
 
+// Restart applies a listener address/port change, which PgBouncer cannot bind
+// on SIGHUP. It verifies the service is active before reporting success.
+func (m *Manager) Restart(ctx context.Context) error {
+	if m.runner == nil {
+		return core.InternalError("pgbouncer: Restart requires a Runner")
+	}
+	if _, err := m.runner.Run(ctx, exec.RunSpec{
+		Name: "systemctl", Args: []string{"restart", serviceName}, Timeout: commandTimeout,
+	}); err != nil {
+		return core.ExecError("pgbouncer: restarting after listener change failed").Wrap(err)
+	}
+	running, err := m.IsRunning(ctx)
+	if err != nil {
+		return err
+	}
+	if !running {
+		return core.ExecError("pgbouncer: service is not running after listener change").
+			WithHint("check `systemctl status pgbouncer` and restore the previous listener in the panel")
+	}
+	return nil
+}
+
 // IsRunning reports whether the pgbouncer systemd service is active. Like the pg
 // manager's IsRunning, a recognised non-active state ("inactive"/"failed"), which
 // `systemctl is-active` reports with a non-zero exit, is a clean false rather than

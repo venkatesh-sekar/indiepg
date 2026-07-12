@@ -31,6 +31,10 @@ const (
 	// on tables and USAGE/SELECT/UPDATE on sequences, with matching default
 	// privileges for future objects.
 	AccessReadwrite AccessLevel = "readwrite"
+	// AccessCreate grants everything readwrite has plus CREATE on the schema.
+	// It lets an application create tables, indexes, sequences and other objects
+	// without making it the schema or database owner.
+	AccessCreate AccessLevel = "create"
 	// AccessOwner re-points database ownership (ALTER DATABASE ... OWNER TO)
 	// and makes the role the owning role of the schema.
 	AccessOwner AccessLevel = "owner"
@@ -44,11 +48,13 @@ func ParseAccessLevel(s string) (AccessLevel, error) {
 		return AccessReadonly, nil
 	case AccessReadwrite:
 		return AccessReadwrite, nil
+	case AccessCreate:
+		return AccessCreate, nil
 	case AccessOwner:
 		return AccessOwner, nil
 	default:
 		return "", core.ValidationError("unknown access level %q", s).
-			WithHint("expected one of: readonly, readwrite, owner")
+			WithHint("expected one of: readonly, readwrite, create, owner")
 	}
 }
 
@@ -200,6 +206,19 @@ func CreateDatabase(name, owner string) (string, error) {
 	), nil
 }
 
+// CreateSchema builds CREATE SCHEMA for a target database connection. owner is
+// required so the new namespace has an explicit accountable owner rather than
+// silently inheriting the panel's administrative role.
+func CreateSchema(name, owner string) (string, error) {
+	if err := validateSchemaName(name); err != nil {
+		return "", err
+	}
+	if err := core.ValidateIdentifier(owner, "role"); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("CREATE SCHEMA %s AUTHORIZATION %s;", core.QuoteIdent(name), core.QuoteIdent(owner)), nil
+}
+
 // grantReadonly returns the ordered statements granting read-only access on a
 // database/schema to a (validated) role, including default privileges for
 // future objects. Identifiers are assumed validated by the caller.
@@ -253,6 +272,9 @@ func Grant(level AccessLevel, role, database, schema string) ([]string, error) {
 		return grantReadonly(role, database, schema), nil
 	case AccessReadwrite:
 		return grantReadwrite(role, database, schema), nil
+	case AccessCreate:
+		stmts := grantReadwrite(role, database, schema)
+		return append(stmts, fmt.Sprintf("GRANT CREATE ON SCHEMA %s TO %s;", core.QuoteIdent(schema), core.QuoteIdent(role))), nil
 	case AccessOwner:
 		return grantOwner(role, database, schema), nil
 	default:
@@ -286,6 +308,13 @@ func Revoke(level AccessLevel, role, database, schema string) ([]string, error) 
 		}
 		stmts = append(stmts, revokeReadonly(db, sch, r)...)
 		return stmts, nil
+	case AccessCreate:
+		stmts := []string{fmt.Sprintf("REVOKE CREATE ON SCHEMA %s FROM %s;", sch, r)}
+		writeStmts, err := Revoke(AccessReadwrite, role, database, schema)
+		if err != nil {
+			return nil, err
+		}
+		return append(stmts, writeStmts...), nil
 	case AccessOwner:
 		// Revoking owner-level access re-points ownership back to the
 		// connecting role; the operator chooses the new owner explicitly via a

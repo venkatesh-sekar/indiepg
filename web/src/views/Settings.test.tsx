@@ -19,11 +19,20 @@ function stub() {
     profiles: [],
   });
   vi.spyOn(api, "listRoles").mockResolvedValue([]);
+  vi.spyOn(api, "listDatabases").mockResolvedValue([]);
+  vi.spyOn(api, "databaseNetwork").mockResolvedValue({
+    mode: "local",
+    listen_addresses: "localhost",
+  });
   vi.spyOn(api, "poolerStatus").mockResolvedValue({
     enabled: false,
     host: "",
     listen_port: 0,
     pool: null,
+    pooled_roles: [],
+    databases: [],
+    listen_addr: "127.0.0.1",
+    profile: "mixed",
   });
 }
 

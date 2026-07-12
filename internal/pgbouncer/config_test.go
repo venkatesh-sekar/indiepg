@@ -73,10 +73,9 @@ func TestRenderConfig_DefaultsAndStructure(t *testing.T) {
 	}
 }
 
-// TestRenderConfig_NeverWidensOrWeakens locks the security invariants: the
-// listener never binds beyond loopback and auth is never trust/plain, no matter
-// the input.
-func TestRenderConfig_NeverWidensOrWeakens(t *testing.T) {
+// TestRenderConfig_SecureDefaults locks the default posture: loopback listener
+// and SCRAM auth unless the caller deliberately supplies a validated listener.
+func TestRenderConfig_SecureDefaults(t *testing.T) {
 	cfg, err := RenderConfig(ConfigParams{Pool: RecommendPool(50, pg.ProfileOLTP)})
 	if err != nil {
 		t.Fatalf("RenderConfig: %v", err)
@@ -119,6 +118,41 @@ func TestRenderConfig_CustomParamsInterpolated(t *testing.T) {
 		if kv[k] != want {
 			t.Errorf("setting %q = %q; want %q", k, kv[k], want)
 		}
+	}
+}
+
+func TestRenderConfig_ExplicitDatabasesAndListener(t *testing.T) {
+	cfg, err := RenderConfig(ConfigParams{
+		Pool: RecommendPool(100, pg.ProfileMixed), ListenAddr: "10.0.0.5",
+		Databases: []string{"shop", "appdb", "shop"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cfg, "[databases]\n* =") {
+		t.Fatalf("explicit allowlist must remove catch-all:\n%s", cfg)
+	}
+	for _, line := range []string{
+		"appdb = host=127.0.0.1 port=5432 dbname=appdb",
+		"shop = host=127.0.0.1 port=5432 dbname=shop",
+		"listen_addr = 10.0.0.5",
+	} {
+		if !strings.Contains(cfg, line) {
+			t.Errorf("missing %q in:\n%s", line, cfg)
+		}
+	}
+}
+
+func TestRenderConfig_RejectsUnsafeListener(t *testing.T) {
+	for _, addr := range []string{"db.internal", "0.0.0.0", "10.0.0.5\nadmin_users=x"} {
+		_, err := RenderConfig(ConfigParams{Pool: RecommendPool(100, pg.ProfileMixed), ListenAddr: addr})
+		if err == nil {
+			t.Errorf("listener %q should be rejected", addr)
+		}
+	}
+	wide, err := RenderConfig(ConfigParams{Pool: RecommendPool(100, pg.ProfileMixed), ListenAddr: "*"})
+	if err != nil || !strings.Contains(wide, "listen_addr = *\n") {
+		t.Fatalf("explicit all-interface listener should be supported: err=%v\n%s", err, wide)
 	}
 }
 

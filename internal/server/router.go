@@ -45,6 +45,8 @@ func (s *Server) buildRouter() http.Handler {
 
 			pr.Get("/config", s.handleGetConfig)
 			pr.Put("/config", s.handleUpdateConfig)
+			pr.Get("/network", s.handleGetNetwork)
+			pr.Put("/network", s.handleUpdateNetwork)
 
 			// Host-sized tuning surface (read-only): applied settings + the
 			// recommendation for each workload profile.
@@ -57,6 +59,7 @@ func (s *Server) buildRouter() http.Handler {
 			// Opt-in PgBouncer pooler: read-only status, plus the deliberate,
 			// system-mutating enable action (installs + starts the service).
 			pr.Get("/pooler", s.handleGetPoolerStatus)
+			pr.Put("/pooler", s.handlePoolerEnable)
 			pr.Post("/pooler/enable", s.handlePoolerEnable)
 			pr.Post("/pooler/disable", s.handlePoolerDisable)
 
@@ -73,6 +76,7 @@ func (s *Server) buildRouter() http.Handler {
 			pr.Get("/databases", s.handleListDatabases)
 			pr.Post("/databases", s.handleCreateDatabase)
 			pr.Post("/databases/new-app", s.handleNewApp)
+			pr.Post("/databases/{name}/schemas", s.handleCreateSchema)
 			pr.Delete("/databases/{name}", s.handleDropDatabase)
 
 			// Table explorer (read-only browsing on the readonly role): the

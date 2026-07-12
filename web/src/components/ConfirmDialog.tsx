@@ -20,7 +20,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { Callout } from "./ui";
@@ -183,6 +183,64 @@ export function TypedConfirmDialog({
               e.preventDefault();
               onConfirm(typed);
             }}
+          >
+            {busy ? "Working…" : confirmLabel}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+interface PhraseConfirmDialogProps {
+  open: boolean;
+  title: string;
+  phrase: string;
+  message: ReactNode;
+  confirmLabel: string;
+  busy?: boolean;
+  onConfirm: (typed: string) => void;
+  onCancel: () => void;
+}
+
+/** A typed confirmation for high-risk but non-destructive actions such as
+ * widening a network listener. Unlike TypedConfirmDialog it does not claim an
+ * object is being permanently removed. */
+export function PhraseConfirmDialog({
+  open, title, phrase, message, confirmLabel, busy = false, onConfirm, onCancel,
+}: PhraseConfirmDialogProps) {
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    if (open) setTyped("");
+  }, [open, phrase]);
+  const matches = typed === phrase;
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => { if (!next && !busy) onCancel(); }}>
+      <AlertDialogContent aria-busy={busy} className="ring-destructive/30">
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription asChild><div>{message}</div></AlertDialogDescription>
+        </AlertDialogHeader>
+        <FieldGroup>
+          <Field data-invalid={typed.length > 0 && !matches}>
+            <FieldLabel htmlFor="phrase-confirm-value">Type <code>{phrase}</code> to confirm</FieldLabel>
+            <Input
+              id="phrase-confirm-value"
+              value={typed}
+              onChange={(event) => setTyped(event.target.value)}
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              aria-invalid={typed.length > 0 && !matches}
+            />
+          </Field>
+        </FieldGroup>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy} onClick={(event) => { event.preventDefault(); onCancel(); }}>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={!matches || busy}
+            onClick={(event) => { event.preventDefault(); onConfirm(typed); }}
           >
             {busy ? "Working…" : confirmLabel}
           </AlertDialogAction>

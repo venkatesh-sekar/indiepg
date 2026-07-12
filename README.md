@@ -14,7 +14,13 @@ read-only access at the database level, not just in the UI.
 - **Browse & query** read-first: a dedicated read-only role enforces read-only at
   the DB level; auto-LIMIT and statement timeouts protect the query box.
 - **Roles & databases** managed via guided, confirmed actions — including
-  read-only users done correctly (`ALTER DEFAULT PRIVILEGES`).
+  read-only users done correctly (`ALTER DEFAULT PRIVILEGES`), explicitly-owned
+  schemas, and read/write/create-object grants.
+- **Network access** stays local-only by default, with confirmed private/public
+  PostgreSQL modes, SCRAM-only managed HBA rules, backup-before-change, and
+  automatic rollback if PostgreSQL cannot restart.
+- **PgBouncer** is opt-in and editable while running: explicit role/database
+  allowlists reload live, while listener changes clearly require a restart.
 - **Backups** via pgBackRest to any S3-compatible target, with rich stats,
   restore, and restore-testing.
 - **Migration** across hosts (single-DB, whole-cluster, SSH-less session wizard,

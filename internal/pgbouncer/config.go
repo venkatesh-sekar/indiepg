@@ -1,6 +1,8 @@
 package pgbouncer
 
 import (
+	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -15,17 +17,13 @@ import (
 // mirrors how the pgBackRest config is guarded.
 const ConfigMarker = "# managed by indiepg — regenerated from panel config; do not edit by hand"
 
-// loopbackHost binds both the pooler's listener and its upstream Postgres
-// connection to localhost. This is a deliberate, non-configurable security
-// default: the pooler exists to be reached by apps on the SAME box, so it never
-// listens on a public interface (widening it would be the least-secure option,
-// which the project forbids). The [databases] line and listen_addr both use it.
+// loopbackHost always binds the pooler's upstream Postgres connection to
+// localhost and is the default client listener. The client side may be widened
+// only through validated, explicitly-confirmed panel settings; upstream never is.
 const loopbackHost = "127.0.0.1"
 
-// DefaultListenPort is the loopback port the managed pooler listens on, and
-// LoopbackHost is the only host it ever binds. Both are exported so the panel can
-// honestly show same-box apps where to reach the pooler; neither is ever widened
-// to a public interface (the least-secure option, which the project forbids).
+// DefaultListenPort and LoopbackHost are the secure listener defaults exported
+// for the status/API surface.
 const (
 	DefaultListenPort = defaultListenPort
 	LoopbackHost      = loopbackHost
@@ -52,8 +50,10 @@ type ConfigParams struct {
 	// fields are rendered into the [pgbouncer] section.
 	Pool PoolRecommendation
 
-	PGPort     int // upstream Postgres port; default defaultPGPort
-	ListenPort int // port the pooler listens on (loopback only); default defaultListenPort
+	PGPort     int      // upstream Postgres port; default defaultPGPort
+	ListenPort int      // port the pooler listens on; default defaultListenPort
+	ListenAddr string   // comma-separated IP literals, or * for every interface; default loopback
+	Databases  []string // explicit routed databases; empty retains the legacy catch-all route
 
 	AuthFile  string // SCRAM userlist path; default defaultAuthFile
 	PidFile   string // pid file path; default defaultPidFile
@@ -68,9 +68,8 @@ type ConfigParams struct {
 // unchanged config renders byte-identical and a needless rewrite/reload can be
 // skipped.
 //
-// The pooler is pinned to loopback (listen_addr and the upstream host are both
-// 127.0.0.1) and to the fixed safe defaults — SCRAM auth, transaction pooling,
-// DISCARD ALL on lease return — none of which are configurable here.
+// The upstream host is pinned to loopback. The client listener is validated
+// separately; SCRAM auth, transaction pooling, and DISCARD ALL remain fixed.
 func RenderConfig(p ConfigParams) (string, error) {
 	pgPort := p.PGPort
 	if pgPort == 0 {
@@ -91,6 +90,14 @@ func RenderConfig(p ConfigParams) (string, error) {
 	adminUser := strings.TrimSpace(p.AdminUser)
 	if adminUser == "" {
 		adminUser = defaultAdminUser
+	}
+	listenAddr, err := normalizeListenAddr(p.ListenAddr)
+	if err != nil {
+		return "", err
+	}
+	databases, err := normalizeDatabases(p.Databases)
+	if err != nil {
+		return "", err
 	}
 
 	if err := validatePort("pg_port", pgPort); err != nil {
@@ -130,16 +137,24 @@ func RenderConfig(p ConfigParams) (string, error) {
 	b.WriteByte('\n')
 	b.WriteString("# Edit pool settings and the workload profile in the indiepg panel, not here.\n\n")
 
-	// [databases]: a single catch-all route to the local Postgres over loopback.
-	// Apps connect to the pooler with their own database name; pgbouncer maps any
-	// database (*) to the same local server.
+	// [databases]: route only the databases selected in the panel. Empty keeps the
+	// legacy catch-all for backward compatibility with pre-settings installs.
+	// The upstream Postgres connection always stays on loopback even when the
+	// client-facing listener is deliberately widened.
 	b.WriteString("[databases]\n")
-	b.WriteString("* = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n\n")
+	if len(databases) == 0 {
+		b.WriteString("* = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n")
+	} else {
+		for _, database := range databases {
+			b.WriteString(database + " = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + " dbname=" + database + "\n")
+		}
+	}
+	b.WriteByte('\n')
 
 	// [pgbouncer]: listener + auth + pool sizing. Lines are emitted in a fixed
 	// order so the output is byte-stable for a given input.
 	b.WriteString("[pgbouncer]\n")
-	writeKV(&b, "listen_addr", loopbackHost)
+	writeKV(&b, "listen_addr", listenAddr)
 	writeKV(&b, "listen_port", strconv.Itoa(listenPort))
 	writeKV(&b, "auth_type", AuthType)
 	writeKV(&b, "auth_file", authFile)
@@ -155,6 +170,76 @@ func RenderConfig(p ConfigParams) (string, error) {
 	writeKV(&b, "server_idle_timeout", strconv.Itoa(p.Pool.ServerIdleTimeout))
 
 	return b.String(), nil
+}
+
+// normalizeListenAddr accepts only IP literals (optionally comma-separated) or
+// PgBouncer's explicit all-interface token. Hostnames are intentionally refused:
+// DNS changes could silently widen the listener after the operator confirmed it.
+func normalizeListenAddr(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return loopbackHost, nil
+	}
+	if raw == "*" {
+		return raw, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		addr, err := netip.ParseAddr(part)
+		if err != nil || addr.IsUnspecified() {
+			return "", core.ValidationError("invalid PgBouncer listen address %q", part).
+				WithHint("use one or more IP addresses separated by commas, or * for every interface")
+		}
+		canonical := addr.String()
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	if len(out) == 0 {
+		return "", core.ValidationError("at least one PgBouncer listen address is required")
+	}
+	return strings.Join(out, ","), nil
+}
+
+// ListenIsLoopback reports whether every configured listener is a loopback IP.
+// It shares normalization with RenderConfig so the API confirmation gate cannot
+// disagree with what PgBouncer will actually bind.
+func ListenIsLoopback(raw string) (bool, error) {
+	normalized, err := normalizeListenAddr(raw)
+	if err != nil {
+		return false, err
+	}
+	if normalized == "*" {
+		return false, nil
+	}
+	for _, part := range strings.Split(normalized, ",") {
+		addr, _ := netip.ParseAddr(part)
+		if !addr.IsLoopback() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func normalizeDatabases(values []string) ([]string, error) {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if err := core.ValidateIdentifier(value, "database"); err != nil {
+			return nil, err
+		}
+		if !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // writeKV emits one `key = value` line in pgbouncer.ini's style.

@@ -9,8 +9,8 @@ import (
 )
 
 // poolerStatus is the read-only view the Settings page renders for the opt-in
-// PgBouncer pooler: whether it is on, where same-box apps reach it (loopback
-// only), and — when Postgres is reachable — the host-sized pool sizing that
+// PgBouncer pooler: whether it is on, its confirmed client listener and explicit
+// role/database allowlists, and — when Postgres is reachable — the host-sized pool sizing that
 // enabling would apply, so the UI can label each setting by its effect before
 // the operator turns the pooler on.
 //
@@ -21,19 +21,22 @@ type poolerStatus struct {
 	// Enabled is the operator's persisted decision; false (the default-off state)
 	// until the pooler is explicitly enabled.
 	Enabled bool `json:"enabled"`
-	// Host and ListenPort tell apps where the pooler accepts connections. The host
-	// is always loopback — the pooler is never bound to a public interface.
+	// Host and ListenPort tell apps where the pooler accepts connections.
 	Host       string `json:"host"`
 	ListenPort int    `json:"listen_port"`
 	// Pool is the host-sized sizing (for the Mixed best-default profile) that
 	// enabling would apply, so the UI can show what each setting does. It is nil
 	// when Postgres is unreachable (max_connections unknown): rather than guess,
 	// we report no sizing and the UI explains it is computed at enable time.
-	Pool *pgbouncer.PoolRecommendation `json:"pool"`
+	Pool        *pgbouncer.PoolRecommendation `json:"pool"`
+	PooledRoles []string                      `json:"pooled_roles"`
+	Databases   []string                      `json:"databases"`
+	ListenAddr  string                        `json:"listen_addr"`
+	Profile     string                        `json:"profile"`
 }
 
 // handleGetPoolerStatus returns the read-only PgBouncer pooler status: the on/off
-// state, the loopback address apps use to reach it, and the host-sized pool
+// state, configured address apps use to reach it, and the host-sized pool
 // sizing enabling would apply (best-effort — nil when Postgres is unreachable).
 func (s *Server) handleGetPoolerStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -43,11 +46,20 @@ func (s *Server) handleGetPoolerStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	settings, err := pgbouncer.LoadSettings(ctx, s.store)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 
 	status := poolerStatus{
-		Enabled:    enabled,
-		Host:       pgbouncer.LoopbackHost,
-		ListenPort: pgbouncer.DefaultListenPort,
+		Enabled:     enabled,
+		Host:        settings.ListenAddr,
+		ListenPort:  settings.ListenPort,
+		PooledRoles: settings.Roles,
+		Databases:   settings.Databases,
+		ListenAddr:  settings.ListenAddr,
+		Profile:     string(settings.Profile),
 	}
 
 	// Host-sized pool sizing needs Postgres' max_connections. CurrentTuning is
@@ -57,7 +69,7 @@ func (s *Server) handleGetPoolerStatus(w http.ResponseWriter, r *http.Request) {
 	// of pg_settings can never disrupt the pooler's reported state, so a tuning
 	// error is non-fatal here.
 	if tuning, terr := s.pg.CurrentTuning(ctx); terr == nil && tuning.Applied != nil {
-		pool := pgbouncer.RecommendPool(tuning.Applied.MaxConnections, pg.ProfileMixed)
+		pool := pgbouncer.RecommendPool(tuning.Applied.MaxConnections, settings.Profile)
 		status.Pool = &pool
 	}
 
@@ -73,8 +85,16 @@ type poolerEnableRequest struct {
 	// least one is required: an empty auth_file would lock every app out.
 	Roles []string `json:"roles"`
 	// Profile selects the pool sizing (oltp/olap/mixed); empty = the mixed default.
-	Profile string `json:"profile"`
+	Profile    string   `json:"profile"`
+	Databases  []string `json:"databases"`
+	ListenAddr string   `json:"listen_addr"`
+	ListenPort int      `json:"listen_port"`
+	// Confirm must equal EXPOSE whenever the listener includes a non-loopback
+	// address. This security boundary is enforced server-side, not only by UI.
+	Confirm string `json:"confirm"`
 }
+
+const exposePoolerConfirm = "EXPOSE"
 
 // handlePoolerEnable turns the opt-in PgBouncer pooler on. This is a deliberate,
 // system-mutating action (it installs the pgbouncer package and starts the
@@ -97,9 +117,34 @@ func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
 			WithHint("an empty pooler auth_file would lock every app out"))
 		return
 	}
+	if (r.Method == http.MethodPut && len(req.Databases) == 0) || (req.Databases != nil && len(req.Databases) == 0) {
+		writeError(w, core.ValidationError("name at least one database to route through the pooler").
+			WithHint("an explicit database allowlist prevents accidental access to every database"))
+		return
+	}
 	profile, err := pg.ParseWorkloadProfile(req.Profile)
 	if err != nil {
 		writeError(w, err)
+		return
+	}
+	settings, err := pgbouncer.NormalizeSettings(pgbouncer.Settings{
+		Roles: req.Roles, Databases: req.Databases, ListenAddr: req.ListenAddr,
+		ListenPort: req.ListenPort, Profile: profile,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	loopback, err := pgbouncer.ListenIsLoopback(settings.ListenAddr)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if !loopback && req.Confirm != exposePoolerConfirm {
+		writeError(w, core.NewSafetyError(
+			"widen PgBouncer listener", []string{"confirm=EXPOSE"},
+			"widening the PgBouncer listener requires confirmation",
+		))
 		return
 	}
 
@@ -119,9 +164,12 @@ func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, err := s.pooler.Enable(ctx, s.pg, s.store, pgbouncer.EnableParams{
-		RoleNames:        req.Roles,
+		RoleNames:        settings.Roles,
+		Databases:        settings.Databases,
+		ListenAddr:       settings.ListenAddr,
+		ListenPort:       settings.ListenPort,
 		PGMaxConnections: tuning.Applied.MaxConnections,
-		Profile:          profile,
+		Profile:          settings.Profile,
 	})
 	if err != nil {
 		s.audit(ctx, "enable_pooler", "pgbouncer", "failure", "enable PgBouncer pooler failed", core.CodeOf(err))

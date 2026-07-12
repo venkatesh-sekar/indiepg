@@ -4,7 +4,7 @@
 // pick which app roles to route, and — behind a confirm dialog that states
 // exactly what will happen (install the package, start the service, route the
 // chosen roles) — turns it on via POST /api/pooler/enable. When on, it shows the
-// loopback address apps connect to and the host-sized pool settings, each labeled
+// configured address apps connect to and the host-sized pool settings, each labeled
 // by effect. It never changes Postgres or touches data; enabling is the only
 // action and it is explicitly confirmed.
 
@@ -12,7 +12,7 @@ import { useState } from "react";
 import { ApiError, api } from "@/api/client";
 import { useAsync } from "@/lib/hooks";
 import { toast } from "sonner";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { ConfirmDialog, PhraseConfirmDialog } from "@/components/ConfirmDialog";
 import {
   Badge,
   Callout,
@@ -24,13 +24,16 @@ import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
+  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import {
   Field,
   FieldDescription,
+  FieldGroup,
   FieldLabel,
   FieldLegend,
   FieldSet,
@@ -43,7 +46,8 @@ import {
   TableHead,
   TableRow,
 } from "@/components/ui/table";
-import type { PoolRecommendation, PoolerStatus, RoleInfo } from "@/api/types";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import type { DatabaseInfo, PoolRecommendation, PoolerStatus, RoleInfo, WorkloadProfile } from "@/api/types";
 
 /** Each pool setting with a plain-English meaning, so no number is an
  *  unexplained knob. Order: what apps see → what Postgres sees → lifecycle. */
@@ -113,11 +117,13 @@ export function Pooler() {
   // Roles drive which app traffic gets routed; only needed to enable, so a roles
   // load error is surfaced inside the panel, not fatal to showing status.
   const roles = useAsync<RoleInfo[]>(() => api.listRoles(), []);
+  const databases = useAsync<DatabaseInfo[]>(() => api.listDatabases(), []);
 
   return (
     <Card>
       <CardHeader>
         <CardTitle>Connection pooler (PgBouncer)</CardTitle>
+        <CardDescription>Control exactly which users, databases, and network interfaces the pooler accepts.</CardDescription>
       </CardHeader>
       <CardContent>
         {status.loading ? (
@@ -128,8 +134,11 @@ export function Pooler() {
           <PoolerPanel
             status={status.data}
             roles={roles.data ?? []}
+            databases={databases.data ?? []}
             rolesLoading={roles.loading}
+            databasesLoading={databases.loading}
             rolesError={roles.error}
+            databasesError={databases.error}
             onChanged={status.reload}
           />
         ) : null}
@@ -143,27 +152,36 @@ export function Pooler() {
 export function PoolerPanel({
   status,
   roles,
+  databases,
   rolesLoading = false,
+  databasesLoading = false,
   rolesError,
+  databasesError,
   onChanged,
 }: {
   status: PoolerStatus;
   roles: RoleInfo[];
+  databases?: DatabaseInfo[];
   rolesLoading?: boolean;
+  databasesLoading?: boolean;
   rolesError?: ApiError | null;
+  databasesError?: ApiError | null;
   onChanged: () => void;
 }) {
   const address = `${status.host}:${status.listen_port}`;
   if (status.enabled) {
-    return <EnabledView status={status} address={address} onChanged={onChanged} />;
+    return <EnabledView status={status} address={address} roles={roles} databases={databases ?? []} onChanged={onChanged} />;
   }
   return (
     <DisabledView
       status={status}
       address={address}
       roles={roles}
+      databases={databases ?? []}
       rolesLoading={rolesLoading}
+      databasesLoading={databasesLoading}
       rolesError={rolesError}
+      databasesError={databasesError}
       onChanged={onChanged}
     />
   );
@@ -174,10 +192,14 @@ export function PoolerPanel({
 function EnabledView({
   status,
   address,
+  roles,
+  databases,
   onChanged,
 }: {
   status: PoolerStatus;
   address: string;
+  roles: RoleInfo[];
+  databases: DatabaseInfo[];
   onChanged: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -223,6 +245,14 @@ function EnabledView({
         </Callout>
       )}
 
+      <PoolerConfiguration
+        status={status}
+        roles={roles}
+        databases={databases}
+        enabled
+        onChanged={onChanged}
+      />
+
       <div className="flex">
         <Button
           variant="destructive"
@@ -267,173 +297,206 @@ function EnabledView({
   );
 }
 
-/** The pooler is off: explain it, let the operator choose roles, and enable it
- *  behind a confirm that states exactly what will happen. */
+/** The pooler is off: explain it, preview sizing, then show the same editor used
+ * while running so adding databases/users later is never a separate workflow. */
 function DisabledView({
-  status,
-  address,
-  roles,
-  rolesLoading,
-  rolesError,
-  onChanged,
+  status, address, roles, databases, rolesLoading, databasesLoading,
+  rolesError, databasesError, onChanged,
 }: {
   status: PoolerStatus;
   address: string;
   roles: RoleInfo[];
+  databases: DatabaseInfo[];
   rolesLoading: boolean;
+  databasesLoading: boolean;
   rolesError?: ApiError | null;
+  databasesError?: ApiError | null;
   onChanged: () => void;
 }) {
-  // Only non-superuser login roles are app roles worth routing; superusers
-  // connect directly (the pool reserves connections for admin/superuser).
-  const eligible = roles.filter((r) => r.can_login && !r.is_superuser);
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex justify-end"><Badge tone="neutral">Off</Badge></div>
+      <Callout tone="info" title="A connection pooler is optional">
+        PgBouncer lets many app connections share fewer real Postgres connections.
+        Apps keep connecting directly until you change their connection URL.
+      </Callout>
+      {status.pool ? (
+        <>
+          <p className="text-muted-foreground">When enabled, apps connect at <code>{address}</code>. The pool is sized for this server:</p>
+          <PoolSettingsTable pool={status.pool} />
+        </>
+      ) : (
+        <Callout tone="warn" title="Postgres is unreachable">
+          Start Postgres before enabling; pool sizing depends on its live <code>max_connections</code>.
+        </Callout>
+      )}
+      {rolesError ? <ErrorNotice error={rolesError} /> : null}
+      {databasesError ? <ErrorNotice error={databasesError} /> : null}
+      <PoolerConfiguration
+        status={status}
+        roles={roles}
+        databases={databases}
+        rolesLoading={rolesLoading}
+        databasesLoading={databasesLoading}
+        enabled={false}
+        onChanged={onChanged}
+      />
+    </div>
+  );
+}
 
-  const [selected, setSelected] = useState<string[]>([]);
+function PoolerConfiguration({
+  status, roles, databases, rolesLoading = false, databasesLoading = false, enabled, onChanged,
+}: {
+  status: PoolerStatus;
+  roles: RoleInfo[];
+  databases: DatabaseInfo[];
+  rolesLoading?: boolean;
+  databasesLoading?: boolean;
+  enabled: boolean;
+  onChanged: () => void;
+}) {
+  const eligible = roles.filter((role) => role.can_login && !role.is_superuser);
+  const storedRoles = status.pooled_roles ?? [];
+  const storedDatabases = status.databases ?? [];
+  const initialDatabases = storedDatabases.length > 0 ? storedDatabases : enabled ? databases.map((db) => db.name) : [];
+  const initialListen = status.listen_addr || status.host || "127.0.0.1";
+  const initiallyLoopback = initialListen.split(",").every((address) => ["127.0.0.1", "::1"].includes(address.trim()));
+  const [selectedRoles, setSelectedRoles] = useState<string[]>(storedRoles);
+  const [selectedDatabases, setSelectedDatabases] = useState<string[]>(initialDatabases);
+  const [profile, setProfile] = useState<WorkloadProfile>(status.profile || "mixed");
+  const [network, setNetwork] = useState<"local" | "internal" | "all">(
+    initialListen === "*" ? "all" : initiallyLoopback ? "local" : "internal",
+  );
+  const [internalAddress, setInternalAddress] = useState(initialListen === "*" || initiallyLoopback ? "" : initialListen);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
-  const toggle = (name: string) =>
-    setSelected((cur) =>
-      cur.includes(name) ? cur.filter((n) => n !== name) : [...cur, name],
-    );
+  const toggle = (values: string[], setValues: (next: string[]) => void, value: string) =>
+    setValues(values.includes(value) ? values.filter((item) => item !== value) : [...values, value]);
+  const listenAddr = network === "local" ? "127.0.0.1" : network === "all" ? "*" : internalAddress.trim();
+  const listenerChanged = listenAddr !== initialListen;
+  const remote = network !== "local";
+  const canSubmit = Boolean(status.pool && selectedRoles.length && selectedDatabases.length && listenAddr);
 
-  const enable = async () => {
+  const apply = async (confirm = "") => {
     setBusy(true);
     setError(null);
+    const request = { roles: selectedRoles, databases: selectedDatabases, profile, listen_addr: listenAddr, confirm };
     try {
-      await api.enablePooler({ roles: selected });
-      toast.success("Connection pooler enabled.");
-      // Close the dialog before reloading status so the panel never re-renders
-      // (status.reload flips loading on) while the dialog is still marked open.
+      if (enabled) await api.updatePooler(request);
+      else await api.enablePooler(request);
+      toast.success(enabled ? "PgBouncer configuration updated." : "Connection pooler enabled.");
       setConfirming(false);
       onChanged();
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err
-          : new ApiError(0, { code: "internal", message: String(err) }),
-      );
-      // Keep the dialog open so the operator sees what failed, but stop "Working…".
+      setError(err instanceof ApiError ? err : new ApiError(0, { code: "internal", message: String(err) }));
     } finally {
       setBusy(false);
     }
   };
 
+  const actionLabel = enabled ? "Save PgBouncer configuration" : "Enable connection pooler";
+  const confirmationMessage = (
+    <>
+      {!enabled ? <p>PgBouncer will be installed, enabled at boot, and started now.</p> : null}
+      <p>
+        New connections will accept only <strong>{selectedRoles.join(", ")}</strong> for the selected {selectedDatabases.length} database{selectedDatabases.length === 1 ? "" : "s"}.
+        {listenerChanged ? " The listener change restarts PgBouncer and drops current pooled connections; apps should reconnect." : " Role, database, and sizing changes use a live reload without dropping established connections."}
+      </p>
+      <p>This does not restart Postgres and does not touch data. Apps are not repointed automatically.</p>
+      {error ? <ErrorNotice error={error} /> : null}
+    </>
+  );
+
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex justify-end">
-        <Badge tone="neutral">Off</Badge>
-      </div>
-
-      <Callout tone="info" title="A connection pooler is optional">
-        Postgres opens a new process for every connection, so a busy app (or
-        serverless functions) can exhaust <code>max_connections</code> and start
-        refusing clients. PgBouncer sits in front and shares a small set of real
-        Postgres connections across many app connections. If your app holds a
-        steady, modest number of connections, you likely don&apos;t need this.
-      </Callout>
-
-      {status.pool ? (
-        <>
-          <p className="text-muted-foreground">
-            When enabled, your apps connect through the pooler at{" "}
-            <code>{address}</code> instead of Postgres directly. It would be sized
-            for this server as:
-          </p>
-          <PoolSettingsTable pool={status.pool} />
-        </>
-      ) : (
-        <Callout tone="warn" title="Postgres is unreachable">
-          The pool is sized from Postgres&apos; <code>max_connections</code>, which
-          the panel can&apos;t read right now. Start Postgres, then reload this page
-          to enable the pooler.
-        </Callout>
-      )}
-
-      {rolesError ? <ErrorNotice error={rolesError} /> : null}
-
       <FieldSet>
-        <FieldLegend variant="label">
-          Route these roles through the pooler
-        </FieldLegend>
-        {rolesLoading ? (
-          <Spinner label="Loading roles…" />
-        ) : eligible.length === 0 ? (
-          <EmptyState
-            title="No app roles to route yet"
-            hint="Create a login role for your app on the Roles & Databases page first, then come back to enable the pooler."
-          />
+        <FieldLegend variant="label">Allowed login roles</FieldLegend>
+        <FieldDescription>PgBouncer stores SCRAM verifiers only for these roles. Add or remove roles while it is running.</FieldDescription>
+        {rolesLoading ? <Spinner label="Loading roles…" /> : eligible.length === 0 ? (
+          <EmptyState title="No app roles to route yet" hint="Create a login role on Roles & Databases first." />
         ) : (
-          <>
-            <FieldDescription>
-              Pick the login roles your apps use. At least one is required — the
-              pooler only accepts connections for roles you route here.
-            </FieldDescription>
-            {eligible.map((r) => (
-              <Field orientation="horizontal" key={r.name}>
-                <Checkbox
-                  id={`pool-role-${r.name}`}
-                  checked={selected.includes(r.name)}
-                  onCheckedChange={() => toggle(r.name)}
-                />
-                <FieldLabel
-                  htmlFor={`pool-role-${r.name}`}
-                  className="font-normal"
-                >
-                  {r.name}
-                </FieldLabel>
+          <FieldGroup>
+            {eligible.map((role) => (
+              <Field orientation="horizontal" key={role.name}>
+                <Checkbox id={`pool-role-${role.name}`} checked={selectedRoles.includes(role.name)} onCheckedChange={() => toggle(selectedRoles, setSelectedRoles, role.name)} />
+                <FieldLabel htmlFor={`pool-role-${role.name}`} className="font-normal">{role.name}</FieldLabel>
               </Field>
             ))}
-          </>
+          </FieldGroup>
         )}
       </FieldSet>
 
-      <div className="flex">
-        <Button
-          disabled={!status.pool || selected.length === 0}
-          onClick={() => {
-            setError(null);
-            setConfirming(true);
-          }}
-        >
-          Enable connection pooler
-        </Button>
-      </div>
+      <FieldSet>
+        <FieldLegend variant="label">Routed databases</FieldLegend>
+        <FieldDescription>Only selected databases receive routes. This replaces the broad catch-all route.</FieldDescription>
+        {databasesLoading ? <Spinner label="Loading databases…" /> : databases.length === 0 ? (
+          <EmptyState title="No databases to route" hint="Create a database on Roles & Databases first." />
+        ) : (
+          <FieldGroup>
+            {databases.map((database) => (
+              <Field orientation="horizontal" key={database.name}>
+                <Checkbox id={`pool-db-${database.name}`} checked={selectedDatabases.includes(database.name)} onCheckedChange={() => toggle(selectedDatabases, setSelectedDatabases, database.name)} />
+                <FieldLabel htmlFor={`pool-db-${database.name}`} className="font-normal">{database.name}</FieldLabel>
+              </Field>
+            ))}
+          </FieldGroup>
+        )}
+      </FieldSet>
 
-      <ConfirmDialog
-        open={confirming}
-        title="Enable the connection pooler?"
-        confirmLabel="Enable pooler"
-        busy={busy}
-        onCancel={() => setConfirming(false)}
-        onConfirm={enable}
-        message={
-          <>
-            <p>Enabling the pooler will, on this server:</p>
-            <ul>
-              <li>Install the PgBouncer package.</li>
-              <li>
-                Start the PgBouncer service, listening on <code>{address}</code>.
-              </li>
-              <li>
-                Allow {selected.length} role{selected.length === 1 ? "" : "s"} to
-                connect through the pooler:{" "}
-                <strong>{selected.join(", ")}</strong>.
-              </li>
-            </ul>
-            <p>
-              Enabling won&apos;t move any app over by itself. To use the pooler,
-              change an app&apos;s connection string to point at{" "}
-              <code>{address}</code> in place of the direct Postgres host. Apps you
-              don&apos;t repoint keep connecting to Postgres directly, unchanged.
-              This does <strong>not</strong> restart Postgres and does not touch
-              your data.
-            </p>
-            {error ? <ErrorNotice error={error} /> : null}
-          </>
-        }
-      />
+      <FieldGroup>
+        <Field>
+          <FieldLabel id="pool-profile-label">Workload profile</FieldLabel>
+          <ToggleGroup type="single" value={profile} onValueChange={(value) => value && setProfile(value as WorkloadProfile)} variant="outline" aria-labelledby="pool-profile-label">
+            <ToggleGroupItem value="oltp">Web / OLTP</ToggleGroupItem>
+            <ToggleGroupItem value="mixed">Mixed</ToggleGroupItem>
+            <ToggleGroupItem value="olap">Analytics / OLAP</ToggleGroupItem>
+          </ToggleGroup>
+          <FieldDescription>Changes pool sizing from the live Postgres connection limit.</FieldDescription>
+        </Field>
+
+        <Field>
+          <FieldLabel id="pool-network-label">Listener</FieldLabel>
+          <ToggleGroup type="single" value={network} onValueChange={(value) => value && setNetwork(value as typeof network)} variant="outline" aria-labelledby="pool-network-label">
+            <ToggleGroupItem value="local">This server only</ToggleGroupItem>
+            <ToggleGroupItem value="internal">Specific IPs</ToggleGroupItem>
+            <ToggleGroupItem value="all">All interfaces</ToggleGroupItem>
+          </ToggleGroup>
+          {network === "internal" ? (
+            <Input aria-label="Listen IP addresses" value={internalAddress} onChange={(event) => setInternalAddress(event.target.value)} placeholder="10.0.0.5, 2001:db8::5" />
+          ) : null}
+          <FieldDescription>
+            {network === "local" ? "Safest: only apps on this machine can connect." : "PgBouncer does not provide TLS here. Restrict port 6432 with your firewall or private overlay network."}
+          </FieldDescription>
+        </Field>
+      </FieldGroup>
+      {remote ? <Callout tone="danger" title="Remote PgBouncer traffic is not encrypted">SCRAM protects password verification, but queries and results can be observed or altered on an untrusted network. Prefer a private network or TLS tunnel and firewall the port.</Callout> : null}
+
+      <div className="flex"><Button disabled={!canSubmit} onClick={() => { setError(null); setConfirming(true); }}>{actionLabel}</Button></div>
+      {remote ? (
+        <PhraseConfirmDialog
+          open={confirming}
+          title={enabled ? "Expose and save PgBouncer?" : "Expose and enable PgBouncer?"}
+          phrase="EXPOSE"
+          message={confirmationMessage}
+          confirmLabel={enabled ? "Save and restart if needed" : "Enable PgBouncer"}
+          busy={busy}
+          onCancel={() => setConfirming(false)}
+          onConfirm={(typed) => void apply(typed)}
+        />
+      ) : (
+        <ConfirmDialog
+          open={confirming}
+          title={enabled ? "Save PgBouncer configuration?" : "Enable the connection pooler?"}
+          message={confirmationMessage}
+          confirmLabel={enabled ? "Save configuration" : "Enable pooler"}
+          busy={busy}
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => void apply()}
+        />
+      )}
     </div>
   );
 }

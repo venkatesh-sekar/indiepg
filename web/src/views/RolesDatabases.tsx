@@ -61,6 +61,7 @@ type CreateFlow =
   | { kind: "user" }
   | { kind: "readonly" }
   | { kind: "database" }
+  | { kind: "schema"; database: string }
   | { kind: "new-app" };
 
 type DropTarget =
@@ -186,14 +187,23 @@ export function RolesDatabases() {
                   <TableCell>{db.owner}</TableCell>
                   <TableCell>{bytes(db.size_bytes)}</TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={dropBusy}
-                      onClick={() => setDropTarget({ kind: "database", name: db.name })}
-                    >
-                      Delete
-                    </Button>
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setFlow({ kind: "schema", database: db.name })}
+                      >
+                        + Schema
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={dropBusy}
+                        onClick={() => setDropTarget({ kind: "database", name: db.name })}
+                      >
+                        Delete
+                      </Button>
+                    </div>
                   </TableCell>
                 </TableRow>
               ))}
@@ -312,6 +322,14 @@ export function RolesDatabases() {
           onCreated={() => onCreated("Created database.")}
         />
       ) : null}
+      {flow.kind === "schema" ? (
+        <CreateSchemaModal
+          database={flow.database}
+          roles={roles.data ?? []}
+          onClose={() => setFlow({ kind: "none" })}
+          onCreated={() => onCreated(`Created schema in ${flow.database}.`)}
+        />
+      ) : null}
       {accessTarget ? (
         <ConfigureAccessModal
           role={accessTarget}
@@ -373,7 +391,7 @@ export function RolesDatabases() {
   );
 }
 
-const accessLevels: Array<{ value: Extract<AccessLevel, "readonly" | "readwrite">; label: string; help: string }> = [
+const accessLevels: Array<{ value: AccessLevel; label: string; help: string }> = [
   {
     value: "readonly",
     label: "Read-only",
@@ -383,6 +401,16 @@ const accessLevels: Array<{ value: Extract<AccessLevel, "readonly" | "readwrite"
     value: "readwrite",
     label: "Read/write",
     help: "Can read plus insert, update and delete rows in the schema.",
+  },
+  {
+    value: "create",
+    label: "Create objects",
+    help: "Can read/write and create tables, indexes, sequences and other objects in the schema, without owning it.",
+  },
+  {
+    value: "owner",
+    label: "Owner",
+    help: "Transfers database and schema ownership to this role, giving it full control. Transfer ownership to another role to undo it.",
   },
 ];
 
@@ -579,8 +607,9 @@ function ConfigureAccessModal({
 }) {
   const [database, setDatabase] = useState(databases[0]?.name ?? "");
   const [schema, setSchema] = useState("public");
-  const [level, setLevel] = useState<Extract<AccessLevel, "readonly" | "readwrite">>("readonly");
+  const [level, setLevel] = useState<AccessLevel>("readonly");
   const [busyAction, setBusyAction] = useState<"grant" | "revoke" | null>(null);
+  const [confirmOwner, setConfirmOwner] = useState(false);
   const { error, capture, clear } = useCreateError();
 
   const submit = async (action: "grant" | "revoke") => {
@@ -623,7 +652,7 @@ function ConfigureAccessModal({
           <Button
             type="button"
             variant="outline"
-            disabled={busy || !database}
+            disabled={busy || !database || level === "owner"}
             onClick={() => void submit("revoke")}
           >
             {busyAction === "revoke" ? (
@@ -638,7 +667,7 @@ function ConfigureAccessModal({
           <Button
             type="button"
             disabled={busy || !database}
-            onClick={() => void submit("grant")}
+            onClick={() => level === "owner" ? setConfirmOwner(true) : void submit("grant")}
           >
             {busyAction === "grant" ? (
               <>
@@ -698,6 +727,7 @@ function ConfigureAccessModal({
             variant="outline"
             size="sm"
             spacing={0}
+            className="flex-wrap"
             disabled={busy}
             aria-labelledby="access-level-label"
             aria-describedby="access-level-hint"
@@ -710,7 +740,27 @@ function ConfigureAccessModal({
           </ToggleGroup>
           <FieldDescription id="access-level-hint">{selectedLevel?.help}</FieldDescription>
         </Field>
+        {level === "owner" ? (
+          <Callout tone="danger" title="Ownership is full control">
+            This role can alter or drop the database schema and its objects, and can grant that control to others. Ownership cannot be revoked like ordinary access; it must be transferred to another role.
+          </Callout>
+        ) : null}
       </FieldGroup>
+      <ConfirmDialog
+        open={confirmOwner}
+        title={`Transfer ownership to ${role.name}?`}
+        message={
+          <>
+            <p><strong>{role.name}</strong> will become owner of database <strong>{database}</strong> and schema <strong>{schema.trim() || "public"}</strong>.</p>
+            <p>That role receives full control, including the ability to alter and drop objects. To undo this later, transfer ownership to a different role.</p>
+          </>
+        }
+        confirmLabel="Transfer ownership"
+        tone="danger"
+        busy={busy}
+        onCancel={() => setConfirmOwner(false)}
+        onConfirm={() => { setConfirmOwner(false); void submit("grant"); }}
+      />
     </Modal>
   );
 }
@@ -931,6 +981,83 @@ function CreateDatabaseModal({
               {owners.length === 0
                 ? "No suitable roles — create a user first."
                 : "The owner can fully manage this database."}
+            </FieldDescription>
+          </Field>
+        </FieldGroup>
+      </form>
+    </Modal>
+  );
+}
+
+function CreateSchemaModal({
+  database,
+  roles,
+  onClose,
+  onCreated,
+}: {
+  database: string;
+  roles: RoleInfo[];
+  onClose: () => void;
+  onCreated: () => void;
+}) {
+  const owners = roles.filter((role) => !role.is_superuser);
+  const [name, setName] = useState("");
+  const [owner, setOwner] = useState(owners[0]?.name ?? "");
+  const [busy, setBusy] = useState(false);
+  const { error, capture, clear } = useCreateError();
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    clear();
+    try {
+      await api.createSchema(database, { name: name.trim(), owner });
+      onCreated();
+    } catch (err) {
+      capture(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      title={`Create a schema in ${database}`}
+      onClose={onClose}
+      footer={
+        <ModalFooter
+          onClose={onClose}
+          busy={busy}
+          submitLabel="Create schema"
+          disabled={!name.trim() || !owner}
+        />
+      }
+    >
+      <p className="text-muted-foreground">
+        A schema is a namespace inside a database. Its owner can create and manage objects in it;
+        other users only receive access you grant explicitly.
+      </p>
+      <form id="create-form" onSubmit={submit} className="mt-4">
+        <FieldGroup>
+          {error ? <ErrorNotice error={error} /> : null}
+          <NameField id="schema-name" label="Schema name" value={name} onChange={setName} placeholder="app" />
+          <Field>
+            <FieldLabel htmlFor="schema-owner">Owner</FieldLabel>
+            <Select value={owner} onValueChange={setOwner} disabled={owners.length === 0 || busy}>
+              <SelectTrigger id="schema-owner" className="w-full">
+                <SelectValue placeholder="Select an owner" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {owners.map((role) => (
+                    <SelectItem key={role.name} value={role.name}>{role.name}</SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <FieldDescription>
+              {owners.length === 0 ? "Create a role first." : "Ownership is stronger than a grant and includes full schema control."}
             </FieldDescription>
           </Field>
         </FieldGroup>

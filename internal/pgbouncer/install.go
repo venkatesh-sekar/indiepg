@@ -162,6 +162,11 @@ func (m *Manager) EnsureConfig(ctx context.Context, p ConfigParams) (bool, error
 	default:
 		return false, core.InternalError("pgbouncer: read config %q", path).Wrap(err)
 	}
+	if err == nil {
+		if err := atomicInstall(path+".indiepg.bak", existing, confFileMode); err != nil {
+			return false, core.InternalError("pgbouncer: backing up config before update").Wrap(err)
+		}
+	}
 
 	if err := atomicInstall(path, []byte(desired), confFileMode); err != nil {
 		return false, err
@@ -219,6 +224,11 @@ func (m *Manager) EnsureUserlist(ctx context.Context, entries []UserlistEntry) (
 		).WithHint("remove the symlink so indiepg can write a real userlist.txt")
 	default:
 		return false, core.InternalError("pgbouncer: read auth_file %q", path).Wrap(err)
+	}
+	if err == nil {
+		if err := atomicInstall(path+".indiepg.bak", existing, userlistFileMode); err != nil {
+			return false, core.InternalError("pgbouncer: backing up auth_file before update").Wrap(err)
+		}
 	}
 
 	if err := atomicInstall(path, []byte(desired), userlistFileMode); err != nil {

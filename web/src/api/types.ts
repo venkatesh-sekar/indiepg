@@ -286,7 +286,7 @@ export interface ConnectionInfo {
   sslmode: string;
 }
 
-export type AccessLevel = "readonly" | "readwrite" | "owner";
+export type AccessLevel = "readonly" | "readwrite" | "create" | "owner";
 
 export interface CreateRoleRequest {
   username: string;
@@ -302,6 +302,11 @@ export interface CreateReadonlyUserRequest {
 }
 
 export interface CreateDatabaseRequest {
+  name: string;
+  owner: string;
+}
+
+export interface CreateSchemaRequest {
   name: string;
   owner: string;
 }
@@ -580,6 +585,10 @@ export interface PoolerStatus {
   host: string;
   listen_port: number;
   pool: PoolRecommendation | null;
+  pooled_roles: string[];
+  databases: string[];
+  listen_addr: string;
+  profile: WorkloadProfile;
 }
 
 /** POST /api/pooler/enable input. `max_connections` is intentionally NOT sent —
@@ -587,7 +596,11 @@ export interface PoolerStatus {
  *  it. `profile` empty defaults to the mixed best default. */
 export interface PoolerEnableRequest {
   roles: string[];
+  databases?: string[];
   profile?: WorkloadProfile;
+  listen_addr?: string;
+  listen_port?: number;
+  confirm?: string;
 }
 
 /** pgbouncer.EnableResult — the outcome of turning the pooler on. */
@@ -597,7 +610,26 @@ export interface PoolerEnableResult {
   config_changed: boolean;
   userlist_changed: boolean;
   reloaded: boolean;
+  restarted: boolean;
   running: boolean;
+}
+
+export type DatabaseNetworkMode = "local" | "private" | "public" | "custom";
+
+export interface DatabaseNetworkStatus {
+  mode: DatabaseNetworkMode;
+  listen_addresses: string;
+}
+
+export interface DatabaseNetworkResult extends DatabaseNetworkStatus {
+  changed: boolean;
+  restarted: boolean;
+  backup_path?: string;
+}
+
+export interface DatabaseNetworkUpdate {
+  mode: Exclude<DatabaseNetworkMode, "custom">;
+  confirm?: string;
 }
 
 /** Editable S3 fields. Secrets are write-only: omit (or send empty) to keep the
