@@ -101,6 +101,47 @@ describe("PoolerPanel — enabled", () => {
       listen_addr: "127.0.0.1", confirm: "",
     });
   });
+
+  it("requires exposure confirmation and sends a specific external listener", async () => {
+    const update = vi.spyOn(api, "updatePooler").mockResolvedValue({
+      pooled_roles: ["app"], pool: pool(), config_changed: true,
+      userlist_changed: false, reloaded: false, restarted: true, running: true,
+    });
+    renderPanel({
+      status: status({ enabled: true, pooled_roles: ["app"], databases: ["appdb"] }),
+    });
+
+    fireEvent.click(screen.getByRole("radio", { name: "Specific IPs" }));
+    fireEvent.change(screen.getByLabelText("Listen IP addresses"), {
+      target: { value: "10.0.0.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save PgBouncer configuration" }));
+    const confirm = screen.getByRole("button", { name: "Save and restart if needed" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox", { name: /type expose/i }), {
+      target: { value: "EXPOSE" },
+    });
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({
+      roles: ["app"], databases: ["appdb"], profile: "mixed",
+      listen_addr: "10.0.0.5", confirm: "EXPOSE",
+    }));
+  });
+
+  it("describes a wildcard bind as a listener, not as the unusable host *", () => {
+    renderPanel({
+      status: status({
+        enabled: true,
+        host: "*",
+        listen_addr: "*",
+        pooled_roles: ["app"],
+        databases: ["appdb"],
+      }),
+    });
+    expect(screen.getByText("all server interfaces on port 6432")).toBeInTheDocument();
+    expect(screen.queryByText("*:6432")).not.toBeInTheDocument();
+  });
 });
 
 describe("PoolerPanel — disabled", () => {

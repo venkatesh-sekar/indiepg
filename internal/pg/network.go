@@ -3,6 +3,7 @@ package pg
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 
@@ -61,6 +62,12 @@ func remoteHBABlock(mode NetworkMode) string {
 		lines = append(lines,
 			"# mode: private",
 			"# RFC1918 IPv4 and unique-local IPv6 only. Use a host firewall as a second boundary.",
+			// The managed block is prepended ahead of distro/operator rules. Its
+			// catch-all rejects therefore need explicit loopback exceptions or
+			// local TCP clients (notably PgBouncer's fixed 127.0.0.1 upstream)
+			// would be rejected before the original loopback rule is reached.
+			"host    all    all    127.0.0.1/32     scram-sha-256",
+			"host    all    all    ::1/128          scram-sha-256",
 			"host    all    all    10.0.0.0/8       scram-sha-256",
 			"host    all    all    172.16.0.0/12    scram-sha-256",
 			"host    all    all    192.168.0.0/16   scram-sha-256",
@@ -120,8 +127,21 @@ func detectNetworkMode(listen, hba string) NetworkMode {
 }
 
 func isLocalListen(listen string) bool {
-	listen = strings.ReplaceAll(strings.TrimSpace(listen), " ", "")
-	return listen == "localhost" || listen == "127.0.0.1" || listen == "127.0.0.1,::1" || listen == "::1,127.0.0.1"
+	parts := strings.Split(listen, ",")
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "localhost" {
+			continue
+		}
+		addr, err := netip.ParseAddr(part)
+		if err != nil || !addr.IsLoopback() {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) readHBA(ctx context.Context) (string, os.FileInfo, string, error) {
@@ -193,19 +213,30 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 			return NetworkResult{}, err
 		}
 	}
-	restoreHBA := func() {
+	restoreHBA := func() error {
 		if updated != existing {
-			_ = writePreserving(hbaPath, []byte(existing), info)
+			if err := writePreserving(hbaPath, []byte(existing), info); err != nil {
+				return core.InternalError("pg: restoring pg_hba.conf during network rollback").Wrap(err)
+			}
 		}
+		return nil
 	}
 	stmt := fmt.Sprintf("ALTER SYSTEM SET listen_addresses = %s", core.QuoteLiteral(listen))
 	if _, err := m.runPsql(ctx, defaultConnectDatabase, stmt); err != nil {
-		restoreHBA()
+		if restoreErr := restoreHBA(); restoreErr != nil {
+			return NetworkResult{}, restoreErr
+		}
 		return NetworkResult{}, err
 	}
 	if err := m.restartWithRollback(ctx, snap, "database network access"); err != nil {
-		restoreHBA()
-		_, _ = m.runPsql(ctx, defaultConnectDatabase, "SELECT pg_reload_conf()")
+		if restoreErr := restoreHBA(); restoreErr != nil {
+			return NetworkResult{}, restoreErr
+		}
+		if _, reloadErr := m.runPsql(ctx, defaultConnectDatabase, "SELECT pg_reload_conf()"); reloadErr != nil {
+			return NetworkResult{}, core.InternalError(
+				"pg: PostgreSQL listener rollback succeeded but the restored pg_hba.conf could not be reloaded",
+			).Wrap(reloadErr)
+		}
 		return NetworkResult{}, err
 	}
 	// A live postmaster alone is not enough: verify it loaded the exact listener
@@ -218,7 +249,9 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 		if err := m.restoreAutoConf(ctx, snap); err != nil {
 			return NetworkResult{}, core.InternalError("pg: network verification failed and restoring postgresql.auto.conf also failed; PostgreSQL may still be running with the unverified configuration").Wrap(err)
 		}
-		restoreHBA()
+		if err := restoreHBA(); err != nil {
+			return NetworkResult{}, err
+		}
 		if err := m.restartAndConfirm(ctx); err != nil {
 			return NetworkResult{}, core.InternalError("pg: network verification failed and the rollback restart failed; PostgreSQL is down").Wrap(err)
 		}

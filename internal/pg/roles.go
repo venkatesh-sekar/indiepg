@@ -14,9 +14,10 @@ type RoleInfo struct {
 	MemberOf    []string
 }
 
-// listRolesSQL lists non-internal roles with their login/superuser flags and the
-// group roles each is a direct member of. Roles whose name begins with "pg_" are
-// PostgreSQL's built-in default roles and are hidden from the panel listing.
+// listRolesSQL lists roles with their login/superuser flags and the group roles
+// each is a direct member of. PostgreSQL's pg_* defaults are excluded in SQL;
+// ListRoles also removes panel-protected roles so the UI cannot offer operator
+// actions that the backend must reject.
 const listRolesSQL = `
 SELECT r.rolname,
        r.rolcanlogin,
@@ -54,6 +55,9 @@ func (m *Manager) ListRoles(ctx context.Context) ([]RoleInfo, error) {
 		var r RoleInfo
 		if err := rows.Scan(&r.Name, &r.CanLogin, &r.IsSuperuser, &r.MemberOf); err != nil {
 			return nil, core.InternalError("pg: scanning role row").Wrap(err)
+		}
+		if reservedRoles[r.Name] {
+			continue
 		}
 		out = append(out, r)
 	}

@@ -181,6 +181,32 @@ describe("RolesDatabases", () => {
     expect(screen.queryByText("Save these now")).toBeNull();
   });
 
+  it("creates a read-only user with defaults scoped to the selected object creator", async () => {
+    const create = vi.spyOn(api, "createReadonlyUser").mockResolvedValue({
+      result: { ok: true, message: "created" },
+      secrets: { report_reader: "generated" },
+    });
+    stub({
+      dbs: [db("myapp", { owner: "app_writer" })],
+      roles: [role("app_writer")],
+    });
+    render(<RolesDatabases />);
+    await screen.findByRole("button", { name: /configure access/i });
+    fireEvent.click(screen.getByRole("button", { name: /read-only user/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("User name"), {
+      target: { value: "report_reader" },
+    });
+    expect(within(dialog).getByLabelText("Future object creator")).toHaveTextContent("app_writer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create read-only user" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith({
+      username: "report_reader",
+      database: "myapp",
+      schema: "public",
+      creator: "app_writer",
+    }));
+  });
+
   it("configures database access for a role", async () => {
     const grantSpy = vi
       .spyOn(api, "grant")
@@ -194,7 +220,7 @@ describe("RolesDatabases", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Configure access for app")).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Schema")).toHaveValue("public");
-    expect(within(dialog).getByText(/existing tables and sequences/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/all existing tables and sequences.*future-object defaults/i)).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: /grant access/i }));
 
@@ -204,6 +230,7 @@ describe("RolesDatabases", () => {
         role: "app",
         database: "myapp",
         schema: "public",
+        creator: "app",
       });
     });
   });
@@ -219,7 +246,7 @@ describe("RolesDatabases", () => {
     expect(within(dialog).getByText(/create tables, indexes, sequences/i)).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: /grant access/i }));
     await waitFor(() => expect(grantSpy).toHaveBeenCalledWith({
-      level: "create", role: "builder", database: "myapp", schema: "public",
+      level: "create", role: "builder", database: "myapp", schema: "public", creator: "builder",
     }));
   });
 
@@ -239,7 +266,7 @@ describe("RolesDatabases", () => {
     expect(within(confirm).getByText(/ability to alter and drop objects/i)).toBeInTheDocument();
     fireEvent.click(within(confirm).getByRole("button", { name: "Transfer ownership" }));
     await waitFor(() => expect(grantSpy).toHaveBeenCalledWith({
-      level: "owner", role: "new_owner", database: "myapp", schema: "public",
+      level: "owner", role: "new_owner", database: "myapp", schema: "public", creator: "",
     }));
   });
 });

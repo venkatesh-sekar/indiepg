@@ -125,19 +125,16 @@ func (m *Manager) AdminCreateRole(ctx context.Context, name, password string, ca
 }
 
 // AdminCreateReadonlyUser creates a read-only login user on a database/schema,
-// including default privileges for future objects. All statements (including the
-// CREATE ROLE) run inside the target database in one transaction.
-func (m *Manager) AdminCreateReadonlyUser(ctx context.Context, username, password, database, schema string) (core.Result, error) {
-	stmts, err := admin.CreateReadonlyUser(username, password, database, schema)
+// including default privileges for future objects. All statements (including
+// CREATE ROLE) run atomically through the local peer-authenticated postgres
+// path, because existing objects may be owned by roles the panel admin cannot
+// inherit (including postgres itself).
+func (m *Manager) AdminCreateReadonlyUser(ctx context.Context, username, password, database, schema, creator string) (core.Result, error) {
+	stmts, err := admin.CreateReadonlyUser(username, password, database, schema, creator)
 	if err != nil {
 		return core.Result{}, err
 	}
-	pool, release, err := m.acquirePriv(ctx, database)
-	if err != nil {
-		return core.Result{}, err
-	}
-	defer release()
-	recorded, err := m.runStmtsTx(ctx, pool, stmts)
+	recorded, err := m.runPsqlStmtsTx(ctx, database, stmts)
 	if err != nil {
 		return core.Result{}, err
 	}
@@ -151,18 +148,35 @@ func (m *Manager) AdminCreateDatabase(ctx context.Context, name, owner string) (
 	if err != nil {
 		return core.Result{}, err
 	}
-	recorded, err := m.runStmtPriv(ctx, stmt)
+	recorded := make([]string, 0, 2)
+	if owner != "" {
+		membership, err := admin.GrantRoleMembership(owner, AdminRole)
+		if err != nil {
+			return core.Result{}, err
+		}
+		priv := m.PrivPool()
+		if priv == nil {
+			return core.Result{}, notConnected()
+		}
+		rec, err := m.runStmtsTx(ctx, priv, []string{membership})
+		if err != nil {
+			return core.Result{}, err
+		}
+		recorded = append(recorded, rec...)
+	}
+	dbRecorded, err := m.runStmtPriv(ctx, stmt)
 	if err != nil {
 		return core.Result{}, err
 	}
-	return core.Ok(fmt.Sprintf("database %q created", name)).WithStatements(recorded), nil
+	recorded = append(recorded, dbRecorded)
+	return core.Ok(fmt.Sprintf("database %q created", name)).WithStatements(recorded...), nil
 }
 
 // AdminCreateSchema creates a schema inside database in one transaction. The
 // database is selected by the privileged connection, never interpolated into
 // SQL; the schema and owner are validated and quoted by admin.CreateSchema.
 func (m *Manager) AdminCreateSchema(ctx context.Context, database, name, owner string) (core.Result, error) {
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return core.Result{}, err
 	}
 	stmt, err := admin.CreateSchema(name, owner)
@@ -329,9 +343,10 @@ func (m *Manager) AdminNewApp(ctx context.Context, plan admin.NewAppPlan) (core.
 	return core.Ok(fmt.Sprintf("app %q provisioned", plan.Database)).WithStatements(recorded...), nil
 }
 
-// AdminGrant applies an access grant. Schema/object grants run inside the target
-// database in one transaction.
-func (m *Manager) AdminGrant(ctx context.Context, level admin.AccessLevel, role, database, schema string) (core.Result, error) {
+// AdminGrant applies an access grant. Existing-object ACLs and the named object
+// creator's future-object defaults run atomically through the local postgres
+// administration path so mixed-owner schemas are handled completely.
+func (m *Manager) AdminGrant(ctx context.Context, level admin.AccessLevel, role, database, schema, creator string) (core.Result, error) {
 	if reservedRoles[role] {
 		return core.Result{}, core.ValidationError("role %q is managed by indiepg and cannot be modified", role)
 	}
@@ -339,30 +354,23 @@ func (m *Manager) AdminGrant(ctx context.Context, level admin.AccessLevel, role,
 	if err != nil {
 		return core.Result{}, err
 	}
-	if level == admin.AccessOwner {
-		membership, err := admin.GrantRoleMembership(role, AdminRole)
+	if level != admin.AccessOwner {
+		defaults, err := admin.GrantDefaultPrivileges(level, creator, schema, role)
 		if err != nil {
 			return core.Result{}, err
 		}
-		// PostgreSQL requires the executing non-superuser to be able to SET ROLE
-		// to a new owner. Retain membership so later guided ownership transfers
-		// can still be performed, matching the one-click app owner flow.
-		stmts = append([]string{membership}, stmts...)
+		stmts = append(stmts, defaults...)
 	}
-	pool, release, err := m.acquirePriv(ctx, database)
-	if err != nil {
-		return core.Result{}, err
-	}
-	defer release()
-	recorded, err := m.runStmtsTx(ctx, pool, stmts)
+	recorded, err := m.runPsqlStmtsTx(ctx, database, stmts)
 	if err != nil {
 		return core.Result{}, err
 	}
 	return core.Ok(fmt.Sprintf("granted %s on %q to %q", level, database, role)).WithStatements(recorded...), nil
 }
 
-// AdminRevoke removes an access grant, mirroring AdminGrant.
-func (m *Manager) AdminRevoke(ctx context.Context, level admin.AccessLevel, role, database, schema string) (core.Result, error) {
+// AdminRevoke removes an access grant and the same creator-scoped defaults,
+// mirroring AdminGrant through the mixed-owner-safe local postgres path.
+func (m *Manager) AdminRevoke(ctx context.Context, level admin.AccessLevel, role, database, schema, creator string) (core.Result, error) {
 	if reservedRoles[role] {
 		return core.Result{}, core.ValidationError("role %q is managed by indiepg and cannot be modified", role)
 	}
@@ -370,12 +378,12 @@ func (m *Manager) AdminRevoke(ctx context.Context, level admin.AccessLevel, role
 	if err != nil {
 		return core.Result{}, err
 	}
-	pool, release, err := m.acquirePriv(ctx, database)
+	defaults, err := admin.RevokeDefaultPrivileges(level, creator, schema, role)
 	if err != nil {
 		return core.Result{}, err
 	}
-	defer release()
-	recorded, err := m.runStmtsTx(ctx, pool, stmts)
+	stmts = append(defaults, stmts...)
+	recorded, err := m.runPsqlStmtsTx(ctx, database, stmts)
 	if err != nil {
 		return core.Result{}, err
 	}

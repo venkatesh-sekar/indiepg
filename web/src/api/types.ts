@@ -299,6 +299,8 @@ export interface CreateReadonlyUserRequest {
   username: string;
   database: string;
   schema: string;
+  /** Role expected to create future objects whose defaults should grant read access. */
+  creator: string;
 }
 
 export interface CreateDatabaseRequest {
@@ -329,6 +331,8 @@ export interface GrantRequest {
   role: string;
   database: string;
   schema: string;
+  /** Role expected to create future objects covered by ALTER DEFAULT PRIVILEGES. */
+  creator: string;
 }
 
 export interface DropRequest {

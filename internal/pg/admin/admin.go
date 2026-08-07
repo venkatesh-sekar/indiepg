@@ -107,10 +107,10 @@ func CreateRole(name, password string, canLogin bool) (string, error) {
 // database) — and, transiently, a member of the read-write role so it can set
 // that role's default privileges via ALTER DEFAULT PRIVILEGES FOR ROLE.
 func GrantRoleMembership(group, member string) (string, error) {
-	if err := core.ValidateIdentifier(group, "role"); err != nil {
+	if err := core.ValidateCatalogName(group, "role"); err != nil {
 		return "", err
 	}
-	if err := core.ValidateIdentifier(member, "role"); err != nil {
+	if err := core.ValidateCatalogName(member, "role"); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("GRANT %s TO %s;", core.QuoteIdent(group), core.QuoteIdent(member)), nil
@@ -122,10 +122,10 @@ func GrantRoleMembership(group, member string) (string, error) {
 // revoked, so this is used to relinquish a transient membership once defaults
 // are set.
 func RevokeRoleMembership(group, member string) (string, error) {
-	if err := core.ValidateIdentifier(group, "role"); err != nil {
+	if err := core.ValidateCatalogName(group, "role"); err != nil {
 		return "", err
 	}
-	if err := core.ValidateIdentifier(member, "role"); err != nil {
+	if err := core.ValidateCatalogName(member, "role"); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("REVOKE %s FROM %s;", core.QuoteIdent(group), core.QuoteIdent(member)), nil
@@ -139,43 +139,29 @@ func RevokeRoleMembership(group, member string) (string, error) {
 // (read-write) role — not whoever runs this DDL. The executing role must be a
 // member of creator.
 func DefaultReadFor(creator, schema, grantee string) ([]string, error) {
-	if err := core.ValidateIdentifier(creator, "role"); err != nil {
-		return nil, err
-	}
-	if err := validateSchemaName(schema); err != nil {
-		return nil, err
-	}
-	if err := core.ValidateIdentifier(grantee, "role"); err != nil {
-		return nil, err
-	}
-	c := core.QuoteIdent(creator)
-	sch := core.QuoteIdent(schema)
-	g := core.QuoteIdent(grantee)
-	return []string{
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT ON TABLES TO %s;", c, sch, g),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT ON SEQUENCES TO %s;", c, sch, g),
-	}, nil
+	return GrantDefaultPrivileges(AccessReadonly, creator, schema, grantee)
 }
 
 // CreateReadonlyUser builds the full ordered statement set to create a
 // read-only login user "done correctly": the LOGIN role itself, CONNECT on the
 // database, USAGE on the schema, SELECT on all current tables and sequences,
-// and — critically — ALTER DEFAULT PRIVILEGES so any future tables and
-// sequences created in the schema are automatically granted to the user.
+// and — critically — creator-scoped ALTER DEFAULT PRIVILEGES so future tables
+// and sequences made by the named object creator are automatically granted to
+// the user.
 //
 // Statements are returned in dependency order; callers should run them in a
 // single transaction.
-func CreateReadonlyUser(username, password, database, schema string) ([]string, error) {
+func CreateReadonlyUser(username, password, database, schema, creator string) ([]string, error) {
 	if err := core.ValidateIdentifier(username, "role"); err != nil {
 		return nil, err
 	}
 	if err := validatePassword(password); err != nil {
 		return nil, err
 	}
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return nil, err
 	}
-	if err := validateSchemaName(schema); err != nil {
+	if err := core.ValidateCatalogName(schema, "schema"); err != nil {
 		return nil, err
 	}
 
@@ -184,6 +170,11 @@ func CreateReadonlyUser(username, password, database, schema string) ([]string, 
 		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD %s;", role, core.QuoteLiteral(password)),
 	}
 	stmts = append(stmts, grantReadonly(username, database, schema)...)
+	defaults, err := GrantDefaultPrivileges(AccessReadonly, creator, schema, username)
+	if err != nil {
+		return nil, err
+	}
+	stmts = append(stmts, defaults...)
 	return stmts, nil
 }
 
@@ -196,7 +187,7 @@ func CreateDatabase(name, owner string) (string, error) {
 	if owner == "" {
 		return fmt.Sprintf("CREATE DATABASE %s;", core.QuoteIdent(name)), nil
 	}
-	if err := core.ValidateIdentifier(owner, "role"); err != nil {
+	if err := core.ValidateCatalogName(owner, "role"); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf(
@@ -213,15 +204,16 @@ func CreateSchema(name, owner string) (string, error) {
 	if err := validateSchemaName(name); err != nil {
 		return "", err
 	}
-	if err := core.ValidateIdentifier(owner, "role"); err != nil {
+	if err := core.ValidateCatalogName(owner, "role"); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("CREATE SCHEMA %s AUTHORIZATION %s;", core.QuoteIdent(name), core.QuoteIdent(owner)), nil
 }
 
-// grantReadonly returns the ordered statements granting read-only access on a
-// database/schema to a (validated) role, including default privileges for
-// future objects. Identifiers are assumed validated by the caller.
+// grantReadonly returns the ordered statements granting read-only access on
+// existing objects in a database/schema to a validated role. Default
+// privileges are creator-specific in PostgreSQL and are built separately by
+// GrantDefaultPrivileges.
 func grantReadonly(role, database, schema string) []string {
 	r := core.QuoteIdent(role)
 	sch := core.QuoteIdent(schema)
@@ -230,14 +222,12 @@ func grantReadonly(role, database, schema string) []string {
 		fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s;", sch, r),
 		fmt.Sprintf("GRANT SELECT ON ALL TABLES IN SCHEMA %s TO %s;", sch, r),
 		fmt.Sprintf("GRANT SELECT ON ALL SEQUENCES IN SCHEMA %s TO %s;", sch, r),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT ON TABLES TO %s;", sch, r),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT ON SEQUENCES TO %s;", sch, r),
 	}
 }
 
 // grantReadwrite returns the ordered statements granting read-write access:
-// everything readonly has, plus DML on tables and USAGE/SELECT/UPDATE on
-// sequences, with matching default privileges for future objects.
+// everything readonly has, plus DML on existing tables and
+// USAGE/SELECT/UPDATE on existing sequences.
 func grantReadwrite(role, database, schema string) []string {
 	r := core.QuoteIdent(role)
 	sch := core.QuoteIdent(schema)
@@ -245,10 +235,56 @@ func grantReadwrite(role, database, schema string) []string {
 	stmts = append(stmts,
 		fmt.Sprintf("GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %s TO %s;", sch, r),
 		fmt.Sprintf("GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %s TO %s;", sch, r),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT INSERT, UPDATE, DELETE ON TABLES TO %s;", sch, r),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %s;", sch, r),
 	)
 	return stmts
+}
+
+// GrantDefaultPrivileges builds creator-scoped default grants for future
+// objects. PostgreSQL stores defaults on the role that creates an object, not
+// on the schema or the role executing this statement, so FOR ROLE is mandatory.
+func GrantDefaultPrivileges(level AccessLevel, creator, schema, grantee string) ([]string, error) {
+	return defaultPrivileges(level, creator, schema, grantee, true)
+}
+
+// RevokeDefaultPrivileges reverses GrantDefaultPrivileges for the same creator.
+func RevokeDefaultPrivileges(level AccessLevel, creator, schema, grantee string) ([]string, error) {
+	return defaultPrivileges(level, creator, schema, grantee, false)
+}
+
+func defaultPrivileges(level AccessLevel, creator, schema, grantee string, grant bool) ([]string, error) {
+	if level == AccessOwner {
+		return nil, core.ValidationError("owner access does not use default privileges")
+	}
+	if _, err := ParseAccessLevel(string(level)); err != nil {
+		return nil, err
+	}
+	if err := core.ValidateCatalogName(creator, "object creator role"); err != nil {
+		return nil, err
+	}
+	if err := core.ValidateCatalogName(schema, "schema"); err != nil {
+		return nil, err
+	}
+	if err := core.ValidateCatalogName(grantee, "role"); err != nil {
+		return nil, err
+	}
+
+	verb, prep := "GRANT", "TO"
+	if !grant {
+		verb, prep = "REVOKE", "FROM"
+	}
+	c := core.QuoteIdent(creator)
+	sch := core.QuoteIdent(schema)
+	g := core.QuoteIdent(grantee)
+	tablePrivileges := "SELECT"
+	sequencePrivileges := "SELECT"
+	if level == AccessReadwrite || level == AccessCreate {
+		tablePrivileges = "SELECT, INSERT, UPDATE, DELETE"
+		sequencePrivileges = "USAGE, SELECT, UPDATE"
+	}
+	return []string{
+		fmt.Sprintf("ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s %s %s ON TABLES %s %s;", c, sch, verb, tablePrivileges, prep, g),
+		fmt.Sprintf("ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s %s %s ON SEQUENCES %s %s;", c, sch, verb, sequencePrivileges, prep, g),
+	}, nil
 }
 
 // grantOwner returns the statements re-pointing database and schema ownership
@@ -283,10 +319,9 @@ func Grant(level AccessLevel, role, database, schema string) ([]string, error) {
 	}
 }
 
-// Revoke builds the ordered statement set revoking level access. Revoke
-// mirrors Grant: it drops the default privileges first so future objects are
-// no longer covered, then revokes the existing object privileges, and finally
-// the schema/database-level grants.
+// Revoke builds the ordered statement set revoking level access from existing
+// objects plus the schema/database-level grants. Creator-scoped defaults are
+// reversed separately by RevokeDefaultPrivileges.
 func Revoke(level AccessLevel, role, database, schema string) ([]string, error) {
 	if err := validateGrantArgs(level, role, database, schema); err != nil {
 		return nil, err
@@ -299,10 +334,8 @@ func Revoke(level AccessLevel, role, database, schema string) ([]string, error) 
 	case AccessReadonly:
 		return revokeReadonly(db, sch, r), nil
 	case AccessReadwrite:
-		// Drop the write privileges first, then fall through to readonly.
+		// Drop the write privileges first, then the cumulative read access.
 		stmts := []string{
-			fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s REVOKE INSERT, UPDATE, DELETE ON TABLES FROM %s;", sch, r),
-			fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s REVOKE USAGE, SELECT, UPDATE ON SEQUENCES FROM %s;", sch, r),
 			fmt.Sprintf("REVOKE INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %s FROM %s;", sch, r),
 			fmt.Sprintf("REVOKE USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %s FROM %s;", sch, r),
 		}
@@ -331,8 +364,6 @@ func Revoke(level AccessLevel, role, database, schema string) ([]string, error) 
 // and r are already-quoted identifiers.
 func revokeReadonly(db, sch, r string) []string {
 	return []string{
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s REVOKE SELECT ON TABLES FROM %s;", sch, r),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA %s REVOKE SELECT ON SEQUENCES FROM %s;", sch, r),
 		fmt.Sprintf("REVOKE SELECT ON ALL TABLES IN SCHEMA %s FROM %s;", sch, r),
 		fmt.Sprintf("REVOKE SELECT ON ALL SEQUENCES IN SCHEMA %s FROM %s;", sch, r),
 		fmt.Sprintf("REVOKE USAGE ON SCHEMA %s FROM %s;", sch, r),
@@ -346,13 +377,13 @@ func validateGrantArgs(level AccessLevel, role, database, schema string) error {
 	if _, err := ParseAccessLevel(string(level)); err != nil {
 		return err
 	}
-	if err := core.ValidateIdentifier(role, "role"); err != nil {
+	if err := core.ValidateCatalogName(role, "role"); err != nil {
 		return err
 	}
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return err
 	}
-	if err := validateSchemaName(schema); err != nil {
+	if err := core.ValidateCatalogName(schema, "schema"); err != nil {
 		return err
 	}
 	return nil
@@ -448,7 +479,7 @@ type NewAppPlan struct {
 //  1. the owner (NOLOGIN) role,
 //  2. the database owned by it,
 //  3. the read-write login user with read-write grants,
-//  4. the read-only login user with read-only grants (incl. default privileges),
+//  4. the read-only login user with grants on existing objects,
 //  5. default privileges so future objects the read-write user creates are
 //     automatically readable by the read-only user.
 //

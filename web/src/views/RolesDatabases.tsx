@@ -311,6 +311,7 @@ export function RolesDatabases() {
       {flow.kind === "readonly" ? (
         <CreateReadonlyModal
           databases={dbs.data ?? []}
+          roles={roles.data ?? []}
           onClose={() => setFlow({ kind: "none" })}
           onCreated={(creds) => onCreated("Created read-only user.", creds)}
         />
@@ -334,6 +335,7 @@ export function RolesDatabases() {
         <ConfigureAccessModal
           role={accessTarget}
           databases={dbs.data ?? []}
+          roles={roles.data ?? []}
           onClose={() => setAccessTarget(null)}
           onChanged={() => {
             roles.reload();
@@ -597,20 +599,42 @@ function ModalFooter({
 function ConfigureAccessModal({
   role,
   databases,
+  roles,
   onClose,
   onChanged,
 }: {
   role: RoleInfo;
   databases: DatabaseInfo[];
+  roles: RoleInfo[];
   onClose: () => void;
   onChanged: () => void;
 }) {
+  const creators = useMemo(() => roles.filter((item) => !item.is_superuser), [roles]);
   const [database, setDatabase] = useState(databases[0]?.name ?? "");
   const [schema, setSchema] = useState("public");
+  const [creator, setCreator] = useState(
+    creators.some((item) => item.name === databases[0]?.owner)
+      ? databases[0]?.owner ?? ""
+      : creators[0]?.name ?? "",
+  );
   const [level, setLevel] = useState<AccessLevel>("readonly");
   const [busyAction, setBusyAction] = useState<"grant" | "revoke" | null>(null);
   const [confirmOwner, setConfirmOwner] = useState(false);
   const { error, capture, clear } = useCreateError();
+
+  useEffect(() => {
+    if (!database && databases[0]) setDatabase(databases[0].name);
+  }, [database, databases]);
+
+  useEffect(() => {
+    if (creator && creators.some((item) => item.name === creator)) return;
+    const owner = databases.find((item) => item.name === database)?.owner;
+    setCreator(
+      owner && creators.some((item) => item.name === owner)
+        ? owner
+        : creators[0]?.name ?? "",
+    );
+  }, [creator, creators, database, databases]);
 
   const submit = async (action: "grant" | "revoke") => {
     setBusyAction(action);
@@ -620,7 +644,8 @@ function ConfigureAccessModal({
         level,
         role: role.name,
         database,
-        schema: schema.trim() || "public",
+        schema: schema === "" ? "public" : schema,
+        creator: level === "owner" ? "" : creator,
       };
       if (action === "grant") {
         await api.grant(req);
@@ -652,7 +677,7 @@ function ConfigureAccessModal({
           <Button
             type="button"
             variant="outline"
-            disabled={busy || !database || level === "owner"}
+            disabled={busy || !database || level === "owner" || !creator}
             onClick={() => void submit("revoke")}
           >
             {busyAction === "revoke" ? (
@@ -666,7 +691,7 @@ function ConfigureAccessModal({
           </Button>
           <Button
             type="button"
-            disabled={busy || !database}
+            disabled={busy || !database || (level !== "owner" && !creator)}
             onClick={() => level === "owner" ? setConfirmOwner(true) : void submit("grant")}
           >
             {busyAction === "grant" ? (
@@ -683,13 +708,21 @@ function ConfigureAccessModal({
     >
       <p className="text-muted-foreground">
         Change what <strong>{role.name}</strong> can do in a database schema. Grants apply to
-        existing tables and sequences, and set defaults for future objects created in that schema.
+        all existing tables and sequences; future-object defaults are scoped to the creator role you select.
       </p>
       <FieldGroup className="mt-4">
         {error ? <ErrorNotice error={error} /> : null}
         <Field>
           <FieldLabel htmlFor="access-database">Database</FieldLabel>
-          <Select value={database} onValueChange={setDatabase} disabled={databases.length === 0 || busy}>
+          <Select
+            value={database}
+            onValueChange={(value) => {
+              setDatabase(value);
+              const owner = databases.find((item) => item.name === value)?.owner;
+              if (owner && creators.some((item) => item.name === owner)) setCreator(owner);
+            }}
+            disabled={databases.length === 0 || busy}
+          >
             <SelectTrigger
               id="access-database"
               className="w-full"
@@ -711,13 +744,33 @@ function ConfigureAccessModal({
             <FieldDescription id="access-database-hint">No databases — create one first.</FieldDescription>
           ) : null}
         </Field>
-        <NameField
+        <CatalogNameField
           id="access-schema"
           label="Schema"
           value={schema}
           onChange={setSchema}
           placeholder="public"
         />
+        {level !== "owner" ? (
+          <Field>
+            <FieldLabel htmlFor="access-creator">Future object creator</FieldLabel>
+            <Select value={creator} onValueChange={setCreator} disabled={creators.length === 0 || busy}>
+              <SelectTrigger id="access-creator" className="w-full" aria-describedby="access-creator-hint">
+                <SelectValue placeholder="Select the role that creates tables" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {creators.map((item) => (
+                    <SelectItem key={item.name} value={item.name}>{item.name}</SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <FieldDescription id="access-creator-hint">
+              PostgreSQL stores defaults per creator. Pick the app or owner role that creates tables in this schema.
+            </FieldDescription>
+          </Field>
+        ) : null}
         <Field>
           <FieldLabel id="access-level-label">Access level</FieldLabel>
           <ToggleGroup
@@ -751,7 +804,7 @@ function ConfigureAccessModal({
         title={`Transfer ownership to ${role.name}?`}
         message={
           <>
-            <p><strong>{role.name}</strong> will become owner of database <strong>{database}</strong> and schema <strong>{schema.trim() || "public"}</strong>.</p>
+            <p><strong>{role.name}</strong> will become owner of database <strong>{database}</strong> and schema <strong>{schema === "" ? "public" : schema}</strong>.</p>
             <p>That role receives full control, including the ability to alter and drop objects. To undo this later, transfer ownership to a different role.</p>
           </>
         }
@@ -822,18 +875,40 @@ function CreateUserModal({
 
 function CreateReadonlyModal({
   databases,
+  roles,
   onClose,
   onCreated,
 }: {
   databases: DatabaseInfo[];
+  roles: RoleInfo[];
   onClose: () => void;
   onCreated: (creds: CredentialResult) => void;
 }) {
+  const creators = useMemo(() => roles.filter((role) => !role.is_superuser), [roles]);
   const [username, setUsername] = useState("");
   const [database, setDatabase] = useState(databases[0]?.name ?? "");
   const [schema, setSchema] = useState("public");
+  const [creator, setCreator] = useState(
+    creators.some((role) => role.name === databases[0]?.owner)
+      ? databases[0]?.owner ?? ""
+      : creators[0]?.name ?? "",
+  );
   const [busy, setBusy] = useState(false);
   const { error, capture, clear } = useCreateError();
+
+  useEffect(() => {
+    if (!database && databases[0]) setDatabase(databases[0].name);
+  }, [database, databases]);
+
+  useEffect(() => {
+    if (creator && creators.some((role) => role.name === creator)) return;
+    const owner = databases.find((item) => item.name === database)?.owner;
+    setCreator(
+      owner && creators.some((role) => role.name === owner)
+        ? owner
+        : creators[0]?.name ?? "",
+    );
+  }, [creator, creators, database, databases]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -843,7 +918,8 @@ function CreateReadonlyModal({
       const creds = await api.createReadonlyUser({
         username: username.trim(),
         database,
-        schema: schema.trim() || "public",
+        schema: schema === "" ? "public" : schema,
+        creator,
       });
       onCreated(creds);
     } catch (err) {
@@ -863,14 +939,13 @@ function CreateReadonlyModal({
           onClose={onClose}
           busy={busy}
           submitLabel="Create read-only user"
-          disabled={!username.trim() || !database}
+          disabled={!username.trim() || !database || !creator}
         />
       }
     >
       <p className="text-muted-foreground">
         This creates a user that can <strong>read but never change</strong> your data. We also set
-        it up so it can automatically read <em>future</em> tables, so you don&apos;t have to
-        re-grant access every time you add one.
+        it up to automatically read <em>future</em> tables made by the creator role you select.
       </p>
       <form id="create-form" onSubmit={submit} className="mt-4">
         <FieldGroup className="gap-5">
@@ -884,7 +959,15 @@ function CreateReadonlyModal({
           />
           <Field>
             <FieldLabel htmlFor="ro-database">Database</FieldLabel>
-            <Select value={database} onValueChange={setDatabase} disabled={databases.length === 0}>
+            <Select
+              value={database}
+              onValueChange={(value) => {
+                setDatabase(value);
+                const owner = databases.find((item) => item.name === value)?.owner;
+                if (owner && creators.some((role) => role.name === owner)) setCreator(owner);
+              }}
+              disabled={databases.length === 0}
+            >
               <SelectTrigger
                 id="ro-database"
                 className="w-full"
@@ -906,7 +989,25 @@ function CreateReadonlyModal({
               <FieldDescription id="ro-database-hint">No databases — create one first.</FieldDescription>
             ) : null}
           </Field>
-          <NameField id="ro-schema" label="Schema" value={schema} onChange={setSchema} placeholder="public" />
+          <CatalogNameField id="ro-schema" label="Schema" value={schema} onChange={setSchema} placeholder="public" />
+          <Field>
+            <FieldLabel htmlFor="ro-creator">Future object creator</FieldLabel>
+            <Select value={creator} onValueChange={setCreator} disabled={creators.length === 0 || busy}>
+              <SelectTrigger id="ro-creator" className="w-full" aria-describedby="ro-creator-hint">
+                <SelectValue placeholder="Select the role that creates tables" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {creators.map((role) => (
+                    <SelectItem key={role.name} value={role.name}>{role.name}</SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <FieldDescription id="ro-creator-hint">
+              Future-table access follows this creator&apos;s PostgreSQL default privileges.
+            </FieldDescription>
+          </Field>
         </FieldGroup>
       </form>
     </Modal>
@@ -1188,6 +1289,38 @@ function NameField({
       {invalid ? (
         <FieldError id={`${id}-error`}>That name has characters Postgres won&apos;t accept.</FieldError>
       ) : null}
+    </Field>
+  );
+}
+
+function CatalogNameField({
+  id,
+  label,
+  value,
+  onChange,
+  placeholder,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+}) {
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <Input
+        id={id}
+        type="text"
+        value={value}
+        placeholder={placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        onChange={(event) => onChange(event.target.value)}
+      />
+      <FieldDescription>
+        Enter the exact name of an existing schema; quoted names with spaces or punctuation are supported.
+      </FieldDescription>
     </Field>
   );
 }

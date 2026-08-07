@@ -382,11 +382,12 @@ type createReadonlyUserRequest struct {
 	Username string `json:"username"`
 	Database string `json:"database"`
 	Schema   string `json:"schema"`
+	Creator  string `json:"creator"`
 }
 
 // handleCreateReadonlyUser creates a read-only login user on a database/schema
 // (defaulting to the public schema), including default privileges for future
-// objects. The generated password is returned once in Secrets.
+// objects made by Creator. The generated password is returned once in Secrets.
 func (s *Server) handleCreateReadonlyUser(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -402,7 +403,7 @@ func (s *Server) handleCreateReadonlyUser(w http.ResponseWriter, r *http.Request
 	}
 	pw := auth.GeneratePassword()
 
-	res, err := s.pg.AdminCreateReadonlyUser(ctx, req.Username, pw, req.Database, schema)
+	res, err := s.pg.AdminCreateReadonlyUser(ctx, req.Username, pw, req.Database, schema, req.Creator)
 	if err != nil {
 		s.audit(ctx, "create_readonly_user", req.Username, "failure", "create read-only user failed", core.CodeOf(err))
 		writeError(w, err)
@@ -466,6 +467,7 @@ type grantRequest struct {
 	Role     string `json:"role"`
 	Database string `json:"database"`
 	Schema   string `json:"schema"`
+	Creator  string `json:"creator"`
 }
 
 // handleGrant applies an access grant (readonly/readwrite/create/owner) to a role on a
@@ -489,7 +491,7 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		schema = "public"
 	}
 
-	res, err := s.pg.AdminGrant(ctx, lvl, req.Role, req.Database, schema)
+	res, err := s.pg.AdminGrant(ctx, lvl, req.Role, req.Database, schema, req.Creator)
 	if err != nil {
 		s.audit(ctx, "grant", req.Role, "failure", "grant access failed", core.CodeOf(err))
 		writeError(w, err)
@@ -519,7 +521,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		schema = "public"
 	}
 
-	res, err := s.pg.AdminRevoke(ctx, lvl, req.Role, req.Database, schema)
+	res, err := s.pg.AdminRevoke(ctx, lvl, req.Role, req.Database, schema, req.Creator)
 	if err != nil {
 		s.audit(ctx, "revoke", req.Role, "failure", "revoke access failed", core.CodeOf(err))
 		writeError(w, err)

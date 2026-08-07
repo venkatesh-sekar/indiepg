@@ -18,6 +18,13 @@ func TestReplaceRemoteHBA(t *testing.T) {
 	require.Contains(t, private, remoteHBABegin)
 	require.Contains(t, private, "10.0.0.0/8")
 	require.Contains(t, private, "0.0.0.0/0        reject")
+	require.Contains(t, private, "127.0.0.1/32     scram-sha-256")
+	require.Contains(t, private, "::1/128          scram-sha-256")
+	require.Less(t,
+		strings.Index(private, "127.0.0.1/32     scram-sha-256"),
+		strings.Index(private, "0.0.0.0/0        reject"),
+		"managed private mode must allow PgBouncer/local TCP before its catch-all reject",
+	)
 	require.Contains(t, private, original)
 	require.Equal(t, private, replaceRemoteHBA(private, NetworkPrivate), "apply must be idempotent")
 
@@ -86,6 +93,7 @@ func callNamed(calls []exec.RunSpec, name string) bool {
 
 func TestDetectNetworkMode(t *testing.T) {
 	require.Equal(t, NetworkLocal, detectNetworkMode("localhost", "local all all peer\n"))
+	require.Equal(t, NetworkLocal, detectNetworkMode(" ::1, 127.0.0.1 ", "local all all peer\n"))
 	require.Equal(t, NetworkPrivate, detectNetworkMode("*", remoteHBABlock(NetworkPrivate)))
 	require.Equal(t, NetworkPublic, detectNetworkMode("*", remoteHBABlock(NetworkPublic)))
 	require.Equal(t, NetworkCustom, detectNetworkMode("*", "host all all 203.0.113.0/24 scram-sha-256\n"))

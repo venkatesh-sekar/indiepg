@@ -404,6 +404,22 @@ func atomicInstall(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
+// restoreManagedBackup atomically restores the immediately-previous contents
+// written by EnsureConfig/EnsureUserlist. It is used when a live listener
+// restart rejects the new configuration, keeping the persisted settings, file
+// contents, and running process on the same last-known-good version.
+func restoreManagedBackup(path string, mode os.FileMode) error {
+	backupPath := path + ".indiepg.bak"
+	data, err := readNoFollow(backupPath)
+	if err != nil {
+		return core.InternalError("pgbouncer: read rollback backup %q", backupPath).Wrap(err)
+	}
+	if err := atomicInstall(path, data, mode); err != nil {
+		return core.InternalError("pgbouncer: restore rollback backup %q", backupPath).Wrap(err)
+	}
+	return nil
+}
+
 // chownToBouncerUser hands the file to the OS user the PgBouncer service runs as
 // so the (non-root) pooler process can read it. The owner is resolved from
 // bouncerOwnerCandidates — the dedicated `pgbouncer` user when present, otherwise

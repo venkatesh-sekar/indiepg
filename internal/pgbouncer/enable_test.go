@@ -46,6 +46,24 @@ type fakeState struct {
 
 func newFakeState() *fakeState { return &fakeState{kv: map[string]string{}} }
 
+type failOnceRunner struct {
+	base      *exec.FakeRunner
+	match     string
+	remaining int
+}
+
+func (r *failOnceRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	res, err := r.base.Run(ctx, spec)
+	if r.remaining > 0 && strings.Contains(argvOf(spec), r.match) {
+		r.remaining--
+		res.ExitCode = 1
+		return res, core.ExecError("injected failure for %s", r.match)
+	}
+	return res, err
+}
+
+func (r *failOnceRunner) DryRun() bool { return r.base.DryRun() }
+
 func (s *fakeState) GetConfig(_ context.Context, key string) (string, error) {
 	if s.getErr != nil {
 		return "", s.getErr
@@ -159,6 +177,42 @@ func TestEnable_SecondRunIsIdempotentNoBounce(t *testing.T) {
 	require.False(t, res2.UserlistChanged, "unchanged auth_file must not be rewritten")
 	require.False(t, res2.Reloaded, "an unchanged pooler must never be bounced")
 	require.True(t, res2.Running)
+}
+
+func TestEnable_ListenerRestartFailureRestoresLastKnownGood(t *testing.T) {
+	base := exec.NewFakeRunner()
+	base.On("is-active pgbouncer", exec.FakeResponse{Stdout: "active\n"})
+	runner := &failOnceRunner{base: base}
+	m := New(Options{
+		Runner: runner, Logger: core.Discard(),
+		ConfDir: t.TempDir(), SystemdDir: t.TempDir(),
+	})
+	state := newFakeState()
+
+	_, err := m.Enable(context.Background(), okSource(), state, okParams())
+	require.NoError(t, err)
+	before, err := os.ReadFile(m.ConfigPath())
+	require.NoError(t, err)
+
+	base.Reset()
+	runner.match = "systemctl restart pgbouncer"
+	runner.remaining = 1
+	changed := okParams()
+	changed.ListenAddr = "10.0.0.5"
+	res, err := m.Enable(context.Background(), okSource(), state, changed)
+	require.Error(t, err)
+	require.Equal(t, core.CodeExec, core.CodeOf(err))
+	require.Contains(t, err.Error(), "automatically rolled back")
+	require.False(t, res.Restarted)
+
+	after, readErr := os.ReadFile(m.ConfigPath())
+	require.NoError(t, readErr)
+	require.Equal(t, before, after, "failed listener config must be restored byte-for-byte")
+	settings, loadErr := LoadSettings(context.Background(), state)
+	require.NoError(t, loadErr)
+	require.Equal(t, LoopbackHost, settings.ListenAddr, "failed listener must not be persisted")
+	require.Equal(t, 2, strings.Count(allArgv(base), "systemctl restart pgbouncer"),
+		"one failed apply restart must be followed by one rollback restart")
 }
 
 func TestEnable_ReloadsOnlyWhenSomethingChanged(t *testing.T) {

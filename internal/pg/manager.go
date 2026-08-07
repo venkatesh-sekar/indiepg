@@ -360,6 +360,51 @@ func (m *Manager) runPsql(ctx context.Context, database, sql string) (string, er
 	return res.Stdout, nil
 }
 
+// runPsqlStmtsTx runs a validated statement set as the local postgres OS user
+// in one transaction. Guided ACL changes need this path because a restored or
+// pre-existing schema may contain objects owned by several roles, including the
+// postgres superuser; the panel's NOSUPERUSER admin role cannot grant privileges
+// on those objects.
+//
+// SQL is fed over stdin rather than argv so generated role passwords never
+// appear in the process list. The whole command is also marked Sensitive when a
+// password is present, preventing the runner from logging it. Callers remain
+// responsible for constructing every statement through the validated admin SQL
+// builders.
+func (m *Manager) runPsqlStmtsTx(ctx context.Context, database string, stmts []string) ([]string, error) {
+	if m.runner == nil {
+		return nil, core.InternalError("pg: admin transaction requires a Runner")
+	}
+	if len(stmts) == 0 {
+		return nil, nil
+	}
+
+	script := strings.Join(stmts, "\n") + "\n"
+	res, err := m.runner.Run(ctx, exec.RunSpec{
+		Name:      "psql",
+		AsUser:    "postgres",
+		Args:      []string{"-v", "ON_ERROR_STOP=1", "-qX", "--single-transaction", "-d", database, "--file=-"},
+		Stdin:     script,
+		Timeout:   commandTimeout,
+		Sensitive: statementHasSecret(script),
+	})
+	if err != nil {
+		stderr := strings.TrimSpace(redactPasswordLiteral(res.Stderr))
+		message := firstLine(stderr)
+		if message == "" {
+			message = firstLine(redactPasswordLiteral(err.Error()))
+		}
+		return nil, core.ExecError("admin statement failed: %s", message).
+			WithDetail("stderr", stderr).Wrap(err)
+	}
+
+	recorded := make([]string, len(stmts))
+	for i, stmt := range stmts {
+		recorded[i] = redactPasswordLiteral(stmt)
+	}
+	return recorded, nil
+}
+
 // passwordLiteralRe matches a SQL PASSWORD literal: the PASSWORD keyword (any
 // case) followed by an optional E string-escape prefix and a single-quoted
 // literal whose body may contain doubled ” escapes. It deliberately does not

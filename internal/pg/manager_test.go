@@ -376,6 +376,59 @@ func TestRunPsql_RedactsPasswordInStderr(t *testing.T) {
 	require.Contains(t, stderr, "PASSWORD <redacted>")
 }
 
+func TestRunPsqlStmtsTx_UsesAtomicStdinScriptAndRedactsPassword(t *testing.T) {
+	r := exec.NewFakeRunner()
+	m := newManager(r)
+	stmts := []string{
+		`CREATE ROLE "report_reader" LOGIN PASSWORD 'topsecret';`,
+		`GRANT SELECT ON ALL TABLES IN SCHEMA "public" TO "report_reader";`,
+	}
+
+	recorded, err := m.runPsqlStmtsTx(context.Background(), "appdb", stmts)
+	require.NoError(t, err)
+	require.Len(t, recorded, 2)
+	require.NotContains(t, strings.Join(recorded, "\n"), "topsecret")
+	require.Contains(t, recorded[0], "PASSWORD <redacted>")
+
+	calls := r.Calls()
+	require.Len(t, calls, 1)
+	call := calls[0]
+	require.Equal(t, "psql", call.Name)
+	require.Equal(t, "postgres", call.AsUser)
+	require.Contains(t, call.Args, "ON_ERROR_STOP=1")
+	require.Contains(t, call.Args, "--single-transaction")
+	require.Contains(t, call.Args, "--file=-")
+	require.Contains(t, call.Args, "appdb")
+	require.True(t, call.Sensitive)
+	require.Contains(t, call.Stdin, stmts[0])
+	require.Contains(t, call.Stdin, stmts[1])
+	for _, arg := range call.Args {
+		require.NotContains(t, arg, "topsecret", "password must not appear in the process argv")
+	}
+}
+
+func TestRunPsqlStmtsTx_RedactsFailureOutput(t *testing.T) {
+	r := exec.NewFakeRunner()
+	r.On("--single-transaction", exec.FakeResponse{
+		ExitCode: 1,
+		Stderr:   `psql:<stdin>:1: ERROR: failed near PASSWORD 'topsecret'`,
+		Err:      errFake("exit status 1"),
+	})
+	m := newManager(r)
+
+	_, err := m.runPsqlStmtsTx(context.Background(), "appdb", []string{
+		`CREATE ROLE "report_reader" LOGIN PASSWORD 'topsecret';`,
+	})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "topsecret")
+	require.Contains(t, err.Error(), "PASSWORD <redacted>")
+
+	pe, ok := core.AsError(err)
+	require.True(t, ok)
+	stderr, _ := pe.Details["stderr"].(string)
+	require.NotContains(t, stderr, "topsecret")
+}
+
 // errFake is a tiny error helper for FakeResponse.Err.
 type fakeErr string
 

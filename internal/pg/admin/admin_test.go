@@ -74,7 +74,7 @@ func TestCreateRole(t *testing.T) {
 }
 
 func TestCreateReadonlyUser(t *testing.T) {
-	got, err := CreateReadonlyUser("ro_user", "pw123", "appdb", "public")
+	got, err := CreateReadonlyUser("ro_user", "pw123", "appdb", "public", "app_writer")
 	require.NoError(t, err)
 	require.Len(t, got, 7)
 
@@ -85,10 +85,10 @@ func TestCreateReadonlyUser(t *testing.T) {
 	require.Equal(t, `GRANT SELECT ON ALL SEQUENCES IN SCHEMA "public" TO "ro_user";`, got[4])
 
 	// The defining feature: ALTER DEFAULT PRIVILEGES must be present so future
-	// tables/sequences are covered automatically.
+	// tables/sequences made by the actual object creator are covered.
 	joined := strings.Join(got, "\n")
-	require.Contains(t, joined, "ALTER DEFAULT PRIVILEGES IN SCHEMA \"public\" GRANT SELECT ON TABLES TO \"ro_user\";")
-	require.Contains(t, joined, "ALTER DEFAULT PRIVILEGES IN SCHEMA \"public\" GRANT SELECT ON SEQUENCES TO \"ro_user\";")
+	require.Contains(t, joined, "ALTER DEFAULT PRIVILEGES FOR ROLE \"app_writer\" IN SCHEMA \"public\" GRANT SELECT ON TABLES TO \"ro_user\";")
+	require.Contains(t, joined, "ALTER DEFAULT PRIVILEGES FOR ROLE \"app_writer\" IN SCHEMA \"public\" GRANT SELECT ON SEQUENCES TO \"ro_user\";")
 
 	// A read-only user must never get any write privilege.
 	require.NotContains(t, joined, "INSERT")
@@ -98,17 +98,18 @@ func TestCreateReadonlyUser(t *testing.T) {
 
 func TestCreateReadonlyUserValidation(t *testing.T) {
 	tests := []struct {
-		name                         string
-		user, pass, database, schema string
+		name                                  string
+		user, pass, database, schema, creator string
 	}{
-		{"bad user", "1bad", "pw", "appdb", "public"},
-		{"empty pass", "ro", "", "appdb", "public"},
-		{"bad database", "ro", "pw", "select", "public"},
-		{"bad schema", "ro", "pw", "appdb", "2bad"},
+		{"bad user", "1bad", "pw", "appdb", "public", "writer"},
+		{"empty pass", "ro", "", "appdb", "public", "writer"},
+		{"bad database", "ro", "pw", "bad\nname", "public", "writer"},
+		{"bad schema", "ro", "pw", "appdb", "bad\nschema", "writer"},
+		{"empty creator", "ro", "pw", "appdb", "public", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CreateReadonlyUser(tc.user, tc.pass, tc.database, tc.schema)
+			_, err := CreateReadonlyUser(tc.user, tc.pass, tc.database, tc.schema, tc.creator)
 			require.Error(t, err)
 			require.Equal(t, core.CodeValidation, core.CodeOf(err))
 		})
@@ -116,7 +117,7 @@ func TestCreateReadonlyUserValidation(t *testing.T) {
 }
 
 func TestCreateReadonlyUserCustomSchema(t *testing.T) {
-	got, err := CreateReadonlyUser("ro", "pw", "appdb", "reporting")
+	got, err := CreateReadonlyUser("ro", "pw", "appdb", "reporting", "writer")
 	require.NoError(t, err)
 	require.Contains(t, strings.Join(got, "\n"), `GRANT USAGE ON SCHEMA "reporting" TO "ro";`)
 }
@@ -138,7 +139,7 @@ func TestCreateDatabase(t *testing.T) {
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
 	t.Run("bad owner name", func(t *testing.T) {
-		_, err := CreateDatabase("appdb", "bad owner")
+		_, err := CreateDatabase("appdb", "bad\nowner")
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
@@ -153,7 +154,7 @@ func TestCreateSchema(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
 
-	_, err = CreateSchema("app", "bad owner")
+	_, err = CreateSchema("app", "bad\nowner")
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
 }
@@ -162,8 +163,9 @@ func TestGrant(t *testing.T) {
 	t.Run("readonly", func(t *testing.T) {
 		got, err := Grant(AccessReadonly, "ro", "appdb", "public")
 		require.NoError(t, err)
-		require.Len(t, got, 6)
+		require.Len(t, got, 4)
 		require.Equal(t, `GRANT CONNECT ON DATABASE "appdb" TO "ro";`, got[0])
+		require.NotContains(t, strings.Join(got, "\n"), "ALTER DEFAULT PRIVILEGES")
 	})
 	t.Run("create includes readwrite plus schema create", func(t *testing.T) {
 		got, err := Grant(AccessCreate, "builder", "appdb", "app")
@@ -179,7 +181,7 @@ func TestGrant(t *testing.T) {
 		require.Contains(t, joined, `GRANT CONNECT ON DATABASE "appdb" TO "rw";`)
 		require.Contains(t, joined, `GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "public" TO "rw";`)
 		require.Contains(t, joined, `GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA "public" TO "rw";`)
-		require.Contains(t, joined, `ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT INSERT, UPDATE, DELETE ON TABLES TO "rw";`)
+		require.NotContains(t, joined, "ALTER DEFAULT PRIVILEGES")
 	})
 	t.Run("owner", func(t *testing.T) {
 		got, err := Grant(AccessOwner, "owner_role", "appdb", "public")
@@ -195,9 +197,14 @@ func TestGrant(t *testing.T) {
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
 	t.Run("invalid role", func(t *testing.T) {
-		_, err := Grant(AccessReadonly, "bad-role", "appdb", "public")
+		_, err := Grant(AccessReadonly, "bad\nrole", "appdb", "public")
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	})
+	t.Run("existing quoted catalog names are accepted", func(t *testing.T) {
+		got, err := Grant(AccessReadonly, "report-reader", "restored db", "Sales Data")
+		require.NoError(t, err)
+		require.Contains(t, strings.Join(got, "\n"), `GRANT SELECT ON ALL TABLES IN SCHEMA "Sales Data" TO "report-reader";`)
 	})
 }
 
@@ -208,7 +215,7 @@ func TestRevoke(t *testing.T) {
 		joined := strings.Join(got, "\n")
 		require.Contains(t, joined, `REVOKE CONNECT ON DATABASE "appdb" FROM "ro";`)
 		require.Contains(t, joined, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "ro";`)
-		require.Contains(t, joined, `ALTER DEFAULT PRIVILEGES IN SCHEMA "public" REVOKE SELECT ON TABLES FROM "ro";`)
+		require.NotContains(t, joined, "ALTER DEFAULT PRIVILEGES")
 	})
 	t.Run("create drops schema create and cumulative access", func(t *testing.T) {
 		got, err := Revoke(AccessCreate, "builder", "appdb", "app")
@@ -230,7 +237,7 @@ func TestRevoke(t *testing.T) {
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
 	t.Run("invalid role", func(t *testing.T) {
-		_, err := Revoke(AccessReadonly, "bad role", "appdb", "public")
+		_, err := Revoke(AccessReadonly, "bad\nrole", "appdb", "public")
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
@@ -392,13 +399,13 @@ func TestRoleMembershipBuilders(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, `REVOKE "shop_rw" FROM "indiepg_admin";`, got)
 	})
-	t.Run("invalid group name rejected", func(t *testing.T) {
-		_, err := GrantRoleMembership("bad name", "indiepg_admin")
+	t.Run("control character in group name rejected", func(t *testing.T) {
+		_, err := GrantRoleMembership("bad\nname", "indiepg_admin")
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
-	t.Run("invalid member name rejected", func(t *testing.T) {
-		_, err := RevokeRoleMembership("shop_rw", "bad name")
+	t.Run("control character in member name rejected", func(t *testing.T) {
+		_, err := RevokeRoleMembership("shop_rw", "bad\nname")
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
@@ -419,9 +426,27 @@ func TestDefaultReadFor(t *testing.T) {
 		require.Contains(t, strings.Join(got, "\n"), `FOR ROLE "rw" IN SCHEMA "reporting" GRANT SELECT ON TABLES TO "ro";`)
 	})
 	t.Run("invalid creator rejected", func(t *testing.T) {
-		_, err := DefaultReadFor("bad creator", "public", "ro")
+		_, err := DefaultReadFor("bad\ncreator", "public", "ro")
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	})
+}
+
+func TestDefaultPrivileges(t *testing.T) {
+	t.Run("readwrite grant and revoke name the actual creator", func(t *testing.T) {
+		grants, err := GrantDefaultPrivileges(AccessReadwrite, "app-writer", "Sales Data", "api-user")
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			`ALTER DEFAULT PRIVILEGES FOR ROLE "app-writer" IN SCHEMA "Sales Data" GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "api-user";`,
+			`ALTER DEFAULT PRIVILEGES FOR ROLE "app-writer" IN SCHEMA "Sales Data" GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO "api-user";`,
+		}, grants)
+
+		revokes, err := RevokeDefaultPrivileges(AccessReadwrite, "app-writer", "Sales Data", "api-user")
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			`ALTER DEFAULT PRIVILEGES FOR ROLE "app-writer" IN SCHEMA "Sales Data" REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM "api-user";`,
+			`ALTER DEFAULT PRIVILEGES FOR ROLE "app-writer" IN SCHEMA "Sales Data" REVOKE USAGE, SELECT, UPDATE ON SEQUENCES FROM "api-user";`,
+		}, revokes)
 	})
 }
 
@@ -445,9 +470,8 @@ func TestBuildNewApp(t *testing.T) {
 	joined := strings.Join(got, "\n")
 	// Read-write user gets write privileges.
 	require.Contains(t, joined, `GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "public" TO "shop_rw";`)
-	// Read-only user is created and granted SELECT + default privileges.
+	// Read-only user is created and granted SELECT.
 	require.Contains(t, joined, `CREATE ROLE "shop_ro" LOGIN PASSWORD 'ropass';`)
-	require.Contains(t, joined, `ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT SELECT ON TABLES TO "shop_ro";`)
 	// Future objects the read-write user creates must be readable by the
 	// read-only user: default privileges attach to the creator, so they are set
 	// FOR ROLE the read-write user (not whoever runs the DDL).

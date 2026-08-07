@@ -168,7 +168,7 @@ export function PoolerPanel({
   databasesError?: ApiError | null;
   onChanged: () => void;
 }) {
-  const address = `${status.host}:${status.listen_port}`;
+  const address = formatPoolerListener(status);
   if (status.enabled) {
     return <EnabledView status={status} address={address} roles={roles} databases={databases ?? []} onChanged={onChanged} />;
   }
@@ -185,6 +185,18 @@ export function PoolerPanel({
       onChanged={onChanged}
     />
   );
+}
+
+function formatPoolerListener(status: PoolerStatus): string {
+  const listen = status.listen_addr || status.host || "127.0.0.1";
+  if (listen === "*") return `all server interfaces on port ${status.listen_port}`;
+  return listen
+    .split(",")
+    .map((raw) => {
+      const host = raw.trim();
+      return host.includes(":") ? `[${host}]:${status.listen_port}` : `${host}:${status.listen_port}`;
+    })
+    .join(", ");
 }
 
 /** The pooler is on: show where apps connect, the pool sizing in force, and let

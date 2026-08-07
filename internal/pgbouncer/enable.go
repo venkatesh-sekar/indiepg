@@ -228,7 +228,29 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		listenerChanged := wasEnabled && (previous.ListenAddr != settings.ListenAddr || previous.ListenPort != settings.ListenPort)
 		if listenerChanged {
 			if err := m.Restart(ctx); err != nil {
-				return res, err
+				applyErr := err
+				if configChanged {
+					if err := restoreManagedBackup(m.ConfigPath(), confFileMode); err != nil {
+						return res, core.InternalError(
+							"pgbouncer: listener change failed and restoring the previous config also failed; PgBouncer may be down",
+						).Wrap(err)
+					}
+				}
+				if userlistChanged {
+					if err := restoreManagedBackup(m.UserlistPath(), userlistFileMode); err != nil {
+						return res, core.InternalError(
+							"pgbouncer: listener change failed and restoring the previous auth_file also failed; PgBouncer may be down",
+						).Wrap(err)
+					}
+				}
+				if err := m.Restart(ctx); err != nil {
+					return res, core.InternalError(
+						"pgbouncer: listener change failed and the rollback restart also failed; PgBouncer is down",
+					).Wrap(err)
+				}
+				return res, core.ExecError(
+					"pgbouncer: listener change failed and was automatically rolled back; the previous listener is running",
+				).Wrap(applyErr)
 			}
 			res.Restarted = true
 		} else if err := m.Reload(ctx); err != nil {
