@@ -9,10 +9,9 @@ import (
 )
 
 // poolerStatus is the read-only view the Settings page renders for the opt-in
-// PgBouncer pooler: whether it is on, its confirmed client listener and explicit
-// role/database allowlists, and — when Postgres is reachable — the host-sized pool sizing that
-// enabling would apply, so the UI can label each setting by its effect before
-// the operator turns the pooler on.
+// PgBouncer pooler: persisted intent, observed runtime state, its client listener
+// and explicit role/database allowlists, and — when Postgres is reachable — the
+// host-sized pool sizing that enabling or the next save would apply.
 //
 // This surface NEVER mutates anything (no package install, no service touch);
 // it only reads the persisted enable flag and computes the recommended sizing.
@@ -24,8 +23,8 @@ type poolerStatus struct {
 	// Host and ListenPort tell apps where the pooler accepts connections.
 	Host       string `json:"host"`
 	ListenPort int    `json:"listen_port"`
-	// Pool is the host-sized sizing (for the Mixed best-default profile) that
-	// enabling would apply, so the UI can show what each setting does. It is nil
+	// Pool is the host-sized sizing for the saved workload profile that enabling
+	// or the next save would apply, so the UI can show what each setting does. It is nil
 	// when Postgres is unreachable (max_connections unknown): rather than guess,
 	// we report no sizing and the UI explains it is computed at enable time.
 	Pool        *pgbouncer.PoolRecommendation `json:"pool"`
@@ -33,11 +32,18 @@ type poolerStatus struct {
 	Databases   []string                      `json:"databases"`
 	ListenAddr  string                        `json:"listen_addr"`
 	Profile     string                        `json:"profile"`
+	// Running is the observed systemd state. Nil means the service state could
+	// not be determined; it is deliberately separate from the persisted Enabled
+	// intent so the UI never calls a dead or manually-started process "on/off".
+	Running                  *bool    `json:"running"`
+	ConfigInSync             *bool    `json:"config_in_sync"`
+	AvailableListenAddresses []string `json:"available_listen_addresses"`
+	LegacyCatchAll           bool     `json:"legacy_catch_all"`
 }
 
 // handleGetPoolerStatus returns the read-only PgBouncer pooler status: the on/off
 // state, configured address apps use to reach it, and the host-sized pool
-// sizing enabling would apply (best-effort — nil when Postgres is unreachable).
+// sizing enabling/Save would apply (best-effort — nil when Postgres is unreachable).
 func (s *Server) handleGetPoolerStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -53,13 +59,23 @@ func (s *Server) handleGetPoolerStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := poolerStatus{
-		Enabled:     enabled,
-		Host:        settings.ListenAddr,
-		ListenPort:  settings.ListenPort,
-		PooledRoles: settings.Roles,
-		Databases:   settings.Databases,
-		ListenAddr:  settings.ListenAddr,
-		Profile:     string(settings.Profile),
+		Enabled:                  enabled,
+		Host:                     settings.ListenAddr,
+		ListenPort:               settings.ListenPort,
+		PooledRoles:              settings.Roles,
+		Databases:                settings.Databases,
+		ListenAddr:               settings.ListenAddr,
+		Profile:                  string(settings.Profile),
+		LegacyCatchAll:           enabled && len(settings.Databases) == 0,
+		AvailableListenAddresses: []string{},
+	}
+	observedRunning := false
+	if running, rerr := s.pooler.IsRunning(ctx); rerr == nil {
+		status.Running = &running
+		observedRunning = running
+	}
+	if addresses, aerr := s.pooler.AvailableListenAddresses(); aerr == nil {
+		status.AvailableListenAddresses = addresses
 	}
 
 	// Host-sized pool sizing needs Postgres' max_connections. CurrentTuning is
@@ -69,8 +85,24 @@ func (s *Server) handleGetPoolerStatus(w http.ResponseWriter, r *http.Request) {
 	// of pg_settings can never disrupt the pooler's reported state, so a tuning
 	// error is non-fatal here.
 	if tuning, terr := s.pg.CurrentTuning(ctx); terr == nil && tuning.Applied != nil {
-		pool := pgbouncer.RecommendPool(tuning.Applied.MaxConnections, settings.Profile)
-		status.Pool = &pool
+		databaseCount := len(settings.Databases)
+		if databaseCount == 0 {
+			// Legacy status only: new enables require an explicit allowlist. Keep a
+			// one-database preview so the operator can open the editor and migrate it.
+			databaseCount = 1
+		}
+		if pool, perr := pgbouncer.RecommendPoolForDatabases(tuning.Applied.MaxConnections, settings.Profile, databaseCount); perr == nil {
+			status.Pool = &pool
+			if enabled && observedRunning {
+				matches, merr := s.pooler.ConfigMatches(pgbouncer.ConfigParams{
+					Pool: pool, ListenPort: settings.ListenPort, ListenAddr: settings.ListenAddr,
+					Databases: settings.Databases, AuthFile: s.pooler.UserlistPath(),
+				})
+				if merr == nil {
+					status.ConfigInSync = &matches
+				}
+			}
+		}
 	}
 
 	writeData(w, http.StatusOK, status)
@@ -117,7 +149,7 @@ func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
 			WithHint("an empty pooler auth_file would lock every app out"))
 		return
 	}
-	if (r.Method == http.MethodPut && len(req.Databases) == 0) || (req.Databases != nil && len(req.Databases) == 0) {
+	if len(req.Databases) == 0 {
 		writeError(w, core.ValidationError("name at least one database to route through the pooler").
 			WithHint("an explicit database allowlist prevents accidental access to every database"))
 		return
@@ -201,8 +233,12 @@ func (s *Server) handlePoolerDisable(w http.ResponseWriter, r *http.Request) {
 	// sizing is irrelevant when the pooler is off, so it is left nil; the UI
 	// re-fetches the full status after a disable anyway.
 	writeData(w, http.StatusOK, poolerStatus{
-		Enabled:    false,
-		Host:       pgbouncer.LoopbackHost,
-		ListenPort: pgbouncer.DefaultListenPort,
+		Enabled:                  false,
+		Host:                     pgbouncer.LoopbackHost,
+		ListenPort:               pgbouncer.DefaultListenPort,
+		Running:                  boolPtr(false),
+		AvailableListenAddresses: []string{},
 	})
 }
+
+func boolPtr(value bool) *bool { return &value }

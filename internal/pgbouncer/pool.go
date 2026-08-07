@@ -8,6 +8,7 @@ package pgbouncer
 import (
 	"fmt"
 
+	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
 )
 
@@ -63,12 +64,14 @@ var idleTimeoutSeconds = map[pg.WorkloadProfile]int{
 type PoolRecommendation struct {
 	Profile          pg.WorkloadProfile `json:"profile"`
 	PgMaxConnections int                `json:"pg_max_connections"`
+	DatabaseCount    int                `json:"database_count"`
 
-	DefaultPoolSize   int `json:"default_pool_size"`   // pooled server conns per database
-	MinPoolSize       int `json:"min_pool_size"`       // kept warm
-	ReservePoolSize   int `json:"reserve_pool_size"`   // burst overflow
-	MaxClientConn     int `json:"max_client_conn"`     // client conns the pooler accepts
-	ServerIdleTimeout int `json:"server_idle_timeout"` // seconds
+	DefaultPoolSize        int `json:"default_pool_size"`   // server conns per user/database pair
+	MaxDatabaseConnections int `json:"max_db_connections"`  // hard cap per database across users
+	MinPoolSize            int `json:"min_pool_size"`       // kept warm
+	ReservePoolSize        int `json:"reserve_pool_size"`   // burst overflow
+	MaxClientConn          int `json:"max_client_conn"`     // client conns the pooler accepts
+	ServerIdleTimeout      int `json:"server_idle_timeout"` // seconds
 }
 
 // RecommendPool computes host-sized PgBouncer pool settings from Postgres'
@@ -82,46 +85,102 @@ type PoolRecommendation struct {
 // max_connections floors at 30, so the defaultPoolFloor (20) never exceeds the
 // box's real capacity in practice.
 func RecommendPool(pgMaxConnections int, profile pg.WorkloadProfile) PoolRecommendation {
+	if pgMaxConnections <= reservedForAdmin {
+		// Keep this legacy, no-error preview helper total and deterministic. The
+		// mutating path calls RecommendPoolForDatabases directly and refuses a
+		// live server that cannot preserve the admin reserve.
+		pgMaxConnections = reservedForAdmin + 1
+	}
+	p, _ := RecommendPoolForDatabases(pgMaxConnections, profile, 1)
+	return p
+}
+
+// RecommendPoolForDatabases extends the trusted single-pool defaults across an
+// explicit database allowlist. PgBouncer's default_pool_size is per
+// user/database pair, so applying the old value unchanged to every selected
+// database could multiply server connections far beyond PostgreSQL's budget.
+// The defaults are divided across databases and max_db_connections hard-caps
+// each database across all users, preserving five PostgreSQL slots for admin.
+func RecommendPoolForDatabases(pgMaxConnections int, profile pg.WorkloadProfile, databaseCount int) (PoolRecommendation, error) {
 	if _, ok := poolUtilization[profile]; !ok {
 		profile = pg.ProfileMixed
 	}
-	if pgMaxConnections < 1 {
-		pgMaxConnections = 1
+	if pgMaxConnections <= reservedForAdmin {
+		return PoolRecommendation{}, core.ValidationError(
+			"pgbouncer: PostgreSQL max_connections=%d cannot preserve the required %d admin connections",
+			pgMaxConnections, reservedForAdmin,
+		).WithHint("raise PostgreSQL max_connections through the tuning control before enabling PgBouncer")
+	}
+	if databaseCount < 1 {
+		return PoolRecommendation{}, core.ValidationError("pgbouncer: at least one routed database is required to size the pool")
 	}
 
 	available := pgMaxConnections - reservedForAdmin
-	if available < 0 {
-		available = 0
+	if databaseCount > available {
+		return PoolRecommendation{}, core.ValidationError(
+			"pgbouncer: %d routed databases exceed the %d server connections available after reserving %d for administration",
+			databaseCount, available, reservedForAdmin,
+		).WithHint("route fewer databases or raise PostgreSQL max_connections through the tuning control")
 	}
 
-	// default_pool_size: a profile-dependent slice of the available slots,
-	// truncated (matching `sm`'s int()), floored so a small box stays usable.
-	defaultPool := int(float64(available) * poolUtilization[profile])
-	if defaultPool < defaultPoolFloor {
-		defaultPool = defaultPoolFloor
+	// Preserve the original formula as an aggregate target, then distribute it
+	// across routed databases. For one database this is byte-for-byte the trusted
+	// sm default. Tiny/non-tuned boxes clamp to real capacity rather than rendering
+	// a floor larger than PostgreSQL can serve.
+	aggregateDefault := int(float64(available) * poolUtilization[profile])
+	if aggregateDefault < defaultPoolFloor {
+		aggregateDefault = defaultPoolFloor
+	}
+	if aggregateDefault > available {
+		aggregateDefault = available
 	}
 
-	minPool := defaultPool / 4 // 25% kept warm
-	if minPool < poolSizeFloor {
-		minPool = poolSizeFloor
+	aggregateMin := aggregateDefault / 4 // 25% kept warm
+	if aggregateMin < poolSizeFloor {
+		aggregateMin = poolSizeFloor
+	}
+	if aggregateMin > aggregateDefault {
+		aggregateMin = aggregateDefault
 	}
 
-	reservePool := defaultPool / 5 // 20% burst overflow
-	if reservePool < poolSizeFloor {
-		reservePool = poolSizeFloor
+	aggregateReserve := aggregateDefault / 5 // 20% burst overflow
+	if aggregateReserve < poolSizeFloor {
+		aggregateReserve = poolSizeFloor
+	}
+	if headroom := available - aggregateDefault; aggregateReserve > headroom {
+		aggregateReserve = headroom
 	}
 
-	maxClient := defaultPool * multiplexRatio[profile]
+	maxDatabase := available / databaseCount
+	defaultPool := aggregateDefault / databaseCount
+	if defaultPool < 1 {
+		defaultPool = 1
+	}
+	if defaultPool > maxDatabase {
+		defaultPool = maxDatabase
+	}
+	minPool := aggregateMin / databaseCount
+	if minPool > defaultPool {
+		minPool = defaultPool
+	}
+	reservePool := aggregateReserve / databaseCount
+	if reservePool > maxDatabase-defaultPool {
+		reservePool = maxDatabase - defaultPool
+	}
+
+	maxClient := aggregateDefault * multiplexRatio[profile]
 
 	return PoolRecommendation{
-		Profile:           profile,
-		PgMaxConnections:  pgMaxConnections,
-		DefaultPoolSize:   defaultPool,
-		MinPoolSize:       minPool,
-		ReservePoolSize:   reservePool,
-		MaxClientConn:     maxClient,
-		ServerIdleTimeout: idleTimeoutSeconds[profile],
-	}
+		Profile:                profile,
+		PgMaxConnections:       pgMaxConnections,
+		DatabaseCount:          databaseCount,
+		DefaultPoolSize:        defaultPool,
+		MaxDatabaseConnections: maxDatabase,
+		MinPoolSize:            minPool,
+		ReservePoolSize:        reservePool,
+		MaxClientConn:          maxClient,
+		ServerIdleTimeout:      idleTimeoutSeconds[profile],
+	}, nil
 }
 
 // SettingsMap renders the recommendation as pgbouncer.ini key=value pairs,
@@ -130,6 +189,7 @@ func RecommendPool(pgMaxConnections int, profile pg.WorkloadProfile) PoolRecomme
 func (p PoolRecommendation) SettingsMap() map[string]string {
 	return map[string]string{
 		"default_pool_size":   fmt.Sprintf("%d", p.DefaultPoolSize),
+		"max_db_connections":  fmt.Sprintf("%d", p.MaxDatabaseConnections),
 		"min_pool_size":       fmt.Sprintf("%d", p.MinPoolSize),
 		"reserve_pool_size":   fmt.Sprintf("%d", p.ReservePoolSize),
 		"max_client_conn":     fmt.Sprintf("%d", p.MaxClientConn),

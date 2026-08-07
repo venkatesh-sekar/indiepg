@@ -64,6 +64,24 @@ func (r *failOnceRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunRe
 
 func (r *failOnceRunner) DryRun() bool { return r.base.DryRun() }
 
+type inactiveOnceRunner struct {
+	base      *exec.FakeRunner
+	remaining int
+}
+
+func (r *inactiveOnceRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	res, err := r.base.Run(ctx, spec)
+	if r.remaining > 0 && strings.Contains(argvOf(spec), "systemctl is-active pgbouncer") {
+		r.remaining--
+		res.Stdout = "inactive\n"
+		res.ExitCode = 3
+		return res, nil
+	}
+	return res, err
+}
+
+func (r *inactiveOnceRunner) DryRun() bool { return r.base.DryRun() }
+
 func (s *fakeState) GetConfig(_ context.Context, key string) (string, error) {
 	if s.getErr != nil {
 		return "", s.getErr
@@ -94,12 +112,14 @@ func newEnableManager(t *testing.T) (*Manager, *exec.FakeRunner) {
 	// SystemdDir is a temp dir so EnsureRuntimeDir's drop-in install never touches
 	// the real /etc/systemd/system.
 	m := New(Options{Runner: r, Logger: core.Discard(), ConfDir: t.TempDir(), SystemdDir: t.TempDir()})
+	m.hostAddrs = func() ([]string, error) { return []string{"127.0.0.1", "10.0.0.5"}, nil }
 	return m, r
 }
 
 func okParams() EnableParams {
 	return EnableParams{
 		RoleNames:        []string{"app"},
+		Databases:        []string{"appdb"},
 		PGMaxConnections: 100,
 		Profile:          pg.ProfileMixed,
 	}
@@ -187,6 +207,7 @@ func TestEnable_ListenerRestartFailureRestoresLastKnownGood(t *testing.T) {
 		Runner: runner, Logger: core.Discard(),
 		ConfDir: t.TempDir(), SystemdDir: t.TempDir(),
 	})
+	m.hostAddrs = func() ([]string, error) { return []string{"127.0.0.1", "10.0.0.5"}, nil }
 	state := newFakeState()
 
 	_, err := m.Enable(context.Background(), okSource(), state, okParams())
@@ -237,6 +258,42 @@ func TestEnable_ReloadsOnlyWhenSomethingChanged(t *testing.T) {
 	require.False(t, res.ConfigChanged)
 	require.True(t, res.Reloaded, "an auth_file change must trigger a reload")
 	require.ElementsMatch(t, []string{"app", "worker"}, res.PooledRoles)
+}
+
+func TestEnable_AuthReloadFailureRestoresLastKnownGood(t *testing.T) {
+	base := exec.NewFakeRunner()
+	base.On("is-active pgbouncer", exec.FakeResponse{Stdout: "active\n"})
+	runner := &inactiveOnceRunner{base: base}
+	m := New(Options{Runner: runner, Logger: core.Discard(), ConfDir: t.TempDir(), SystemdDir: t.TempDir()})
+	state := newFakeState()
+
+	_, err := m.Enable(context.Background(), okSource(), state, okParams())
+	require.NoError(t, err)
+	before, err := os.ReadFile(m.UserlistPath())
+	require.NoError(t, err)
+
+	base.Reset()
+	runner.remaining = 1
+	params := okParams()
+	params.RoleNames = []string{"app", "worker"}
+	source := &fakeVerifierSource{out: []pg.RoleVerifier{
+		{Name: "app", Verifier: testVerifier},
+		{Name: "worker", Verifier: testVerifier},
+	}}
+	res, err := m.Enable(context.Background(), source, state, params)
+	require.Error(t, err)
+	require.Equal(t, core.CodeExec, core.CodeOf(err))
+	require.Contains(t, err.Error(), "automatically rolled back")
+	require.True(t, res.UserlistChanged)
+
+	after, readErr := os.ReadFile(m.UserlistPath())
+	require.NoError(t, readErr)
+	require.Equal(t, before, after)
+	settings, loadErr := LoadSettings(context.Background(), state)
+	require.NoError(t, loadErr)
+	require.Equal(t, []string{"app"}, settings.Roles)
+	require.Contains(t, allArgv(base), "systemctl restart pgbouncer",
+		"a failed live reload must restore the files and restart last-known-good")
 }
 
 func TestEnable_VerifierErrorStopsBeforeWritingFiles(t *testing.T) {
@@ -422,6 +479,11 @@ func TestEnable_DoesNotPersistWhenBringUpFails(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, core.CodeExec, core.CodeOf(err))
 	require.Empty(t, state.setKeys, "enabled flag must not be set when the service fails to start")
+	_, statErr := os.Stat(m.ConfigPath())
+	require.True(t, os.IsNotExist(statErr), "a failed first enable must remove its newly-created config")
+	_, statErr = os.Stat(m.UserlistPath())
+	require.True(t, os.IsNotExist(statErr), "a failed first enable must remove its newly-created auth_file")
+	require.Contains(t, allArgv(r), "systemctl disable --now pgbouncer")
 }
 
 func TestEnable_PersistFailureSurfaces(t *testing.T) {
@@ -431,6 +493,27 @@ func TestEnable_PersistFailureSurfaces(t *testing.T) {
 
 	_, err := m.Enable(context.Background(), okSource(), state, okParams())
 	require.Error(t, err)
+}
+
+func TestEnable_PersistFailureWithUnchangedFilesRestoresDisabledService(t *testing.T) {
+	m, r := newEnableManager(t)
+	state := newFakeState()
+
+	// Seed byte-identical managed files, then return to the saved disabled state.
+	// The next enable will start the service without rewriting either file.
+	_, err := m.Enable(context.Background(), okSource(), state, okParams())
+	require.NoError(t, err)
+	require.NoError(t, m.Disable(context.Background(), state))
+	r.Reset()
+	state.setErr = errors.New("db locked")
+
+	res, err := m.Enable(context.Background(), okSource(), state, okParams())
+	require.Error(t, err)
+	require.False(t, res.ConfigChanged)
+	require.False(t, res.UserlistChanged)
+	require.Contains(t, allArgv(r), "systemctl enable --now pgbouncer")
+	require.Contains(t, allArgv(r), "systemctl disable --now pgbouncer",
+		"a persistence failure must undo a newly-started service even when no file changed")
 }
 
 func TestEnable_ValidatesInputs(t *testing.T) {

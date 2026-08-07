@@ -8,7 +8,9 @@ function pool(over: Partial<PoolRecommendation> = {}): PoolRecommendation {
   return {
     profile: "mixed",
     pg_max_connections: 100,
+    database_count: 1,
     default_pool_size: 66,
+    max_db_connections: 95,
     min_pool_size: 16,
     reserve_pool_size: 13,
     max_client_conn: 660,
@@ -18,8 +20,10 @@ function pool(over: Partial<PoolRecommendation> = {}): PoolRecommendation {
 }
 
 function status(over: Partial<PoolerStatus> = {}): PoolerStatus {
-  return {
+  const result: PoolerStatus = {
     enabled: false,
+    running: false,
+    config_in_sync: null,
     host: "127.0.0.1",
     listen_port: 6432,
     pool: pool(),
@@ -28,7 +32,11 @@ function status(over: Partial<PoolerStatus> = {}): PoolerStatus {
     listen_addr: "127.0.0.1",
     profile: "mixed",
     ...over,
+    available_listen_addresses: over.available_listen_addresses ?? ["127.0.0.1", "10.1.0.5"],
+    legacy_catch_all: over.legacy_catch_all ?? false,
   };
+  if (over.enabled !== undefined && over.running === undefined) result.running = over.enabled;
+  return result;
 }
 
 function role(name: string, over: Partial<RoleInfo> = {}): RoleInfo {
@@ -76,6 +84,36 @@ describe("PoolerPanel — enabled", () => {
     expect(screen.getByText("Pool sizing unavailable")).toBeInTheDocument();
   });
 
+  it("does not call a persisted-but-dead pooler on", () => {
+    renderPanel({ status: status({ enabled: true, running: false }) });
+    expect(screen.getByText("The connection pooler is configured but not running")).toBeInTheDocument();
+    expect(screen.queryByText("The connection pooler is on")).not.toBeInTheDocument();
+  });
+
+  it("surfaces a running service whose saved enable state is off", () => {
+    renderPanel({ status: status({ enabled: false, running: true }) });
+    expect(screen.getByText("PgBouncer is running outside the saved panel state")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /disable connection pooler/i })).toBeInTheDocument();
+  });
+
+  it("does not describe an indeterminate service state as running", () => {
+    renderPanel({ status: status({ enabled: true, running: null }) });
+    expect(screen.getByText("PgBouncer service state could not be verified")).toBeInTheDocument();
+    expect(screen.queryByText("The connection pooler is on")).not.toBeInTheDocument();
+  });
+
+  it("warns until a legacy catch-all database route is replaced", () => {
+    renderPanel({ status: status({ enabled: true, legacy_catch_all: true }) });
+    expect(screen.getByText("Legacy catch-all database route is active")).toBeInTheDocument();
+  });
+
+  it("labels recommended sizing when the running config predates current safety defaults", () => {
+    renderPanel({ status: status({ enabled: true, config_in_sync: false }) });
+    expect(screen.getByText("Saved PgBouncer config needs an update")).toBeInTheDocument();
+    expect(screen.getByText("Pool sizing that Save will apply")).toBeInTheDocument();
+    expect(screen.queryByText("Pool sizing for this server")).not.toBeInTheDocument();
+  });
+
   it("adds roles and databases while running through a confirmed live configuration update", async () => {
     const update = vi.spyOn(api, "updatePooler").mockResolvedValue({
       pooled_roles: ["app", "worker"], pool: pool(), config_changed: true,
@@ -111,8 +149,10 @@ describe("PoolerPanel — enabled", () => {
       status: status({ enabled: true, pooled_roles: ["app"], databases: ["appdb"] }),
     });
 
-    fireEvent.click(screen.getByRole("radio", { name: "Specific IPs" }));
-    fireEvent.change(screen.getByLabelText("Listen IP addresses"), {
+    fireEvent.click(screen.getByRole("radio", { name: "Specific server IPs" }));
+    expect(screen.getByText(/not the app server/i)).toBeInTheDocument();
+    expect(screen.getByText(/10\.1\.0\.5/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Server listen IP addresses"), {
       target: { value: "10.0.0.5" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save PgBouncer configuration" }));
@@ -141,6 +181,7 @@ describe("PoolerPanel — enabled", () => {
     });
     expect(screen.getByText("all server interfaces on port 6432")).toBeInTheDocument();
     expect(screen.queryByText("*:6432")).not.toBeInTheDocument();
+    expect(screen.getByText("All interfaces may include the public internet")).toBeInTheDocument();
   });
 });
 

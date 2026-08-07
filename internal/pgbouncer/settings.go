@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
-	"strings"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
@@ -47,8 +46,10 @@ func NormalizeSettings(s Settings) (Settings, error) {
 	seen := make(map[string]bool, len(s.Roles))
 	roles := make([]string, 0, len(s.Roles))
 	for _, role := range s.Roles {
-		role = strings.TrimSpace(role)
-		if err := core.ValidateIdentifier(role, "role"); err != nil {
+		if err := core.ValidateCatalogName(role, "role"); err != nil {
+			return Settings{}, err
+		}
+		if err := validateUserlistName(role); err != nil {
 			return Settings{}, err
 		}
 		if !seen[role] {

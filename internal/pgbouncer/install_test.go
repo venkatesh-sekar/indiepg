@@ -66,6 +66,26 @@ func TestEnsureConfig_IdempotentNoRewriteWhenUnchanged(t *testing.T) {
 	require.Equal(t, before.ModTime(), after.ModTime(), "no-op must not rewrite the file")
 }
 
+func TestConfigMatchesDistinguishesInstalledAndNextSaveSizing(t *testing.T) {
+	m := newInstallManager(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(m.ConfigPath()), 0o755))
+
+	matches, err := m.ConfigMatches(baseParams())
+	require.NoError(t, err)
+	require.False(t, matches, "missing config is not in sync")
+
+	_, err = m.EnsureConfig(context.Background(), baseParams())
+	require.NoError(t, err)
+	matches, err = m.ConfigMatches(baseParams())
+	require.NoError(t, err)
+	require.True(t, matches)
+
+	next := ConfigParams{Pool: RecommendPool(200, pg.ProfileOLTP)}
+	matches, err = m.ConfigMatches(next)
+	require.NoError(t, err)
+	require.False(t, matches, "a new recommendation must be shown as pending until saved")
+}
+
 func TestEnsureConfig_RewritesWhenChanged(t *testing.T) {
 	m := newInstallManager(t)
 

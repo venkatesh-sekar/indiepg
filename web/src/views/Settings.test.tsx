@@ -26,6 +26,8 @@ function stub() {
   });
   vi.spyOn(api, "poolerStatus").mockResolvedValue({
     enabled: false,
+    running: false,
+    config_in_sync: null,
     host: "",
     listen_port: 0,
     pool: null,
@@ -33,6 +35,8 @@ function stub() {
     databases: [],
     listen_addr: "127.0.0.1",
     profile: "mixed",
+    available_listen_addresses: ["127.0.0.1"],
+    legacy_catch_all: false,
   });
 }
 

@@ -64,8 +64,13 @@ const POOL_SETTINGS: {
   },
   {
     key: "default_pool_size",
-    label: "Pooled connections per database",
-    help: "Real Postgres connections the pooler keeps open and shares across requests.",
+    label: "Default connections per user/database pair",
+    help: "Real Postgres connections one login role can use for one routed database.",
+  },
+  {
+    key: "max_db_connections",
+    label: "Server connection cap per database",
+    help: "Hard limit across all login roles, preserving PostgreSQL connections for administration.",
   },
   {
     key: "min_pool_size",
@@ -86,11 +91,18 @@ const POOL_SETTINGS: {
 ];
 
 /** PoolSettingsTable shows the host-sized pool sizing, each row labeled by what
- *  it does. */
-export function PoolSettingsTable({ pool }: { pool: PoolRecommendation }) {
+ *  it does. The caller can distinguish live sizing from a pending recommendation
+ *  without duplicating the table. */
+export function PoolSettingsTable({
+  pool,
+  caption = "Pool sizing for this server",
+}: {
+  pool: PoolRecommendation;
+  caption?: string;
+}) {
   return (
     <Table>
-      <TableCaption>Pool sizing for this server</TableCaption>
+      <TableCaption>{caption}</TableCaption>
       <TableBody>
         {POOL_SETTINGS.map((s) => (
           <TableRow key={s.key}>
@@ -169,7 +181,7 @@ export function PoolerPanel({
   onChanged: () => void;
 }) {
   const address = formatPoolerListener(status);
-  if (status.enabled) {
+  if (status.enabled || status.running === true) {
     return <EnabledView status={status} address={address} roles={roles} databases={databases ?? []} onChanged={onChanged} />;
   }
   return (
@@ -199,8 +211,8 @@ function formatPoolerListener(status: PoolerStatus): string {
     .join(", ");
 }
 
-/** The pooler is on: show where apps connect, the pool sizing in force, and let
- *  the operator turn it back off behind a confirm that states what stops. */
+/** Show configured or observed runtime state, the saved/recommended pool sizing,
+ *  and a confirmed way to stop the service. */
 function EnabledView({
   status,
   address,
@@ -217,6 +229,14 @@ function EnabledView({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
+  const observedRunning = status.running ?? null;
+  const health = observedRunning === false
+    ? { tone: "danger" as const, title: "The connection pooler is configured but not running" }
+    : observedRunning === null
+      ? { tone: "warn" as const, title: "PgBouncer service state could not be verified" }
+    : !status.enabled && observedRunning === true
+      ? { tone: "warn" as const, title: "PgBouncer is running outside the saved panel state" }
+      : { tone: "ok" as const, title: "The connection pooler is on" };
 
   const disable = async () => {
     setBusy(true);
@@ -242,18 +262,36 @@ function EnabledView({
 
   return (
     <div className="flex flex-col gap-4">
-      <Callout tone="ok" title="The connection pooler is on">
-        Your apps can connect through PgBouncer at <code>{address}</code> instead
-        of connecting to Postgres directly. The pooler shares a small set of real
-        Postgres connections across many app connections, so a busy app
-        won&apos;t exhaust <code>max_connections</code>.
+      <Callout tone={health.tone} title={health.title}>
+        {observedRunning === false ? (
+          <>Apps cannot currently connect through <code>{address}</code>. Review <code>systemctl status pgbouncer</code>, or disable and re-enable the pooler after fixing the reported service error.</>
+        ) : observedRunning === null ? (
+          <>indiepg could not confirm whether the configured service is accepting connections at <code>{address}</code>. Check <code>systemctl status pgbouncer</code> before repointing an app.</>
+        ) : !status.enabled ? (
+          <>The service is accepting connections at <code>{address}</code>, but indiepg does not have a matching enabled state. Disable it here to return to a known-safe state before reconfiguring it.</>
+        ) : (
+          <>Your apps can connect through PgBouncer at <code>{address}</code> instead of connecting to Postgres directly. The pooler shares a bounded set of real Postgres connections across many app connections.</>
+        )}
       </Callout>
+      {status.legacy_catch_all ? (
+        <Callout tone="danger" title="Legacy catch-all database route is active">
+          This older configuration accepts any database name and cannot be bounded safely. Select explicit routed databases below and save to replace it.
+        </Callout>
+      ) : null}
+      {status.config_in_sync === false ? (
+        <Callout tone="warn" title="Saved PgBouncer config needs an update">
+          This running config predates the current safety defaults. Review and save below to apply bounded per-database sizing. Until then, the table shows what Save will apply.
+        </Callout>
+      ) : null}
       {status.pool ? (
-        <PoolSettingsTable pool={status.pool} />
+        <PoolSettingsTable
+          pool={status.pool}
+          caption={status.config_in_sync === false ? "Pool sizing that Save will apply" : undefined}
+        />
       ) : (
         <Callout tone="info" title="Pool sizing unavailable">
-          The panel couldn&apos;t read Postgres just now to show the live pool
-          sizing. The pooler is still running.
+          The panel couldn&apos;t read Postgres just now to calculate safe pool
+          sizing. No sizing change was applied.
         </Callout>
       )}
 
@@ -390,6 +428,9 @@ function PoolerConfiguration({
   const listenAddr = network === "local" ? "127.0.0.1" : network === "all" ? "*" : internalAddress.trim();
   const listenerChanged = listenAddr !== initialListen;
   const remote = network !== "local";
+  const detectedServerAddresses = (status.available_listen_addresses ?? []).filter(
+    (address) => address !== "127.0.0.1" && address !== "::1",
+  );
   const canSubmit = Boolean(status.pool && selectedRoles.length && selectedDatabases.length && listenAddr);
 
   const apply = async (confirm = "") => {
@@ -415,6 +456,7 @@ function PoolerConfiguration({
       {!enabled ? <p>PgBouncer will be installed, enabled at boot, and started now.</p> : null}
       <p>
         New connections will accept only <strong>{selectedRoles.join(", ")}</strong> for the selected {selectedDatabases.length} database{selectedDatabases.length === 1 ? "" : "s"}.
+        {remote ? <> PgBouncer will bind <code>{listenAddr}</code>; this is a server listener, not a client-IP allowlist.</> : null}
         {listenerChanged ? " The listener change restarts PgBouncer and drops current pooled connections; apps should reconnect." : " Role, database, and sizing changes use a live reload without dropping established connections."}
       </p>
       <p>This does not restart Postgres and does not touch data. Apps are not repointed automatically.</p>
@@ -473,18 +515,23 @@ function PoolerConfiguration({
           <FieldLabel id="pool-network-label">Listener</FieldLabel>
           <ToggleGroup type="single" value={network} onValueChange={(value) => value && setNetwork(value as typeof network)} variant="outline" aria-labelledby="pool-network-label">
             <ToggleGroupItem value="local">This server only</ToggleGroupItem>
-            <ToggleGroupItem value="internal">Specific IPs</ToggleGroupItem>
+            <ToggleGroupItem value="internal">Specific server IPs</ToggleGroupItem>
             <ToggleGroupItem value="all">All interfaces</ToggleGroupItem>
           </ToggleGroup>
           {network === "internal" ? (
-            <Input aria-label="Listen IP addresses" value={internalAddress} onChange={(event) => setInternalAddress(event.target.value)} placeholder="10.0.0.5, 2001:db8::5" />
+            <Input aria-label="Server listen IP addresses" value={internalAddress} onChange={(event) => setInternalAddress(event.target.value)} placeholder="10.0.0.5, 2001:db8::5" />
           ) : null}
           <FieldDescription>
-            {network === "local" ? "Safest: only apps on this machine can connect." : "PgBouncer does not provide TLS here. Restrict port 6432 with your firewall or private overlay network."}
+            {network === "local" ? "Safest: only apps on this machine can connect." : network === "internal" ? (
+              <>
+                Enter IPs assigned to this database server—not the app server. This controls where PgBouncer binds, not which clients may connect.
+                {detectedServerAddresses.length > 0 ? <> Detected here: <code>{detectedServerAddresses.join(", ")}</code>.</> : null}
+              </>
+            ) : "Binds every server interface, including public ones. PgBouncer does not provide TLS here; firewall port 6432 to trusted sources."}
           </FieldDescription>
         </Field>
       </FieldGroup>
-      {remote ? <Callout tone="danger" title="Remote PgBouncer traffic is not encrypted">SCRAM protects password verification, but queries and results can be observed or altered on an untrusted network. Prefer a private network or TLS tunnel and firewall the port.</Callout> : null}
+      {remote ? <Callout tone="danger" title={network === "all" ? "All interfaces may include the public internet" : "Remote PgBouncer traffic is not encrypted"}>SCRAM protects password verification, but queries and results can be observed or altered on an untrusted network. Prefer a private server IP or TLS tunnel and firewall the port to exact app sources.</Callout> : null}
 
       <div className="flex"><Button disabled={!canSubmit} onClick={() => { setError(null); setConfirming(true); }}>{actionLabel}</Button></div>
       {remote ? (

@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
@@ -20,7 +21,7 @@ type RoleVerifier struct {
 
 // verifierFieldSep separates the role name from its verifier in the psql -tA
 // output. A SCRAM-SHA-256 verifier (and an md5 one) never contains '|', and the
-// role names are validated to an identifier charset that excludes it, so
+// catalog-name gate below explicitly excludes it from pooled role names, so
 // splitting each output line on the first '|' is unambiguous.
 const verifierFieldSep = "|"
 
@@ -32,10 +33,9 @@ const verifierFieldSep = "|"
 // non-superuser pool role cannot read it.
 //
 // It is strict because the auth_file is a security boundary:
-//   - every requested role name is validated as a PostgreSQL identifier and is
-//     placed into the query via QuoteLiteral — defense in depth against SQL
-//     injection. The roles indiepg pools are its own provisioned app roles, but
-//     the name still travels through a SQL statement, so it is never trusted raw.
+//   - every requested role name is validated as an existing catalog name, then
+//     restricted to the characters PgBouncer's auth_file and this output format
+//     can represent safely. It is placed into SQL via QuoteLiteral, never raw.
 //   - a requested role that does not exist is an error naming it: you cannot pool
 //     a role that is not in the cluster.
 //   - a role whose rolpassword is NULL/empty has no stored password and could not
@@ -61,13 +61,20 @@ func (m *Manager) RoleVerifiers(ctx context.Context, roleNames []string) ([]Role
 	}
 
 	// Validate + de-duplicate while preserving the requested set. Each name is
-	// QuoteLiteral'd for the IN-list; ValidateIdentifier is the defense-in-depth
-	// gate that also rejects an empty/oversized/reserved name before any SQL runs.
+	// QuoteLiteral'd for the IN-list after the catalog/auth-file representation
+	// gates reject empty, oversized, quoted, whitespace, or delimited names.
 	wanted := make(map[string]struct{}, len(roleNames))
 	literals := make([]string, 0, len(roleNames))
 	for _, name := range roleNames {
-		if err := core.ValidateIdentifier(name, "role"); err != nil {
+		if err := core.ValidateCatalogName(name, "role"); err != nil {
 			return nil, err
+		}
+		for i, r := range name {
+			if r == '"' || r == '|' || unicode.IsSpace(r) {
+				return nil, core.ValidationError(
+					"role %q cannot be represented safely in the PgBouncer auth file at offset %d", name, i,
+				).WithHint("PgBouncer-pooled role names cannot contain quotes, whitespace, or the panel output delimiter |")
+			}
 		}
 		if _, dup := wanted[name]; dup {
 			continue

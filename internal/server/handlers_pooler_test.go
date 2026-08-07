@@ -108,6 +108,15 @@ func TestPoolerUpdateRequiresExplicitDatabaseAllowlist(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "database allowlist")
 }
 
+func TestPoolerEnableRequiresExplicitDatabaseAllowlist(t *testing.T) {
+	srv, _ := newTestServer(t)
+	token := login(t, srv, testPassword)
+	rec := authedRequest(t, srv, http.MethodPost, "/api/pooler/enable", token,
+		map[string]any{"roles": []string{"app"}})
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), "database allowlist")
+}
+
 // A typo'd workload profile is a 400 (ParseWorkloadProfile refuses to silently
 // mis-size the pool), again before any install/PG side effect.
 func TestPoolerEnable_UnknownProfileRejected(t *testing.T) {
@@ -129,7 +138,7 @@ func TestPoolerEnable_RefusesWhenPostgresUnreachable(t *testing.T) {
 	token := login(t, srv, testPassword)
 
 	rec := authedRequest(t, srv, http.MethodPost, "/api/pooler/enable", token,
-		map[string]any{"roles": []string{"app"}, "profile": "oltp"})
+		map[string]any{"roles": []string{"app"}, "databases": []string{"appdb"}, "profile": "oltp"})
 	require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
 
 	enabled, err := pgbouncer.IsEnabled(context.Background(), st)

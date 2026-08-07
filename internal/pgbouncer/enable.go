@@ -52,7 +52,7 @@ type EnableParams struct {
 	// Mixed inside RecommendPool).
 	Profile pg.WorkloadProfile
 	// Databases is the explicit allowlist of database routes exposed through the
-	// pooler. Empty preserves the legacy catch-all for backward compatibility.
+	// pooler. It must not be empty: an unbounded catch-all defeats safe pool math.
 	Databases []string
 	// ListenAddr is a comma-separated set of client-facing IP literals, or * for
 	// all interfaces. Empty retains the loopback-only secure default.
@@ -133,6 +133,10 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		return res, core.ValidationError("pgbouncer: name at least one login role to route through the pooler").
 			WithHint("an empty auth_file would lock every app out of the pooler")
 	}
+	if len(p.Databases) == 0 {
+		return res, core.ValidationError("pgbouncer: name at least one database to route through the pooler").
+			WithHint("an explicit database allowlist prevents accidental catch-all access and bounds server connections")
+	}
 	if p.PGMaxConnections < 1 {
 		return res, core.ValidationError("pgbouncer: PGMaxConnections must be positive to size the pool")
 	}
@@ -141,6 +145,9 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		ListenPort: p.ListenPort, Profile: p.Profile,
 	})
 	if err != nil {
+		return res, err
+	}
+	if err := m.validateListenAddressesOnHost(settings.ListenAddr); err != nil {
 		return res, err
 	}
 	wasEnabled, err := IsEnabled(ctx, state)
@@ -185,8 +192,15 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	// secret-adjacent SCRAM verifiers into /etc/pgbouncer until the marker guard
 	// has confirmed indiepg owns that directory. Config-first makes a foreign
 	// config a hard stop with NO auth_file left behind.
-	pool := RecommendPool(p.PGMaxConnections, settings.Profile)
+	pool, err := RecommendPoolForDatabases(p.PGMaxConnections, settings.Profile, len(settings.Databases))
+	if err != nil {
+		return res, err
+	}
 	res.Pool = pool
+	configBefore, err := snapshotManagedFile(m.ConfigPath(), confFileMode)
+	if err != nil {
+		return res, err
+	}
 	configChanged, err := m.EnsureConfig(ctx, ConfigParams{
 		Pool:       pool,
 		PGPort:     p.PGPort,
@@ -202,11 +216,60 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	}
 	res.ConfigChanged = configChanged
 
+	userlistBefore, err := snapshotManagedFile(m.UserlistPath(), userlistFileMode)
+	if err != nil {
+		if configChanged {
+			if restoreErr := restoreManagedSnapshot(configBefore); restoreErr != nil {
+				return res, restoreErr
+			}
+		}
+		return res, err
+	}
 	userlistChanged, err := m.EnsureUserlist(ctx, entries)
 	if err != nil {
+		if configChanged {
+			if restoreErr := restoreManagedSnapshot(configBefore); restoreErr != nil {
+				return res, restoreErr
+			}
+		}
 		return res, err
 	}
 	res.UserlistChanged = userlistChanged
+
+	rollbackFiles := func() error {
+		// Restore auth_file first, then config, mirroring their apply order in
+		// reverse so the config never points at a partially-restored auth file.
+		if userlistChanged {
+			if err := restoreManagedSnapshot(userlistBefore); err != nil {
+				return err
+			}
+		}
+		if configChanged {
+			if err := restoreManagedSnapshot(configBefore); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rollbackApplied := func(applyErr error) error {
+		if err := rollbackFiles(); err != nil {
+			return core.InternalError("pgbouncer: apply failed and restoring the previous managed files also failed; PgBouncer may be down").Wrap(err)
+		}
+		if wasEnabled {
+			// If no managed file changed, there is no service configuration to
+			// restore. Preserve the original error without disrupting a previously
+			// enabled service.
+			if !configChanged && !userlistChanged {
+				return applyErr
+			}
+			if err := m.Restart(ctx); err != nil {
+				return core.InternalError("pgbouncer: apply failed and the rollback restart also failed; PgBouncer is down").Wrap(err)
+			}
+		} else if err := m.DisableNow(ctx); err != nil {
+			return core.InternalError("pgbouncer: initial enable failed and the service could not be returned to its previous disabled state").Wrap(err)
+		}
+		return core.ExecError("pgbouncer: enable failed and was automatically rolled back to the previous state").Wrap(applyErr)
+	}
 
 	// Provision PgBouncer's runtime (pidfile) directory BEFORE starting the unit.
 	// The package was apt-installed above — after systemd booted — so the package's
@@ -215,11 +278,14 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	// directory". A RuntimeDirectory= drop-in makes systemd recreate it on every
 	// start (reboot-safe); an explicit `install -d` covers the already-booted box.
 	if err := m.EnsureRuntimeDir(ctx); err != nil {
+		if restoreErr := rollbackFiles(); restoreErr != nil {
+			return res, restoreErr
+		}
 		return res, err
 	}
 
 	if err := m.EnableNow(ctx); err != nil {
-		return res, err
+		return res, rollbackApplied(err)
 	}
 
 	if configChanged || userlistChanged {
@@ -228,33 +294,11 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		listenerChanged := wasEnabled && (previous.ListenAddr != settings.ListenAddr || previous.ListenPort != settings.ListenPort)
 		if listenerChanged {
 			if err := m.Restart(ctx); err != nil {
-				applyErr := err
-				if configChanged {
-					if err := restoreManagedBackup(m.ConfigPath(), confFileMode); err != nil {
-						return res, core.InternalError(
-							"pgbouncer: listener change failed and restoring the previous config also failed; PgBouncer may be down",
-						).Wrap(err)
-					}
-				}
-				if userlistChanged {
-					if err := restoreManagedBackup(m.UserlistPath(), userlistFileMode); err != nil {
-						return res, core.InternalError(
-							"pgbouncer: listener change failed and restoring the previous auth_file also failed; PgBouncer may be down",
-						).Wrap(err)
-					}
-				}
-				if err := m.Restart(ctx); err != nil {
-					return res, core.InternalError(
-						"pgbouncer: listener change failed and the rollback restart also failed; PgBouncer is down",
-					).Wrap(err)
-				}
-				return res, core.ExecError(
-					"pgbouncer: listener change failed and was automatically rolled back; the previous listener is running",
-				).Wrap(applyErr)
+				return res, rollbackApplied(err)
 			}
 			res.Restarted = true
 		} else if err := m.Reload(ctx); err != nil {
-			return res, err
+			return res, rollbackApplied(err)
 		} else {
 			res.Reloaded = true
 		}
@@ -262,19 +306,36 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 
 	running, err := m.IsRunning(ctx)
 	if err != nil {
+		if configChanged || userlistChanged {
+			return res, rollbackApplied(err)
+		}
 		return res, err
 	}
 	res.Running = running
 	if !running {
-		return res, core.InternalError("pgbouncer: service did not come up after enable").
+		downErr := core.InternalError("pgbouncer: service did not come up after enable").
 			WithHint("check `systemctl status pgbouncer` and the pgbouncer log")
+		if configChanged || userlistChanged {
+			return res, rollbackApplied(downErr)
+		}
+		return res, downErr
 	}
 
 	if err := saveSettings(ctx, state, settings); err != nil {
-		return res, err
+		// EnableNow may have started a previously-disabled unit even when managed
+		// files were already byte-identical. Always restore the prior service state
+		// when persistence fails, not only when a file changed.
+		return res, rollbackApplied(err)
 	}
 	if err := state.SetConfig(ctx, EnabledConfigKey, enabledValue); err != nil {
-		return res, err
+		rollbackErr := rollbackApplied(err)
+		// saveSettings succeeded immediately above, so return the editable
+		// settings to the same previous version as the restored files/service,
+		// even if the managed files themselves happened to be unchanged.
+		if restoreErr := saveSettings(ctx, state, previous); restoreErr != nil {
+			return res, core.InternalError("pgbouncer: enabling state could not be persisted and restoring the previous settings also failed").Wrap(restoreErr)
+		}
+		return res, rollbackErr
 	}
 
 	m.log.InfoCtx(ctx, "PgBouncer pooler enabled",

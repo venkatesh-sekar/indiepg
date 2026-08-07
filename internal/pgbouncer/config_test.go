@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
 )
 
@@ -26,6 +27,15 @@ func parseINI(t *testing.T, cfg string) map[string]string {
 		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return out
+}
+
+func topologyPool(t *testing.T, maxConnections, databases int) PoolRecommendation {
+	t.Helper()
+	p, err := RecommendPoolForDatabases(maxConnections, pg.ProfileMixed, databases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func TestRenderConfig_DefaultsAndStructure(t *testing.T) {
@@ -62,6 +72,7 @@ func TestRenderConfig_DefaultsAndStructure(t *testing.T) {
 		// Pool sizing carried straight from the recommendation.
 		"max_client_conn":     "660",
 		"default_pool_size":   "66",
+		"max_db_connections":  "95",
 		"min_pool_size":       "16",
 		"reserve_pool_size":   "13",
 		"server_idle_timeout": "300",
@@ -123,7 +134,7 @@ func TestRenderConfig_CustomParamsInterpolated(t *testing.T) {
 
 func TestRenderConfig_ExplicitDatabasesAndListener(t *testing.T) {
 	cfg, err := RenderConfig(ConfigParams{
-		Pool: RecommendPool(100, pg.ProfileMixed), ListenAddr: "10.0.0.5",
+		Pool: topologyPool(t, 100, 2), ListenAddr: "10.0.0.5",
 		Databases: []string{"shop", "appdb", "shop"},
 	})
 	if err != nil {
@@ -133,13 +144,51 @@ func TestRenderConfig_ExplicitDatabasesAndListener(t *testing.T) {
 		t.Fatalf("explicit allowlist must remove catch-all:\n%s", cfg)
 	}
 	for _, line := range []string{
-		"appdb = host=127.0.0.1 port=5432 dbname=appdb",
-		"shop = host=127.0.0.1 port=5432 dbname=shop",
+		`"appdb" = host=127.0.0.1 port=5432`,
+		`"shop" = host=127.0.0.1 port=5432`,
 		"listen_addr = 10.0.0.5",
 	} {
 		if !strings.Contains(cfg, line) {
 			t.Errorf("missing %q in:\n%s", line, cfg)
 		}
+	}
+}
+
+func TestRenderConfig_QuotesExistingCatalogDatabaseNames(t *testing.T) {
+	cfg, err := RenderConfig(ConfigParams{
+		Pool:      topologyPool(t, 100, 3),
+		Databases: []string{`Sales DB`, `quoted"name`, `mañana-db`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		`"Sales DB" = host=127.0.0.1 port=5432`,
+		`"quoted""name" = host=127.0.0.1 port=5432`,
+		`"mañana-db" = host=127.0.0.1 port=5432`,
+	} {
+		if !strings.Contains(cfg, line) {
+			t.Errorf("missing safely quoted catalog route %q in:\n%s", line, cfg)
+		}
+	}
+	if strings.Contains(cfg, "dbname=") {
+		t.Fatalf("same-name routes should rely on PgBouncer's destination default, not interpolate dbname=: \n%s", cfg)
+	}
+}
+
+func TestRenderConfig_RejectsReservedConsoleDatabase(t *testing.T) {
+	_, err := RenderConfig(ConfigParams{Pool: RecommendPool(100, pg.ProfileMixed), Databases: []string{"PgBouncer"}})
+	if core.CodeOf(err) != core.CodeValidation {
+		t.Fatalf("reserved console route: want validation error, got %v", err)
+	}
+}
+
+func TestRenderConfigRejectsPoolRouteCountMismatch(t *testing.T) {
+	_, err := RenderConfig(ConfigParams{
+		Pool: RecommendPool(100, pg.ProfileMixed), Databases: []string{"appdb", "jobs"},
+	})
+	if core.CodeOf(err) != core.CodeValidation {
+		t.Fatalf("topology mismatch: want validation error, got %v", err)
 	}
 }
 
@@ -227,6 +276,14 @@ func TestRenderConfig_RejectsBadPool(t *testing.T) {
 		pool PoolRecommendation
 	}{
 		{"zero default_pool_size", PoolRecommendation{}},
+		{"zero database_count", func() PoolRecommendation { p := good; p.DatabaseCount = 0; return p }()},
+		{"no administration reserve", func() PoolRecommendation { p := good; p.PgMaxConnections = reservedForAdmin; return p }()},
+		{"aggregate database caps exceed postgres", func() PoolRecommendation {
+			p := good
+			p.DatabaseCount = 2
+			p.MaxDatabaseConnections = 48
+			return p
+		}()},
 		{"zero idle timeout", func() PoolRecommendation { p := good; p.ServerIdleTimeout = 0; return p }()},
 		{"zero max_client_conn", func() PoolRecommendation { p := good; p.MaxClientConn = 0; return p }()},
 		{"negative min_pool_size", func() PoolRecommendation { p := good; p.MinPoolSize = -1; return p }()},

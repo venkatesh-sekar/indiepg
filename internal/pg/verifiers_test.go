@@ -98,7 +98,7 @@ func TestRoleVerifiers_EmptyVerifierErrors(t *testing.T) {
 }
 
 func TestRoleVerifiers_RejectsInvalidNameBeforeAnyQuery(t *testing.T) {
-	for _, bad := range []string{`ro'le`, "ro le", "ro\"le", "ro;le", ""} {
+	for _, bad := range []string{"ro le", "ro\"le", "ro|le", ""} {
 		r := exec.NewFakeRunner().On("pg_authid", exec.FakeResponse{Stdout: "x|" + sampleSCRAM})
 		m := newManager(r)
 
@@ -107,6 +107,17 @@ func TestRoleVerifiers_RejectsInvalidNameBeforeAnyQuery(t *testing.T) {
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 		require.Zero(t, r.CallCount(), "an invalid role name must be rejected before any psql runs")
 	}
+}
+
+func TestRoleVerifiers_AcceptsSafelyRepresentableCatalogRoleNames(t *testing.T) {
+	r := exec.NewFakeRunner().On("pg_authid", exec.FakeResponse{
+		Stdout: "app-role|" + sampleSCRAM + "\n",
+	})
+	m := newManager(r)
+	got, err := m.RoleVerifiers(context.Background(), []string{"app-role"})
+	require.NoError(t, err)
+	require.Equal(t, []RoleVerifier{{Name: "app-role", Verifier: sampleSCRAM}}, got)
+	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "'app-role'")
 }
 
 func TestRoleVerifiers_RequiresRunner(t *testing.T) {

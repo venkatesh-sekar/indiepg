@@ -114,13 +114,24 @@ func RenderConfig(p ConfigParams) (string, error) {
 			listenPort, pgPort,
 		)
 	}
-	// The Pool numbers are normally produced by RecommendPool (always positive),
-	// but ConfigParams.Pool is a plain struct any caller can zero-fill directly.
-	// A rendered `server_idle_timeout = 0` would DISABLE the idle timeout (server
-	// slots leak forever); a zero pool size is equally broken. Reject it rather
-	// than emit a quietly-harmful config.
+	// The Pool numbers are normally produced by RecommendPoolForDatabases, but
+	// ConfigParams.Pool is a plain struct any caller can fill directly. Reject
+	// inconsistent topology or disabled core limits rather than emit a config
+	// that can quietly exceed PostgreSQL's connection budget. A zero kept-warm
+	// or reserve pool is valid for small hosts; a zero default/cap/idle timeout is
+	// not.
 	if err := validatePool(p.Pool); err != nil {
 		return "", err
+	}
+	expectedDatabases := len(databases)
+	if expectedDatabases == 0 {
+		expectedDatabases = 1 // legacy wildcard preview represents one active database
+	}
+	if p.Pool.DatabaseCount != expectedDatabases {
+		return "", core.ValidationError(
+			"pool sizing was computed for %d databases but the config routes %d; refusing an unbounded topology mismatch",
+			p.Pool.DatabaseCount, expectedDatabases,
+		).WithHint("compute the pool with RecommendPoolForDatabases using the normalized route count")
 	}
 	if err := validateConfToken("auth_file", authFile); err != nil {
 		return "", err
@@ -146,7 +157,10 @@ func RenderConfig(p ConfigParams) (string, error) {
 		b.WriteString("* = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n")
 	} else {
 		for _, database := range databases {
-			b.WriteString(database + " = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + " dbname=" + database + "\n")
+			// PgBouncer accepts standard SQL identifier quoting for route names.
+			// The destination defaults to the client-side database name, so omitting
+			// redundant dbname= avoids a second config-string escaping surface.
+			b.WriteString(core.QuoteIdent(database) + " = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n")
 		}
 	}
 	b.WriteByte('\n')
@@ -165,6 +179,7 @@ func RenderConfig(p ConfigParams) (string, error) {
 	writeKV(&b, "server_reset_query", ServerResetQuery)
 	writeKV(&b, "max_client_conn", strconv.Itoa(p.Pool.MaxClientConn))
 	writeKV(&b, "default_pool_size", strconv.Itoa(p.Pool.DefaultPoolSize))
+	writeKV(&b, "max_db_connections", strconv.Itoa(p.Pool.MaxDatabaseConnections))
 	writeKV(&b, "min_pool_size", strconv.Itoa(p.Pool.MinPoolSize))
 	writeKV(&b, "reserve_pool_size", strconv.Itoa(p.Pool.ReservePoolSize))
 	writeKV(&b, "server_idle_timeout", strconv.Itoa(p.Pool.ServerIdleTimeout))
@@ -189,11 +204,11 @@ func normalizeListenAddr(raw string) (string, error) {
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		addr, err := netip.ParseAddr(part)
-		if err != nil || addr.IsUnspecified() {
+		if err != nil || addr.IsUnspecified() || addr.IsMulticast() || addr.Zone() != "" {
 			return "", core.ValidationError("invalid PgBouncer listen address %q", part).
-				WithHint("use one or more IP addresses separated by commas, or * for every interface")
+				WithHint("use one or more unicast IP addresses separated by commas, or * for every interface")
 		}
-		canonical := addr.String()
+		canonical := addr.Unmap().String()
 		if !seen[canonical] {
 			seen[canonical] = true
 			out = append(out, canonical)
@@ -202,6 +217,7 @@ func normalizeListenAddr(raw string) (string, error) {
 	if len(out) == 0 {
 		return "", core.ValidationError("at least one PgBouncer listen address is required")
 	}
+	sort.Strings(out)
 	return strings.Join(out, ","), nil
 }
 
@@ -229,9 +245,11 @@ func normalizeDatabases(values []string) ([]string, error) {
 	seen := make(map[string]bool, len(values))
 	out := make([]string, 0, len(values))
 	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if err := core.ValidateIdentifier(value, "database"); err != nil {
+		if err := core.ValidateCatalogName(value, "database"); err != nil {
 			return nil, err
+		}
+		if strings.EqualFold(value, "pgbouncer") {
+			return nil, core.ValidationError("database name %q is reserved for the PgBouncer admin console", value)
 		}
 		if !seen[value] {
 			seen[value] = true
@@ -258,19 +276,26 @@ func HasManagedMarker(existing string) bool {
 	return strings.HasPrefix(existing, ConfigMarker+"\n") || existing == ConfigMarker
 }
 
-// validatePool rejects a PoolRecommendation whose rendered numbers would be
-// zero or negative. Every value here governs a connection limit or timeout; a
-// zero pool size starves apps and a zero server_idle_timeout disables idle
-// reclamation entirely. RecommendPool never produces such values, but a
-// hand-built struct could, so the render refuses it.
+// validatePool rejects inconsistent PoolRecommendation values. The core limit
+// and timeout fields must be positive; PgBouncer deliberately permits zero for
+// min/reserve pools (disabled), which topology-aware sizing needs when there is
+// no safe headroom. A hand-built struct must also fit beneath the database cap.
 func validatePool(p PoolRecommendation) error {
+	if p.DatabaseCount < 1 {
+		return core.ValidationError("invalid pool database_count=%d: must be positive", p.DatabaseCount)
+	}
+	if p.PgMaxConnections <= reservedForAdmin {
+		return core.ValidationError(
+			"invalid pool pg_max_connections=%d: must preserve %d administration connections",
+			p.PgMaxConnections, reservedForAdmin,
+		)
+	}
 	for _, f := range []struct {
 		name string
 		v    int
 	}{
 		{"default_pool_size", p.DefaultPoolSize},
-		{"min_pool_size", p.MinPoolSize},
-		{"reserve_pool_size", p.ReservePoolSize},
+		{"max_db_connections", p.MaxDatabaseConnections},
 		{"max_client_conn", p.MaxClientConn},
 		{"server_idle_timeout", p.ServerIdleTimeout},
 	} {
@@ -280,6 +305,35 @@ func validatePool(p PoolRecommendation) error {
 				f.name, f.v,
 			)
 		}
+	}
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"min_pool_size", p.MinPoolSize},
+		{"reserve_pool_size", p.ReservePoolSize},
+	} {
+		if f.v < 0 {
+			return core.ValidationError("invalid pool setting %s=%d: must not be negative", f.name, f.v)
+		}
+	}
+	if p.MinPoolSize > p.DefaultPoolSize {
+		return core.ValidationError("min_pool_size (%d) must not exceed default_pool_size (%d)", p.MinPoolSize, p.DefaultPoolSize)
+	}
+	if p.DefaultPoolSize+p.ReservePoolSize > p.MaxDatabaseConnections {
+		return core.ValidationError(
+			"default_pool_size + reserve_pool_size (%d) must not exceed max_db_connections (%d)",
+			p.DefaultPoolSize+p.ReservePoolSize, p.MaxDatabaseConnections,
+		)
+	}
+	available := p.PgMaxConnections - reservedForAdmin
+	// Division avoids an integer overflow from multiplying two untrusted struct
+	// fields while enforcing the same aggregate bound.
+	if p.MaxDatabaseConnections > available/p.DatabaseCount {
+		return core.ValidationError(
+			"max_db_connections=%d across %d databases can exceed the %d connections available after the admin reserve",
+			p.MaxDatabaseConnections, p.DatabaseCount, available,
+		)
 	}
 	return nil
 }

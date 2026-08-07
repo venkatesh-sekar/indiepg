@@ -574,7 +574,9 @@ export interface ApplyTuningRequest {
 export interface PoolRecommendation {
   profile: WorkloadProfile;
   pg_max_connections: number;
+  database_count: number;
   default_pool_size: number;
+  max_db_connections: number;
   min_pool_size: number;
   reserve_pool_size: number;
   max_client_conn: number;
@@ -586,6 +588,8 @@ export interface PoolRecommendation {
  *  Reading this never mutates anything. */
 export interface PoolerStatus {
   enabled: boolean;
+  running: boolean | null;
+  config_in_sync: boolean | null;
   host: string;
   listen_port: number;
   pool: PoolRecommendation | null;
@@ -593,6 +597,8 @@ export interface PoolerStatus {
   databases: string[];
   listen_addr: string;
   profile: WorkloadProfile;
+  available_listen_addresses: string[];
+  legacy_catch_all: boolean;
 }
 
 /** POST /api/pooler/enable input. `max_connections` is intentionally NOT sent —

@@ -39,6 +39,12 @@ type NetworkResult struct {
 	BackupPath string `json:"backup_path,omitempty"`
 }
 
+type remoteHBASpan struct {
+	start     int
+	blockEnd  int
+	removeEnd int
+}
+
 func parseNetworkMode(raw string) (NetworkMode, error) {
 	switch NetworkMode(strings.TrimSpace(raw)) {
 	case NetworkLocal:
@@ -93,40 +99,110 @@ func remoteHBABlock(mode NetworkMode) string {
 	return strings.Join(lines, "\n")
 }
 
-// replaceRemoteHBA replaces only indiepg's remote block and preserves every
-// operator/distro rule byte-for-byte. It is pure and idempotent.
-func replaceRemoteHBA(existing string, mode NetworkMode) string {
-	cleaned := existing
-	if start := strings.Index(cleaned, remoteHBABegin); start >= 0 {
-		if endRel := strings.Index(cleaned[start:], remoteHBAEnd); endRel >= 0 {
-			end := start + endRel + len(remoteHBAEnd)
-			for end < len(cleaned) && (cleaned[end] == '\n' || cleaned[end] == '\r') {
-				end++
-			}
-			cleaned = cleaned[:start] + cleaned[end:]
+// findRemoteHBASpans locates complete managed blocks by exact marker lines.
+// Multiple complete blocks are recoverable (an older buggy apply could leave a
+// duplicate), while an unmatched/nested marker is ambiguous and therefore a
+// hard stop: guessing where it ends could delete operator-owned HBA rules.
+func findRemoteHBASpans(existing string) ([]remoteHBASpan, error) {
+	var spans []remoteHBASpan
+	open := -1
+	for offset := 0; offset < len(existing); {
+		lineEnd := strings.IndexByte(existing[offset:], '\n')
+		next := len(existing)
+		if lineEnd >= 0 {
+			next = offset + lineEnd + 1
 		}
+		line := strings.TrimSuffix(existing[offset:next], "\n")
+		line = strings.TrimSuffix(line, "\r")
+		switch line {
+		case remoteHBABegin:
+			if open >= 0 {
+				return nil, malformedRemoteHBAError("a second start marker appears before the first block ends")
+			}
+			open = offset
+		case remoteHBAEnd:
+			if open < 0 {
+				return nil, malformedRemoteHBAError("an end marker appears without a matching start marker")
+			}
+			removeEnd := next
+			for removeEnd < len(existing) && (existing[removeEnd] == '\n' || existing[removeEnd] == '\r') {
+				removeEnd++
+			}
+			spans = append(spans, remoteHBASpan{start: open, blockEnd: next, removeEnd: removeEnd})
+			open = -1
+		}
+		offset = next
 	}
+	if open >= 0 {
+		return nil, malformedRemoteHBAError("a start marker has no matching end marker")
+	}
+	return spans, nil
+}
+
+func malformedRemoteHBAError(reason string) error {
+	return core.ConflictError("pg: indiepg's managed remote pg_hba.conf block is malformed: %s", reason).
+		WithHint("repair or remove only the indiepg remote-network marker block, then apply the network mode again")
+}
+
+// replaceRemoteHBA replaces every complete indiepg remote block and preserves
+// every operator/distro rule byte-for-byte. It normalizes safe-to-identify
+// duplicates, but refuses ambiguous marker damage instead of guessing across
+// operator-owned content.
+func replaceRemoteHBA(existing string, mode NetworkMode) (string, error) {
+	spans, err := findRemoteHBASpans(existing)
+	if err != nil {
+		return "", err
+	}
+	var cleaned strings.Builder
+	cursor := 0
+	for _, span := range spans {
+		cleaned.WriteString(existing[cursor:span.start])
+		cursor = span.removeEnd
+	}
+	cleaned.WriteString(existing[cursor:])
+	withoutManaged := cleaned.String()
 	block := remoteHBABlock(mode)
 	if block == "" {
-		return cleaned
+		return withoutManaged, nil
 	}
-	return block + "\n" + cleaned
+	if withoutManaged == "" {
+		return block, nil
+	}
+	return block + "\n" + withoutManaged, nil
 }
 
 func detectNetworkMode(listen, hba string) NetworkMode {
-	switch {
-	case listen == "*" && strings.Contains(hba, "# mode: public") && strings.Contains(hba, remoteHBABegin):
-		return NetworkPublic
-	case listen == "*" && strings.Contains(hba, "# mode: private") && strings.Contains(hba, remoteHBABegin):
-		return NetworkPrivate
-	case !strings.Contains(hba, remoteHBABegin) && isLocalListen(listen):
+	spans, err := findRemoteHBASpans(hba)
+	if err != nil {
+		return NetworkCustom
+	}
+	if len(spans) == 0 && isLocalListen(listen) {
 		return NetworkLocal
+	}
+	if listen != "*" || len(spans) != 1 {
+		return NetworkCustom
+	}
+	managed := hba[spans[0].start:spans[0].blockEnd]
+	managed = strings.ReplaceAll(managed, "\r\n", "\n")
+	if !strings.HasSuffix(managed, "\n") {
+		managed += "\n"
+	}
+	switch managed {
+	case remoteHBABlock(NetworkPrivate):
+		return NetworkPrivate
+	case remoteHBABlock(NetworkPublic):
+		return NetworkPublic
 	default:
 		return NetworkCustom
 	}
 }
 
 func isLocalListen(listen string) bool {
+	if strings.TrimSpace(listen) == "" {
+		// PostgreSQL's empty listen_addresses disables TCP entirely, which is at
+		// least as restrictive as indiepg's local-only posture.
+		return true
+	}
 	parts := strings.Split(listen, ",")
 	if len(parts) == 0 {
 		return false
@@ -173,7 +249,18 @@ func (m *Manager) NetworkStatus(ctx context.Context) (NetworkStatus, error) {
 	if err != nil {
 		return NetworkStatus{}, err
 	}
-	return NetworkStatus{Mode: detectNetworkMode(listen, hba), ListenAddresses: listen}, nil
+	mode := detectNetworkMode(listen, hba)
+	if mode != NetworkCustom {
+		hbaErrors, err := m.runPsql(ctx, defaultConnectDatabase,
+			"SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL")
+		if err != nil {
+			return NetworkStatus{}, err
+		}
+		if strings.TrimSpace(hbaErrors) != "0" {
+			mode = NetworkCustom
+		}
+	}
+	return NetworkStatus{Mode: mode, ListenAddresses: listen}, nil
 }
 
 // ConfigureNetwork atomically updates indiepg's remote HBA block, snapshots
@@ -196,16 +283,29 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 	if err != nil {
 		return NetworkResult{}, err
 	}
-	updated := replaceRemoteHBA(existing, mode)
+	updated, err := replaceRemoteHBA(existing, mode)
+	if err != nil {
+		return NetworkResult{}, err
+	}
 	if updated == existing && currentListen == listen {
+		hbaErrors, err := m.runPsql(ctx, defaultConnectDatabase,
+			"SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL")
+		if err != nil {
+			return NetworkResult{}, err
+		}
+		if strings.TrimSpace(hbaErrors) != "0" {
+			return NetworkResult{}, core.ConflictError("pg: pg_hba.conf contains parse errors; refusing to report the network mode as up to date").
+				WithHint("inspect SELECT * FROM pg_hba_file_rules WHERE error IS NOT NULL, repair the invalid operator-managed lines, and apply again")
+		}
 		return NetworkResult{NetworkStatus: NetworkStatus{Mode: mode, ListenAddresses: listen}}, nil
 	}
 	snap, err := m.snapshotAutoConf(ctx)
 	if err != nil {
 		return NetworkResult{}, err
 	}
-	backupPath := hbaPath + ".indiepg.bak"
+	backupPath := ""
 	if updated != existing {
+		backupPath = hbaPath + ".indiepg.bak"
 		if err := writePreserving(backupPath, []byte(existing), info); err != nil {
 			return NetworkResult{}, core.InternalError("pg: backing up pg_hba.conf before network change").Wrap(err)
 		}
@@ -228,16 +328,26 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 		}
 		return NetworkResult{}, err
 	}
-	if err := m.restartWithRollback(ctx, snap, "database network access"); err != nil {
-		if restoreErr := restoreHBA(); restoreErr != nil {
-			return NetworkResult{}, restoreErr
+	rollback := func(reason string) error {
+		autoErr := m.restoreAutoConf(ctx, snap)
+		hbaRestoreErr := restoreHBA()
+		if autoErr != nil {
+			return core.InternalError("pg: %s and restoring postgresql.auto.conf also failed; pg_hba.conf restoration was still attempted and PostgreSQL may be down", reason).Wrap(autoErr)
 		}
-		if _, reloadErr := m.runPsql(ctx, defaultConnectDatabase, "SELECT pg_reload_conf()"); reloadErr != nil {
-			return NetworkResult{}, core.InternalError(
-				"pg: PostgreSQL listener rollback succeeded but the restored pg_hba.conf could not be reloaded",
-			).Wrap(reloadErr)
+		if hbaRestoreErr != nil {
+			return hbaRestoreErr
 		}
-		return NetworkResult{}, err
+		if err := m.restartAndConfirm(ctx); err != nil {
+			return core.InternalError("pg: %s and the rollback restart failed; PostgreSQL is down", reason).Wrap(err)
+		}
+		return core.NewSafetyError(
+			"configure database network", nil,
+			"the database network configuration did not verify and was automatically rolled back; PostgreSQL is running on the previous configuration",
+		)
+	}
+	if err := m.restartAndConfirm(ctx); err != nil {
+		m.log.Error("database network change prevented PostgreSQL from coming back up; rolling back both configuration files", "error", err.Error())
+		return NetworkResult{}, rollback("the database network change prevented PostgreSQL from starting")
 	}
 	// A live postmaster alone is not enough: verify it loaded the exact listener
 	// and that PostgreSQL parsed every HBA line without an error. If either check
@@ -246,19 +356,7 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 	hbaErrors, hbaErr := m.runPsql(ctx, defaultConnectDatabase,
 		"SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL")
 	if listenErr != nil || appliedListen != listen || hbaErr != nil || strings.TrimSpace(hbaErrors) != "0" {
-		if err := m.restoreAutoConf(ctx, snap); err != nil {
-			return NetworkResult{}, core.InternalError("pg: network verification failed and restoring postgresql.auto.conf also failed; PostgreSQL may still be running with the unverified configuration").Wrap(err)
-		}
-		if err := restoreHBA(); err != nil {
-			return NetworkResult{}, err
-		}
-		if err := m.restartAndConfirm(ctx); err != nil {
-			return NetworkResult{}, core.InternalError("pg: network verification failed and the rollback restart failed; PostgreSQL is down").Wrap(err)
-		}
-		return NetworkResult{}, core.NewSafetyError(
-			"configure database network", nil,
-			"the database network configuration did not verify and was automatically rolled back; PostgreSQL is running on the previous configuration",
-		)
+		return NetworkResult{}, rollback("database network verification failed")
 	}
 	return NetworkResult{
 		NetworkStatus: NetworkStatus{Mode: mode, ListenAddresses: listen},

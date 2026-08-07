@@ -45,3 +45,16 @@ func TestSettingsDefaultToLoopback(t *testing.T) {
 	require.Equal(t, LoopbackHost, got.ListenAddr)
 	require.Equal(t, pg.ProfileMixed, got.Profile)
 }
+
+func TestSettingsAcceptExistingCatalogNamesThatRenderSafely(t *testing.T) {
+	got, err := NormalizeSettings(Settings{
+		Roles:     []string{"app-role", "münchen"},
+		Databases: []string{"Sales DB", `quoted"database`},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"app-role", "münchen"}, got.Roles)
+	require.Equal(t, []string{"Sales DB", `quoted"database`}, got.Databases)
+
+	_, err = NormalizeSettings(Settings{Roles: []string{"app role"}, Databases: []string{"appdb"}})
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+}

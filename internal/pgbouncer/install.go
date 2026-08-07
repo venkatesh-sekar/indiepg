@@ -76,6 +76,7 @@ type Manager struct {
 	log        *core.Logger
 	confDir    string
 	systemdDir string
+	hostAddrs  func() ([]string, error)
 }
 
 // Options configure a Manager. Runner is required for any IO; a nil Logger is
@@ -103,12 +104,38 @@ func New(opts Options) *Manager {
 	if sysDir == "" {
 		sysDir = defaultSystemdDir
 	}
-	return &Manager{runner: opts.Runner, log: log, confDir: dir, systemdDir: sysDir}
+	return &Manager{runner: opts.Runner, log: log, confDir: dir, systemdDir: sysDir, hostAddrs: localInterfaceAddresses}
 }
 
 // ConfigPath is the absolute path to the managed pgbouncer.ini.
 func (m *Manager) ConfigPath() string {
 	return filepath.Join(m.confDir, confFileName)
+}
+
+// ConfigMatches reports whether the managed on-disk config is exactly what the
+// current settings/recommendation render. It performs no writes and lets status
+// distinguish "recommended on next save" from sizing actually installed by an
+// older release. Missing config is a clean false; foreign/symlinked config is an
+// error because claiming it is comparable would blur the ownership boundary.
+func (m *Manager) ConfigMatches(p ConfigParams) (bool, error) {
+	desired, err := RenderConfig(p)
+	if err != nil {
+		return false, err
+	}
+	existing, err := readNoFollow(m.ConfigPath())
+	switch {
+	case err == nil:
+		if !HasManagedMarker(string(existing)) {
+			return false, core.ConflictError("PgBouncer config %q is not managed by indiepg", m.ConfigPath())
+		}
+		return string(existing) == desired, nil
+	case os.IsNotExist(err):
+		return false, nil
+	case errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR):
+		return false, core.ConflictError("refusing to follow a symlink at the PgBouncer config path %q", m.ConfigPath())
+	default:
+		return false, core.InternalError("pgbouncer: read config %q for status", m.ConfigPath()).Wrap(err)
+	}
 }
 
 // EnsureConfig renders the pgbouncer.ini from p and installs it atomically,
@@ -404,18 +431,46 @@ func atomicInstall(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// restoreManagedBackup atomically restores the immediately-previous contents
-// written by EnsureConfig/EnsureUserlist. It is used when a live listener
-// restart rejects the new configuration, keeping the persisted settings, file
-// contents, and running process on the same last-known-good version.
-func restoreManagedBackup(path string, mode os.FileMode) error {
-	backupPath := path + ".indiepg.bak"
-	data, err := readNoFollow(backupPath)
-	if err != nil {
-		return core.InternalError("pgbouncer: read rollback backup %q", backupPath).Wrap(err)
+type managedFileSnapshot struct {
+	path    string
+	content []byte
+	mode    os.FileMode
+	existed bool
+}
+
+// snapshotManagedFile captures the exact pre-apply state instead of relying on
+// a possibly stale .indiepg.bak from an older update. Missing is a real state:
+// if the current operation creates the file and later fails, rollback removes
+// only that newly-created file.
+func snapshotManagedFile(path string, mode os.FileMode) (managedFileSnapshot, error) {
+	snap := managedFileSnapshot{path: path, mode: mode}
+	data, err := readNoFollow(path)
+	switch {
+	case err == nil:
+		snap.content = data
+		snap.existed = true
+		return snap, nil
+	case os.IsNotExist(err):
+		return snap, nil
+	case errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR):
+		return snap, core.ConflictError("refusing to snapshot a symlinked PgBouncer managed file %q", path)
+	default:
+		return snap, core.InternalError("pgbouncer: snapshot managed file %q", path).Wrap(err)
 	}
-	if err := atomicInstall(path, data, mode); err != nil {
-		return core.InternalError("pgbouncer: restore rollback backup %q", backupPath).Wrap(err)
+}
+
+func restoreManagedSnapshot(snap managedFileSnapshot) error {
+	if snap.existed {
+		if err := atomicInstall(snap.path, snap.content, snap.mode); err != nil {
+			return core.InternalError("pgbouncer: restore managed file %q during rollback", snap.path).Wrap(err)
+		}
+		return nil
+	}
+	// os.Remove never follows a final symlink. The path was absent when this
+	// operation began, so removing the file/link created at that exact path is
+	// bounded to the current apply.
+	if err := os.Remove(snap.path); err != nil && !os.IsNotExist(err) {
+		return core.InternalError("pgbouncer: remove newly-created managed file %q during rollback", snap.path).Wrap(err)
 	}
 	return nil
 }

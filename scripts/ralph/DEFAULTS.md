@@ -75,6 +75,14 @@ Pool sizing math (coordinated with PG `max_connections`):
 - `max_client_conn = default_pool_size * multiplex`, multiplex = oltp 20 / mixed 10 / olap 5
 - `server_idle_timeout = 300` (oltp/mixed) / `600` (olap)
 
+The original formula assumes one routed database. For an explicit multi-database
+allowlist, indiepg treats those numbers as an aggregate budget, divides the
+per-pair defaults across routed databases, and sets `max_db_connections` so the
+sum of all database caps cannot exceed `max_connections - 5`. This is required
+because PgBouncer's `default_pool_size` is per user/database pair; applying the
+single-pool value to every route would multiply real server connections and lose
+the five admin slots.
+
 Config writes: atomic, owner `pgbouncer`, perms `0640`, reload via SIGHUP
 (`systemctl reload`), restart as fallback; verify it's still running after.
 The panel may replace the catch-all route with an explicit database allowlist

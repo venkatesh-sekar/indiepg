@@ -28,7 +28,9 @@ import (
 type PoolerPool struct {
 	Profile           string `json:"profile"`
 	PgMaxConnections  int    `json:"pg_max_connections"`
+	DatabaseCount     int    `json:"database_count"`
 	DefaultPoolSize   int    `json:"default_pool_size"`
+	MaxDBConnections  int    `json:"max_db_connections"`
 	MinPoolSize       int    `json:"min_pool_size"`
 	ReservePoolSize   int    `json:"reserve_pool_size"`
 	MaxClientConn     int    `json:"max_client_conn"`
@@ -40,6 +42,7 @@ type PoolerPool struct {
 // would apply (nil when Postgres is unreachable).
 type PoolerStatus struct {
 	Enabled    bool        `json:"enabled"`
+	Running    *bool       `json:"running"`
 	Host       string      `json:"host"`
 	ListenPort int         `json:"listen_port"`
 	Pool       *PoolerPool `json:"pool"`
@@ -68,8 +71,9 @@ func (p *Panel) GetPooler() (PoolerStatus, error) {
 // deliberately not sent — the panel sizes the pool server-side from the live
 // Postgres.
 type poolerEnableBody struct {
-	Roles   []string `json:"roles"`
-	Profile string   `json:"profile,omitempty"`
+	Roles     []string `json:"roles"`
+	Databases []string `json:"databases"`
+	Profile   string   `json:"profile,omitempty"`
 }
 
 // EnablePooler turns the pooler on (POST /api/pooler/enable) for the given login
@@ -78,7 +82,7 @@ type poolerEnableBody struct {
 func (p *Panel) EnablePooler(roles []string, profile string) (PoolerEnableResult, error) {
 	var out PoolerEnableResult
 	err := p.postLong("/api/pooler/enable",
-		poolerEnableBody{Roles: roles, Profile: profile}, 12*time.Minute, &out)
+		poolerEnableBody{Roles: roles, Databases: []string{"postgres"}, Profile: profile}, 12*time.Minute, &out)
 	return out, err
 }
 

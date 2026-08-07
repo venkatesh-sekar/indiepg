@@ -19,8 +19,8 @@ func TestRecommendPool_Table(t *testing.T) {
 			maxConn: 100,
 			profile: pg.ProfileMixed,
 			want: PoolRecommendation{
-				Profile: pg.ProfileMixed, PgMaxConnections: 100,
-				DefaultPoolSize: 66, MinPoolSize: 16, ReservePoolSize: 13,
+				Profile: pg.ProfileMixed, PgMaxConnections: 100, DatabaseCount: 1,
+				DefaultPoolSize: 66, MaxDatabaseConnections: 95, MinPoolSize: 16, ReservePoolSize: 13,
 				MaxClientConn: 660, ServerIdleTimeout: 300,
 			},
 		},
@@ -30,8 +30,8 @@ func TestRecommendPool_Table(t *testing.T) {
 			maxConn: 100,
 			profile: pg.ProfileOLTP,
 			want: PoolRecommendation{
-				Profile: pg.ProfileOLTP, PgMaxConnections: 100,
-				DefaultPoolSize: 76, MinPoolSize: 19, ReservePoolSize: 15,
+				Profile: pg.ProfileOLTP, PgMaxConnections: 100, DatabaseCount: 1,
+				DefaultPoolSize: 76, MaxDatabaseConnections: 95, MinPoolSize: 19, ReservePoolSize: 15,
 				MaxClientConn: 1520, ServerIdleTimeout: 300,
 			},
 		},
@@ -41,21 +41,21 @@ func TestRecommendPool_Table(t *testing.T) {
 			maxConn: 83,
 			profile: pg.ProfileOLAP,
 			want: PoolRecommendation{
-				Profile: pg.ProfileOLAP, PgMaxConnections: 83,
-				DefaultPoolSize: 46, MinPoolSize: 11, ReservePoolSize: 9,
+				Profile: pg.ProfileOLAP, PgMaxConnections: 83, DatabaseCount: 1,
+				DefaultPoolSize: 46, MaxDatabaseConnections: 78, MinPoolSize: 11, ReservePoolSize: 9,
 				MaxClientConn: 230, ServerIdleTimeout: 600,
 			},
 		},
 		{
-			// floor: tiny box (10 conns) clamps default_pool_size up to 20 and
-			// both sub-pools to 5, so the pooler stays usable.
+			// A tiny non-tuned box clamps to its real five available slots rather
+			// than emitting the old floor (20), which PostgreSQL could not serve.
 			name:    "floor-mixed-10",
 			maxConn: 10,
 			profile: pg.ProfileMixed,
 			want: PoolRecommendation{
-				Profile: pg.ProfileMixed, PgMaxConnections: 10,
-				DefaultPoolSize: 20, MinPoolSize: 5, ReservePoolSize: 5,
-				MaxClientConn: 200, ServerIdleTimeout: 300,
+				Profile: pg.ProfileMixed, PgMaxConnections: 10, DatabaseCount: 1,
+				DefaultPoolSize: 5, MaxDatabaseConnections: 5, MinPoolSize: 5, ReservePoolSize: 0,
+				MaxClientConn: 50, ServerIdleTimeout: 300,
 			},
 		},
 	}
@@ -82,11 +82,11 @@ func TestRecommendPool_Invariants(t *testing.T) {
 		for _, profile := range []pg.WorkloadProfile{pg.ProfileOLTP, pg.ProfileOLAP, pg.ProfileMixed} {
 			p := RecommendPool(maxConn, profile)
 
-			if p.DefaultPoolSize < defaultPoolFloor {
-				t.Errorf("%q@%d: default_pool_size %d below floor %d", profile, maxConn, p.DefaultPoolSize, defaultPoolFloor)
+			if p.DefaultPoolSize < 1 {
+				t.Errorf("%q@%d: default_pool_size %d is not positive", profile, maxConn, p.DefaultPoolSize)
 			}
-			if p.MinPoolSize < poolSizeFloor || p.ReservePoolSize < poolSizeFloor {
-				t.Errorf("%q@%d: sub-pool below floor: min=%d reserve=%d", profile, maxConn, p.MinPoolSize, p.ReservePoolSize)
+			if p.MinPoolSize < 0 || p.ReservePoolSize < 0 {
+				t.Errorf("%q@%d: sub-pool is negative: min=%d reserve=%d", profile, maxConn, p.MinPoolSize, p.ReservePoolSize)
 			}
 			if p.MaxClientConn != p.DefaultPoolSize*multiplexRatio[profile] {
 				t.Errorf("%q@%d: max_client_conn %d != default %d * multiplex %d",
@@ -95,8 +95,12 @@ func TestRecommendPool_Invariants(t *testing.T) {
 			// The pool must never demand more server connections than Postgres
 			// can give (available = max_connections - reserved), or the pooler
 			// would itself saturate PG. Holds once the box is above the floor.
-			if available := maxConn - reservedForAdmin; available >= defaultPoolFloor && p.DefaultPoolSize > available {
-				t.Errorf("%q@%d: default_pool_size %d exceeds available %d", profile, maxConn, p.DefaultPoolSize, available)
+			available := p.PgMaxConnections - reservedForAdmin
+			if p.MaxDatabaseConnections > available {
+				t.Errorf("%q@%d: max_db_connections %d exceeds available %d", profile, maxConn, p.MaxDatabaseConnections, available)
+			}
+			if p.DefaultPoolSize+p.ReservePoolSize > p.MaxDatabaseConnections {
+				t.Errorf("%q@%d: pool+reserve %d exceeds database cap %d", profile, maxConn, p.DefaultPoolSize+p.ReservePoolSize, p.MaxDatabaseConnections)
 			}
 			if p.ServerIdleTimeout != idleTimeoutSeconds[profile] {
 				t.Errorf("%q@%d: idle timeout %d != %d", profile, maxConn, p.ServerIdleTimeout, idleTimeoutSeconds[profile])
@@ -111,11 +115,11 @@ func TestRecommendPool_Invariants(t *testing.T) {
 func TestRecommendPool_DegenerateAndUnknown(t *testing.T) {
 	for _, maxConn := range []int{0, -1, -1000} {
 		p := RecommendPool(maxConn, pg.ProfileMixed)
-		if p.DefaultPoolSize != defaultPoolFloor || p.MinPoolSize != poolSizeFloor || p.ReservePoolSize != poolSizeFloor {
-			t.Errorf("degenerate maxConn=%d did not clamp to floors: %+v", maxConn, p)
+		if p.DefaultPoolSize != 1 || p.MinPoolSize != 1 || p.ReservePoolSize != 0 || p.MaxDatabaseConnections != 1 {
+			t.Errorf("degenerate maxConn=%d did not clamp to a one-slot safe pool: %+v", maxConn, p)
 		}
-		if p.PgMaxConnections != 1 {
-			t.Errorf("degenerate maxConn=%d should clamp pg_max_connections to 1, got %d", maxConn, p.PgMaxConnections)
+		if p.PgMaxConnections != reservedForAdmin+1 {
+			t.Errorf("degenerate maxConn=%d should clamp pg_max_connections above the admin reserve, got %d", maxConn, p.PgMaxConnections)
 		}
 	}
 
@@ -123,6 +127,31 @@ func TestRecommendPool_DegenerateAndUnknown(t *testing.T) {
 	mixed := RecommendPool(100, pg.ProfileMixed)
 	if unknown != mixed {
 		t.Errorf("unknown profile should fall back to Mixed: got %+v, want %+v", unknown, mixed)
+	}
+}
+
+func TestRecommendPoolForDatabasesBoundsAggregateConnections(t *testing.T) {
+	p, err := RecommendPoolForDatabases(300, pg.ProfileMixed, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.DatabaseCount != 5 || p.DefaultPoolSize != 41 || p.MinPoolSize != 10 || p.ReservePoolSize != 8 {
+		t.Fatalf("unexpected five-database sizing: %+v", p)
+	}
+	if p.MaxDatabaseConnections != 59 || p.MaxDatabaseConnections*p.DatabaseCount > 295 {
+		t.Fatalf("database caps do not preserve the five admin slots: %+v", p)
+	}
+	if p.MaxClientConn != 2060 {
+		t.Fatalf("global client capacity should remain based on aggregate pool target: %+v", p)
+	}
+
+	_, err = RecommendPoolForDatabases(30, pg.ProfileMixed, 26)
+	if err == nil {
+		t.Fatal("a database count larger than available PostgreSQL slots must be refused")
+	}
+	_, err = RecommendPoolForDatabases(5, pg.ProfileMixed, 1)
+	if err == nil {
+		t.Fatal("a live server with no room beyond the admin reserve must be refused")
 	}
 }
 
@@ -144,6 +173,7 @@ func TestPoolRecommendation_SettingsMap(t *testing.T) {
 	// Computed values must be rendered as their integer strings.
 	want := map[string]string{
 		"default_pool_size":   "66",
+		"max_db_connections":  "95",
 		"min_pool_size":       "16",
 		"reserve_pool_size":   "13",
 		"max_client_conn":     "660",
