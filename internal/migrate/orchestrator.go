@@ -171,6 +171,7 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 	if err := o.engine.Restore(ctx, job.Target, dumpPath, job.TargetDatabase, RestoreOpts{
 		Clean:   job.Overwrite,
 		NoOwner: true,
+		NoACL:   true,
 	}); err != nil {
 		if job.Overwrite {
 			o.log.Error("restore failed after dropping original database; preserving dump for manual recovery",
@@ -530,7 +531,7 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 			return o.failSession(ctx, sess, rec, err)
 		}
 	}
-	if err := o.engine.Restore(ctx, tgt, dumpPath, targetDB, RestoreOpts{NoOwner: true}); err != nil {
+	if err := o.engine.Restore(ctx, tgt, dumpPath, targetDB, RestoreOpts{NoOwner: true, NoACL: true}); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
 	if err := o.engine.GrantPanelReadAccess(ctx, tgt, targetDB); err != nil {

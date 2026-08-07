@@ -174,6 +174,10 @@ type RestoreOpts struct {
 	// NoOwner adds --no-owner so restored objects are owned by the connecting
 	// role rather than the dump's original owners.
 	NoOwner bool
+	// NoACL adds --no-acl so grants and revokes naming source-only roles are not
+	// replayed. Single-database transports set this because, unlike cluster mode,
+	// they do not migrate the source cluster's global roles.
+	NoACL bool
 	// Create adds --create so pg_restore issues CREATE DATABASE from the archive.
 	Create bool
 }
@@ -570,6 +574,9 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 	}
 	if opts.NoOwner {
 		args = append(args, "--no-owner")
+	}
+	if opts.NoACL {
+		args = append(args, "--no-acl")
 	}
 	if opts.Create {
 		args = append(args, "--create")

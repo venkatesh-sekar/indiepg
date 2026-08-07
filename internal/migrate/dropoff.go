@@ -428,6 +428,7 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if err := o.engine.Restore(ctx, job.Target, dumpPath, job.TargetDatabase, RestoreOpts{
 		Clean:   job.Overwrite,
 		NoOwner: true,
+		NoACL:   true,
 	}); err != nil {
 		if job.Overwrite {
 			// The authoritative dump is in S3, so the local download is redundant for

@@ -519,13 +519,13 @@ func TestRestore_argvWithClean(t *testing.T) {
 	e, r := newEngine()
 	dump := filepath.Join(t.TempDir(), "d.bin")
 	require.NoError(t, e.Restore(context.Background(), localConn(), dump, "appdb",
-		RestoreOpts{Jobs: 8, Clean: true, NoOwner: true, Create: true}))
+		RestoreOpts{Jobs: 8, Clean: true, NoOwner: true, NoACL: true, Create: true}))
 	call := r.Calls()[0]
 	require.Equal(t, "pg_restore", call.Name)
 	require.Equal(t, []string{
 		"-h", "/var/run/postgresql", "-p", "5432",
 		"-j", "8", "-d", "appdb",
-		"--clean", "--if-exists", "--no-owner", "--create",
+		"--clean", "--if-exists", "--no-owner", "--no-acl", "--create",
 		dump,
 	}, call.Args)
 }
@@ -535,6 +535,7 @@ func TestRestore_defaultJobs(t *testing.T) {
 	dump := filepath.Join(t.TempDir(), "d.bin")
 	require.NoError(t, e.Restore(context.Background(), localConn(), dump, "appdb", RestoreOpts{}))
 	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "-j 4")
+	require.NotContains(t, r.Calls()[0].Args, "--no-acl", "cluster-style restores keep archived ACLs unless explicitly disabled")
 }
 
 func TestRestore_warningsAreNotFatal(t *testing.T) {
