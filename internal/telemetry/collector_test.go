@@ -32,12 +32,22 @@ func newNoOpExporter(t *testing.T) *Exporter {
 	return exp
 }
 
+// currentSampleSnapshot keeps collector-buffer tests inside the production
+// retention window. sampleSnapshot deliberately has a fixed timestamp for
+// deterministic value/export tests, but the collector prunes against the real
+// clock after every first sample.
+func currentSampleSnapshot() Snapshot {
+	snap := sampleSnapshot()
+	snap.TakenAt = time.Now().UTC()
+	return snap
+}
+
 func TestCollectorSampleOnceBuffersAndRecords(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
 	exp := newNoOpExporter(t)
 
-	want := sampleSnapshot()
+	want := currentSampleSnapshot()
 	c := NewCollector(SamplerFunc(func(context.Context) (Snapshot, error) {
 		return want, nil
 	}), st, exp, core.Discard())
@@ -101,7 +111,7 @@ func TestCollectorNilExporterSkipsRecording(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
 	c := NewCollector(SamplerFunc(func(context.Context) (Snapshot, error) {
-		return sampleSnapshot(), nil
+		return currentSampleSnapshot(), nil
 	}), st, nil, core.Discard())
 
 	_, err := c.SampleOnce(ctx)
@@ -280,7 +290,7 @@ func TestCollectorMultipleCyclesAccumulate(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
 	c := NewCollector(SamplerFunc(func(context.Context) (Snapshot, error) {
-		return sampleSnapshot(), nil
+		return currentSampleSnapshot(), nil
 	}), st, nil, core.Discard())
 
 	const cycles = 3
