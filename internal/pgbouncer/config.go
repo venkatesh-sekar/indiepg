@@ -157,10 +157,14 @@ func RenderConfig(p ConfigParams) (string, error) {
 		b.WriteString("* = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n")
 	} else {
 		for _, database := range databases {
-			// PgBouncer accepts standard SQL identifier quoting for route names.
-			// The destination defaults to the client-side database name, so omitting
-			// redundant dbname= avoids a second config-string escaping surface.
-			b.WriteString(core.QuoteIdent(database) + " = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n")
+			// PgBouncer takes the route key BARE. It is not SQL: quoting a key
+			// (`"shop" = ...`) is a syntax error that aborts parsing of the whole
+			// file, so there is no escaping surface to hide behind here — safety
+			// comes from normalizeDatabases having already constrained the name to
+			// the parser's own charset. The destination defaults to the client-side
+			// database name, so omitting redundant dbname= avoids a second
+			// config-string escaping surface.
+			b.WriteString(database + " = host=" + loopbackHost + " port=" + strconv.Itoa(pgPort) + "\n")
 		}
 	}
 	b.WriteByte('\n')
@@ -241,11 +245,79 @@ func ListenIsLoopback(raw string) (bool, error) {
 	return true, nil
 }
 
+// validateRouteName gates a database name that will become a key in
+// pgbouncer.ini's [databases] section.
+//
+// This is deliberately NOT core.ValidateCatalogName. That gate is permissive by
+// design because SQL callers quote what they interpolate — but PgBouncer's ini
+// parser rejects quoted keys outright, so quoting is not available to us here
+// and the charset itself has to carry the safety.
+//
+// PgBouncer's loader scans a key with `isalnum(*p) || strchr("_.-*", *p)`, so
+// the key charset is letters, digits, '_', '-', '.' and '*' — anything else
+// (space, '"', '#', ';', non-ASCII) ends the key early and fails the line.
+// Confirmed empirically against PgBouncer 1.25.2. A rejected line is not a
+// skipped line: PgBouncer stops loading the entire file, so one unroutable name
+// strands the pooler on its last good in-memory config and turns every later
+// reload into a silent no-op.
+//
+// We allow a strict subset of that charset. '*' is PgBouncer's catch-all route,
+// so a database actually named "*" would widen the pooler to every database.
+// And '=' — which terminates the key rather than belonging to it — lets a name
+// graft a route onto its own line: `evil = host=10.0.0.9 port=5432 ` parses as
+// key "evil" pointed at an attacker's host, with our own ` = host=127.0.0.1...`
+// trailing harmlessly as part of the value. Neither may reach the file.
+//
+// The whitelist also keeps out every other pgbouncer.ini metacharacter, and one
+// in particular must stay out if this is ever relaxed: '%', which begins the
+// `%include <file>` directive and is honoured at the start of a line — exactly
+// where a route key sits. '#' and ';' (comments) and '[' / ']' (section
+// headers, which could forge a second [pgbouncer] block) are excluded likewise.
+//
+// Degenerate-but-legal shapes — ".", "..", "-", "-foo", "_", "a.b.c", "1" —
+// were probed against PgBouncer 1.25.2 and all parse, so they are allowed
+// through rather than special-cased. They cannot alias another route: no
+// dbname= is emitted, so the destination is always the key itself, and lookup
+// is an exact case-sensitive match.
+func validateRouteName(value string) error {
+	if value == "" {
+		return core.ValidationError("database name cannot be empty").
+			WithHint("provide a name")
+	}
+	if len(value) > core.MaxIdentifierLength {
+		return core.ValidationError("database name exceeds maximum length (%d > %d bytes)", len(value), core.MaxIdentifierLength).
+			WithHint("PgBouncer route names are limited to " + strconv.Itoa(core.MaxIdentifierLength) + " bytes")
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '_', r == '-', r == '.':
+		default:
+			return core.ValidationError("database %q cannot be pooled: PgBouncer route names accept only letters, digits, underscore, hyphen, and dot", value).
+				WithHint("leave it unselected to keep reaching it on the direct Postgres port, or rename the database")
+		}
+	}
+	return nil
+}
+
+// isRoutableDatabase reports whether value survives the exact gate the config
+// writer applies. It deliberately mirrors normalizeDatabases rather than calling
+// validateRouteName directly: the reserved "pgbouncer" admin-console name is a
+// perfectly legal route charset-wise, so a reader that checked only the charset
+// would keep a value the writer then refuses — reintroducing the very load
+// failure the read path is trying to survive.
+func isRoutableDatabase(value string) bool {
+	_, err := normalizeDatabases([]string{value})
+	return err == nil
+}
+
 func normalizeDatabases(values []string) ([]string, error) {
 	seen := make(map[string]bool, len(values))
 	out := make([]string, 0, len(values))
 	for _, value := range values {
-		if err := core.ValidateCatalogName(value, "database"); err != nil {
+		if err := validateRouteName(value); err != nil {
 			return nil, err
 		}
 		if strings.EqualFold(value, "pgbouncer") {

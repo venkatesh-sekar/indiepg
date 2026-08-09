@@ -3,6 +3,7 @@ package pgbouncer
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -81,6 +82,15 @@ func LoadSettings(ctx context.Context, state PoolerState) (Settings, error) {
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return Settings{}, core.InternalError("pgbouncer: decode stored settings").Wrap(err)
 	}
+	// Stored state can predate the route-name rules: earlier builds accepted any
+	// catalog name here and wrote a pgbouncer.ini the pooler could not parse.
+	// Drop those entries on read instead of failing the load — a settings row
+	// that cannot be decoded would take the pooler page down with it, leaving no
+	// way to deselect the offending database from the UI. Saving still rejects
+	// them, so this only ever narrows already-broken state.
+	settings.Databases = slices.DeleteFunc(settings.Databases, func(name string) bool {
+		return !isRoutableDatabase(name)
+	})
 	return NormalizeSettings(settings)
 }
 

@@ -144,8 +144,8 @@ func TestRenderConfig_ExplicitDatabasesAndListener(t *testing.T) {
 		t.Fatalf("explicit allowlist must remove catch-all:\n%s", cfg)
 	}
 	for _, line := range []string{
-		`"appdb" = host=127.0.0.1 port=5432`,
-		`"shop" = host=127.0.0.1 port=5432`,
+		`appdb = host=127.0.0.1 port=5432`,
+		`shop = host=127.0.0.1 port=5432`,
 		"listen_addr = 10.0.0.5",
 	} {
 		if !strings.Contains(cfg, line) {
@@ -154,25 +154,72 @@ func TestRenderConfig_ExplicitDatabasesAndListener(t *testing.T) {
 	}
 }
 
-func TestRenderConfig_QuotesExistingCatalogDatabaseNames(t *testing.T) {
+// Route keys must be emitted bare. PgBouncer's ini parser is not SQL: a quoted
+// key is a syntax error that aborts the whole file, which strands the pooler on
+// its last in-memory config and turns every later reload into a silent no-op.
+func TestRenderConfig_RouteKeysAreNeverQuoted(t *testing.T) {
 	cfg, err := RenderConfig(ConfigParams{
 		Pool:      topologyPool(t, 100, 3),
-		Databases: []string{`Sales DB`, `quoted"name`, `mañana-db`},
+		Databases: []string{"appdb", "my-shop", "team.reports"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range []string{
-		`"Sales DB" = host=127.0.0.1 port=5432`,
-		`"quoted""name" = host=127.0.0.1 port=5432`,
-		`"mañana-db" = host=127.0.0.1 port=5432`,
+		"appdb = host=127.0.0.1 port=5432",
+		"my-shop = host=127.0.0.1 port=5432",
+		"team.reports = host=127.0.0.1 port=5432",
 	} {
 		if !strings.Contains(cfg, line) {
-			t.Errorf("missing safely quoted catalog route %q in:\n%s", line, cfg)
+			t.Errorf("missing bare route %q in:\n%s", line, cfg)
 		}
+	}
+	block := cfg[strings.Index(cfg, "[databases]"):strings.Index(cfg, "[pgbouncer]")]
+	if strings.Contains(block, `"`) {
+		t.Fatalf("[databases] must contain no quote characters:\n%s", block)
 	}
 	if strings.Contains(cfg, "dbname=") {
 		t.Fatalf("same-name routes should rely on PgBouncer's destination default, not interpolate dbname=: \n%s", cfg)
+	}
+}
+
+// Names PgBouncer cannot parse as a route key must be refused before they reach
+// the file. Quoting is not an escape hatch here, so the charset is the defence:
+// '=' would graft a second key=value pair onto the line and redirect the route,
+// and '*' is PgBouncer's catch-all.
+func TestRenderConfig_RejectsUnroutableDatabaseNames(t *testing.T) {
+	for _, name := range []string{
+		`Sales DB`,
+		`quoted"name`,
+		`mañana-db`,
+		`evil = host=10.0.0.9 port=5432 `,
+		`*`,
+		`with#hash`,
+		`with;semi`,
+	} {
+		_, err := RenderConfig(ConfigParams{
+			Pool:      topologyPool(t, 100, 1),
+			Databases: []string{name},
+		})
+		if core.CodeOf(err) != core.CodeValidation {
+			t.Errorf("database %q: want validation error, got %v", name, err)
+			continue
+		}
+		// RenderConfig has several other validation paths (port collision, pool
+		// sizing, route-count mismatch); pin that the name itself was refused.
+		if !strings.Contains(err.Error(), "cannot be pooled") {
+			t.Errorf("database %q: want route-name rejection, got %v", name, err)
+		}
+	}
+}
+
+func TestRenderConfig_RejectsOverlongDatabaseName(t *testing.T) {
+	_, err := RenderConfig(ConfigParams{
+		Pool:      topologyPool(t, 100, 1),
+		Databases: []string{strings.Repeat("a", 64)},
+	})
+	if core.CodeOf(err) != core.CodeValidation {
+		t.Fatalf("64-byte database name: want validation error, got %v", err)
 	}
 }
 

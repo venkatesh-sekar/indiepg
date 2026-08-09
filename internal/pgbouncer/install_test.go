@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -44,6 +45,48 @@ func TestEnsureConfig_WritesMarkedFile0640(t *testing.T) {
 	info, err := os.Stat(m.ConfigPath())
 	require.NoError(t, err)
 	require.Equal(t, confFileMode, info.Mode().Perm(), "config must be 0640")
+}
+
+// A database name PgBouncer cannot parse as a route key must be refused before
+// anything reaches disk. Writing it would abort PgBouncer's config load
+// entirely, stranding the pooler on its previous in-memory config while every
+// later reload silently does nothing.
+func TestEnsureConfig_RejectsUnroutableDatabaseBeforeAnyWrite(t *testing.T) {
+	m := newInstallManager(t)
+
+	p := baseParams()
+	p.Pool = topologyPool(t, 100, 1)
+	p.Databases = []string{"Sales DB"}
+
+	changed, err := m.EnsureConfig(context.Background(), p)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	require.False(t, changed)
+
+	_, statErr := os.Stat(m.ConfigPath())
+	require.True(t, os.IsNotExist(statErr), "no config may be written when a route name is rejected")
+}
+
+// The routable path writes bare, unquoted route keys — the form PgBouncer's
+// parser actually accepts.
+func TestEnsureConfig_WritesBareRouteKeys(t *testing.T) {
+	m := newInstallManager(t)
+
+	p := baseParams()
+	p.Pool = topologyPool(t, 100, 2)
+	p.Databases = []string{"my-shop", "team.reports"}
+
+	changed, err := m.EnsureConfig(context.Background(), p)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	data, err := os.ReadFile(m.ConfigPath())
+	require.NoError(t, err)
+	cfg := string(data)
+	require.Contains(t, cfg, "my-shop = host=127.0.0.1 port=5432")
+	require.Contains(t, cfg, "team.reports = host=127.0.0.1 port=5432")
+
+	block := cfg[strings.Index(cfg, "[databases]"):strings.Index(cfg, "[pgbouncer]")]
+	require.NotContains(t, block, `"`, "route keys must be bare — PgBouncer rejects quoted keys")
 }
 
 func TestEnsureConfig_IdempotentNoRewriteWhenUnchanged(t *testing.T) {
