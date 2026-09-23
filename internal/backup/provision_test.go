@@ -182,3 +182,26 @@ func TestEnsureConfigured_DoesNotLeakSecretIntoStanzaArgv(t *testing.T) {
 		require.NotContains(t, joined, "s3cr3t", "the S3 secret must never appear in a command argv")
 	}
 }
+
+func TestConfigInstalled(t *testing.T) {
+	m := newProvisionManager(t, exec.NewFakeRunner())
+
+	// Nothing on disk yet: not installed.
+	ok, err := m.ConfigInstalled()
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// A hand-written file without our marker is not an indiepg-managed repo.
+	require.NoError(t, os.WriteFile(m.ConfigPath(), []byte("[global]\n"), 0o600))
+	ok, err = m.ConfigInstalled()
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Once indiepg has written its managed config, it reports installed.
+	require.NoError(t, os.Remove(m.ConfigPath()))
+	_, err = m.EnsureConfig(context.Background(), baseS3Params())
+	require.NoError(t, err)
+	ok, err = m.ConfigInstalled()
+	require.NoError(t, err)
+	require.True(t, ok)
+}

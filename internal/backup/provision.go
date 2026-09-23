@@ -131,6 +131,22 @@ func (m *Manager) StanzaCreate(ctx context.Context, stanza string) error {
 	return m.stanzaCreate(ctx, stanza, m.ConfigPath())
 }
 
+// ConfigInstalled reports whether indiepg's managed pgBackRest config is on
+// disk. The server writes it immediately before enabling WAL archiving and
+// running stanza-create, so its presence means the current repo may already
+// hold archive/backup metadata written with the current cipher settings. A
+// missing file (or one indiepg did not write) reports false.
+func (m *Manager) ConfigInstalled() (bool, error) {
+	data, err := readNoFollow(m.ConfigPath())
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, core.InternalError("backup: read pgBackRest config %q", m.ConfigPath()).Wrap(err)
+	}
+	return HasManagedMarker(string(data)), nil
+}
+
 // readNoFollow reads the config file refusing to traverse a symlink at the
 // final path component (O_NOFOLLOW). A symlink planted at the config path —
 // pointing at, say, /etc/shadow — therefore errors loudly instead of being read

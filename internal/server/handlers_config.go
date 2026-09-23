@@ -263,6 +263,11 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.checkCipherWriteOnce(ctx, prevBackup, cfg.Backup); err != nil {
+		writeError(w, err)
+		return
+	}
+
 	// Refuse to re-point the S3 target while ANY drop-off session may still own
 	// objects in the OLD bucket. A non-'expired' session's dump and metadata live in
 	// the old bucket; swapping s.drops to a new target would orphan that dump and
@@ -382,6 +387,47 @@ func applyConfigUpdate(cfg *config.Config, req updateConfigRequest) {
 		setIf(&cfg.Schedules.TelemetrySample, sc.TelemetrySample)
 		setIf(&cfg.Schedules.Digest, sc.Digest)
 	}
+}
+
+// checkCipherWriteOnce refuses to change the repo cipher (including turning
+// encryption on) once the current repo is initialised. pgBackRest encrypts
+// backup.info/archive.info with the cipher in force at stanza-create, so a new
+// passphrase leaves every backup, archive-push and restore unable to decrypt the
+// repo: WAL piles up until the disk fills and the old passphrase is gone. A new
+// cipher is only safe on a fresh repo, so a change that also moves the repo
+// (endpoint, bucket or prefix) is allowed.
+//
+// "Initialised" is the managed pgbackrest.conf being on disk (the server writes
+// it right before enabling archiving and stanza-create, which also runs on every
+// startup) or any successful backup in history. Both are local, need no network,
+// and err on the side of refusing.
+func (s *Server) checkCipherWriteOnce(ctx context.Context, prev, next config.S3Target) error {
+	if prev.CipherPass == next.CipherPass || backupRepoMoved(prev, next) {
+		return nil
+	}
+	initialised, err := s.backups.ConfigInstalled()
+	if err != nil {
+		return err
+	}
+	if !initialised {
+		if _, lerr := s.store.LatestSuccessfulBackup(ctx); lerr == nil {
+			initialised = true
+		} else if core.CodeOf(lerr) != core.CodeNotFound {
+			return lerr
+		}
+	}
+	if !initialised {
+		return nil
+	}
+	return core.ConflictError("backup encryption settings can't change after the repo is initialised").
+		WithHint("encryption settings can't change after the repo is initialised; start a new repo prefix " +
+			"(and keep the old passphrase to restore existing backups)")
+}
+
+// backupRepoMoved reports whether the repository location (endpoint, bucket or
+// prefix) differs, i.e. the next config points at a different pgBackRest repo.
+func backupRepoMoved(a, b config.S3Target) bool {
+	return a.Endpoint != b.Endpoint || a.Bucket != b.Bucket || a.Prefix != b.Prefix
 }
 
 // s3TargetChanged reports whether the fields that define the S3 transport (shared

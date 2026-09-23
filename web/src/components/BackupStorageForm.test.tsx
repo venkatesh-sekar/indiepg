@@ -91,6 +91,41 @@ describe("BackupStorageForm", () => {
     expect(secret).toHaveAttribute("placeholder", "Leave blank to keep current");
   });
 
+  it("locks the encryption passphrase once set, unless the repo prefix changes", () => {
+    render(
+      <BackupStorageForm
+        initial={config({
+          backup_secret_is_set: true,
+          backup_cipher_is_set: true,
+          config: {
+            ...config().config,
+            backup: { ...config().config.backup, bucket: "existing", prefix: "/indiepg/one" },
+          },
+        })}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const cipher = screen.getByLabelText(/Repository encryption passphrase/i) as HTMLInputElement;
+    expect(cipher).toBeDisabled();
+    expect(cipher).toHaveAttribute("readonly");
+    expect(
+      screen.getByText(/can't change after the repository is initialised/i),
+    ).toBeInTheDocument();
+
+    // Pointing at a new repo prefix is the supported way to use a new passphrase.
+    fireEvent.change(screen.getByLabelText(/Path prefix/i), {
+      target: { value: "/indiepg/two" },
+    });
+    expect(cipher).not.toBeDisabled();
+  });
+
+  it("leaves the encryption passphrase editable when none is set yet", () => {
+    render(<BackupStorageForm initial={config()} onSaved={vi.fn()} />);
+    const cipher = screen.getByLabelText(/Repository encryption passphrase/i);
+    expect(cipher).not.toBeDisabled();
+  });
+
   it("only sends a new secret when one is typed, preserving the stored credential", async () => {
     const update = vi
       .spyOn(api, "updateConfig")
