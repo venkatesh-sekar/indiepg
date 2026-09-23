@@ -470,6 +470,29 @@ func TestDirect_cluster_overwriteDropsEachDB(t *testing.T) {
 	require.Equal(t, []string{"appdb", "analytics"}, eng.dropped)
 }
 
+// TestDirect_cluster_excludedDatabaseUntouched is the P2-3 regression: a database
+// named in ExcludeDatabases must be neither dumped, dropped, nor restored — even
+// with overwrite on — and must not appear in the verified counts.
+func TestDirect_cluster_excludedDatabaseUntouched(t *testing.T) {
+	eng := &fakeEngine{
+		databases: []DatabaseSize{{Name: "appdb"}, {Name: "analytics"}},
+		dumpInfo:  DumpInfo{SizeBytes: 1},
+		rowCounts: map[string]map[string]int64{
+			"src:analytics": {"public.b": 2},
+		},
+	}
+	rec := &fakeRecorder{}
+	o := newOrch(t, eng, nil, nil)
+	job := Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: true, ExcludeDatabases: []string{"analytics"}}
+	require.NoError(t, o.Direct(context.Background(), job, rec))
+	require.Equal(t, []string{"appdb"}, eng.dumps)
+	require.Equal(t, []string{"appdb"}, eng.dropped, "an excluded database must never be dropped")
+	require.Equal(t, []string{"postgres"}, eng.restores)
+	require.Equal(t, []string{"appdb"}, eng.readGrants)
+	require.NotContains(t, rec.srcCounts, "analytics.public.b")
+	require.Equal(t, progressCall{0, 1, 0}, rec.progress[0], "progress total counts only included databases")
+}
+
 func TestDirect_cluster_globalsFail(t *testing.T) {
 	eng := &fakeEngine{
 		databases:  []DatabaseSize{{Name: "appdb"}},

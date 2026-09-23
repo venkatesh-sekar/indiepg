@@ -50,7 +50,9 @@ type singleDBRequest struct {
 type clusterRequest struct {
 	Source    sourceConnRequest `json:"source"`
 	Overwrite bool              `json:"overwrite"`
-	Exclude   []string          `json:"exclude"`
+	// Exclude names source databases to skip entirely (never dumped, dropped, or
+	// restored).
+	Exclude []string `json:"exclude"`
 	// Confirm gates the most destructive operation in the feature: a whole-cluster
 	// overwrite drops EVERY matching local database. Because there is no single
 	// database name to echo, the operator must type the fixed sentinel
@@ -164,6 +166,16 @@ func (s *Server) handleMigrateCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Excluded names refer to EXISTING source databases, so they get the catalog-name
+	// check (mixed case, hyphens, etc. are legitimate), not the create-name one.
+	for _, name := range req.Exclude {
+		if err := core.ValidateCatalogName(name, "excluded database"); err != nil {
+			s.audit(ctx, "migrate_cluster", source.Redacted(), "failure", "invalid excluded database", core.CodeOf(err))
+			writeError(w, err)
+			return
+		}
+	}
+
 	// A whole-cluster overwrite drops every matching local database, so it requires
 	// the operator to type the fixed sentinel; a bare boolean can never authorize
 	// it. (directCluster additionally refuses any non-empty target when Overwrite is
@@ -179,10 +191,10 @@ func (s *Server) handleMigrateCluster(w http.ResponseWriter, r *http.Request) {
 	// The target (this panel's local Postgres) is resolved inside the worker; see
 	// the single-db handler for why.
 	job := migrate.Job{
-		Mode:      migrate.ModeCluster,
-		Source:    source,
-		Overwrite: req.Overwrite,
-		Exclude:   req.Exclude,
+		Mode:             migrate.ModeCluster,
+		Source:           source,
+		Overwrite:        req.Overwrite,
+		ExcludeDatabases: req.Exclude,
 	}
 	id, err := s.startDirectJob(ctx, job)
 	if err != nil {

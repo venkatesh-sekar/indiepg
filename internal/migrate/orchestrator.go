@@ -73,9 +73,12 @@ type Job struct {
 	Target         ConnInfo
 	TargetDatabase string
 	Overwrite      bool
-	// Exclude lists tables to skip in the dump (single-db) — passed through to
-	// DumpOpts.ExcludeTables.
+	// Exclude lists tables to skip in the dump (single-db only) — passed through
+	// to DumpOpts.ExcludeTables.
 	Exclude []string
+	// ExcludeDatabases lists source databases a cluster migration skips entirely:
+	// they are never dumped, dropped, or restored (cluster only).
+	ExcludeDatabases []string
 }
 
 // Orchestrator runs the actual data movement for a migration job. It composes
@@ -226,6 +229,7 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 	if err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	dbs = withoutDatabases(dbs, job.ExcludeDatabases)
 	total := int64(len(dbs))
 	_ = rec.Progress(ctx, 0, total, 0)
 
@@ -727,6 +731,25 @@ func rowMismatchError(diffs []RowCountDiff) error {
 	return core.InternalError("row count verification failed: %d table(s) differ", len(diffs)).
 		WithDetail("mismatches", b.String()).
 		WithHint("the restore did not reproduce the source row counts")
+}
+
+// withoutDatabases returns dbs minus any whose name is in exclude, preserving
+// order. Names match exactly (Postgres database names are case-sensitive).
+func withoutDatabases(dbs []DatabaseSize, exclude []string) []DatabaseSize {
+	if len(exclude) == 0 {
+		return dbs
+	}
+	skip := make(map[string]bool, len(exclude))
+	for _, name := range exclude {
+		skip[name] = true
+	}
+	out := make([]DatabaseSize, 0, len(dbs))
+	for _, db := range dbs {
+		if !skip[db.Name] {
+			out = append(out, db)
+		}
+	}
+	return out
 }
 
 // mergeCounts folds a per-database count map into an aggregate map, prefixing
