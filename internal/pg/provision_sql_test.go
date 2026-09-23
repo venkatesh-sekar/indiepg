@@ -75,7 +75,7 @@ func TestProvisionSQL_RolesAreValidIdentifiers(t *testing.T) {
 func TestHardenPanelRoles_ReappliesProvisionSQL(t *testing.T) {
 	r := exec.NewFakeRunner()
 	m := newManager(r)
-	require.NoError(t, m.HardenPanelRoles(context.Background()))
+	require.NoError(t, m.HardenPanelRoles(context.Background(), nil))
 
 	calls := r.Calls()
 	require.Len(t, calls, 1)
@@ -88,6 +88,40 @@ func TestHardenPanelRoles_ReappliesProvisionSQL(t *testing.T) {
 	for _, stmt := range stmts {
 		require.Contains(t, calls[0].Stdin, stmt)
 	}
+}
+
+// TestHardenPanelRoles_AdoptsMigratedRolesOnPG16 is the PG16+ cluster-migration
+// regression: roles a migration created (as postgres) are granted to the panel
+// admin role WITH ADMIN OPTION, INHERIT FALSE, SET FALSE — exactly what the
+// panel's own CREATE ROLE implicitly grants its creator on PG16+ — in the same
+// transaction as the hardening, skipping superusers and the protected roles.
+func TestHardenPanelRoles_AdoptsMigratedRolesOnPG16(t *testing.T) {
+	r := exec.NewFakeRunner()
+	r.On("SHOW server_version_num", exec.FakeResponse{Stdout: "160004\n"})
+	m := newManager(r)
+	require.NoError(t, m.HardenPanelRoles(context.Background(),
+		[]string{"app", "postgres", AdminRole, ReadOnlyRole, "O'Brien"}))
+
+	calls := r.Calls()
+	require.Len(t, calls, 2)
+	tx := calls[1]
+	require.Contains(t, tx.Args, "--single-transaction")
+	require.Contains(t, tx.Stdin, `SELECT format('GRANT %I TO %I WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;', rolname, 'indiepg_admin') FROM pg_roles WHERE NOT rolsuper AND rolname = ANY (ARRAY['app', 'O''Brien']::text[]) \gexec`)
+	require.Equal(t, 1, strings.Count(tx.Stdin, `\gexec`))
+}
+
+// TestHardenPanelRoles_NoAdoptionBeforePG16: before PG16, CREATEROLE alone lets
+// the panel admin manage any non-superuser role and the panel's own role
+// creation grants no membership, so nothing is granted.
+func TestHardenPanelRoles_NoAdoptionBeforePG16(t *testing.T) {
+	r := exec.NewFakeRunner()
+	r.On("SHOW server_version_num", exec.FakeResponse{Stdout: "150008\n"})
+	m := newManager(r)
+	require.NoError(t, m.HardenPanelRoles(context.Background(), []string{"app"}))
+	calls := r.Calls()
+	require.Len(t, calls, 2)
+	require.NotContains(t, calls[1].Stdin, "ADMIN OPTION")
+	require.NotContains(t, calls[1].Stdin, "'app'")
 }
 
 // TestPanelRoleNames pins the role names the migrate package mirrors (it must

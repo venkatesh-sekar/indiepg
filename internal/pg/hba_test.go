@@ -144,9 +144,41 @@ func TestInjectIdentMap(t *testing.T) {
 	require.Equal(t, core.CodeConflict, core.CodeOf(err))
 }
 
+// parseErrorsRunner is a FakeRunner whose answer to the socket-auth parse-error
+// query is computed from the files currently on disk, the way Postgres re-reads
+// them for pg_hba_file_rules / pg_ident_file_mappings. So the query sees the
+// original files before the write and the updated ones after it.
+type parseErrorsRunner struct {
+	*exec.FakeRunner
+	hbaPath, identPath string
+	errorsFor          func(hba, ident string) string
+}
+
+func (p *parseErrorsRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	res, err := p.FakeRunner.Run(ctx, spec)
+	if strings.Contains(strings.Join(spec.Args, " "), "pg_ident_file_mappings") {
+		hba, _ := os.ReadFile(p.hbaPath)
+		ident, _ := os.ReadFile(p.identPath)
+		res.Stdout = p.errorsFor(string(hba), string(ident))
+	}
+	return res, err
+}
+
+// noParseErrors reports clean files.
+func noParseErrors(string, string) string { return "" }
+
+// managedBlockBreaksParse reports a parse error once the managed hba block is
+// on disk: the write under test is what introduced it.
+func managedBlockBreaksParse(hba, _ string) string {
+	if strings.Contains(hba, "peer map="+identMapName) {
+		return "hba: invalid authentication method \"peer\"\n"
+	}
+	return ""
+}
+
 // socketAuthManager wires a FakeRunner to real temp pg_hba.conf/pg_ident.conf
-// files. verifyOut is what the combined parse-error count query returns.
-func socketAuthManager(t *testing.T, hba, ident, verifyOut string) (*Manager, *exec.FakeRunner, string, string) {
+// files. errorsFor computes the parse-error query's output from their contents.
+func socketAuthManager(t *testing.T, hba, ident string, errorsFor func(hba, ident string) string) (*Manager, *exec.FakeRunner, string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	hbaPath := filepath.Join(dir, "pg_hba.conf")
@@ -157,8 +189,47 @@ func socketAuthManager(t *testing.T, hba, ident, verifyOut string) (*Manager, *e
 	r.On("SHOW hba_file", exec.FakeResponse{Stdout: hbaPath + "\n"})
 	r.On("SHOW ident_file", exec.FakeResponse{Stdout: identPath + "\n"})
 	r.On("pg_reload_conf", exec.FakeResponse{})
-	r.On("pg_ident_file_mappings", exec.FakeResponse{Stdout: verifyOut + "\n"})
-	return newManager(r), r, hbaPath, identPath
+	pr := &parseErrorsRunner{FakeRunner: r, hbaPath: hbaPath, identPath: identPath, errorsFor: errorsFor}
+	return newManager(pr), r, hbaPath, identPath
+}
+
+// TestEnsureSocketAuth_PreexistingBenignParseErrorStillApplies is the P1-2
+// follow-up regression: a parse error already present before the change (here
+// the benign hostssl-without-SSL warning Postgres reports in pg_hba_file_rules)
+// must not roll the migration off trust back, or fail Provision.
+func TestEnsureSocketAuth_PreexistingBenignParseErrorStillApplies(t *testing.T) {
+	hba := legacyTrustBlock + "\nlocal   all   postgres   peer\nhostssl all all 0.0.0.0/0 scram-sha-256\n"
+	benign := func(hba, _ string) string {
+		if strings.Contains(hba, "hostssl") {
+			return "hba: hostssl record cannot match because SSL is disabled\n"
+		}
+		return ""
+	}
+	m, r, hbaPath, _ := socketAuthManager(t, hba, "", benign)
+
+	changed, err := m.EnsureSocketAuth(context.Background())
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, readFile(t, hbaPath), "trust\n", "the legacy trust block is migrated")
+	require.Equal(t, 1, countReloads(r.Calls()))
+}
+
+// TestEnsureSocketAuth_RollsBackWhenChangeAddsParseError: with a benign error
+// already present, an error the write itself introduces still rolls back.
+func TestEnsureSocketAuth_RollsBackWhenChangeAddsParseError(t *testing.T) {
+	hba := legacyTrustBlock + "\nhostssl all all 0.0.0.0/0 scram-sha-256\n"
+	errs := func(hba, ident string) string {
+		out := "hba: hostssl record cannot match because SSL is disabled\n"
+		return out + managedBlockBreaksParse(hba, ident)
+	}
+	m, r, hbaPath, identPath := socketAuthManager(t, hba, "", errs)
+
+	_, err := m.EnsureSocketAuth(context.Background())
+	require.Error(t, err)
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+	require.Equal(t, hba, readFile(t, hbaPath))
+	require.Equal(t, "", readFile(t, identPath))
+	require.Zero(t, countReloads(r.Calls()))
 }
 
 func readFile(t *testing.T, path string) string {
@@ -171,7 +242,7 @@ func readFile(t *testing.T, path string) string {
 func TestEnsureSocketAuth_MigratesBacksUpVerifiesAndReloads(t *testing.T) {
 	hba := legacyTrustBlock + "\nlocal   all   postgres   peer\n"
 	ident := "# MAPNAME SYSTEM-USERNAME PG-USERNAME\n"
-	m, r, hbaPath, identPath := socketAuthManager(t, hba, ident, "0")
+	m, r, hbaPath, identPath := socketAuthManager(t, hba, ident, noParseErrors)
 
 	changed, err := m.EnsureSocketAuth(context.Background())
 	require.NoError(t, err)
@@ -203,7 +274,7 @@ func TestEnsureSocketAuth_MigratesBacksUpVerifiesAndReloads(t *testing.T) {
 func TestEnsureSocketAuth_RollsBackWhenParseVerificationFails(t *testing.T) {
 	hba := legacyTrustBlock + "\nlocal   all   all   peer\n"
 	ident := ""
-	m, r, hbaPath, identPath := socketAuthManager(t, hba, ident, "1")
+	m, r, hbaPath, identPath := socketAuthManager(t, hba, ident, managedBlockBreaksParse)
 
 	changed, err := m.EnsureSocketAuth(context.Background())
 	require.Error(t, err)
@@ -216,7 +287,7 @@ func TestEnsureSocketAuth_RollsBackWhenParseVerificationFails(t *testing.T) {
 func TestEnsureSocketAuth_RollsBackWhenReloadFails(t *testing.T) {
 	hba := "local   all   all   peer\n"
 	ident := ""
-	m, r, hbaPath, identPath := socketAuthManager(t, hba, ident, "0")
+	m, r, hbaPath, identPath := socketAuthManager(t, hba, ident, noParseErrors)
 	r.On("pg_reload_conf", exec.FakeResponse{ExitCode: 2, Err: errors.New("reload failed")})
 
 	_, err := m.EnsureSocketAuth(context.Background())
@@ -227,7 +298,7 @@ func TestEnsureSocketAuth_RollsBackWhenReloadFails(t *testing.T) {
 
 func TestEnsureSocketAuth_MalformedMarkersWriteNothing(t *testing.T) {
 	hba := hbaMarkerBegin + "\nlocal all all peer\n"
-	m, r, hbaPath, identPath := socketAuthManager(t, hba, "", "0")
+	m, r, hbaPath, identPath := socketAuthManager(t, hba, "", noParseErrors)
 	_, err := m.EnsureSocketAuth(context.Background())
 	require.Error(t, err)
 	require.Equal(t, core.CodeConflict, core.CodeOf(err))

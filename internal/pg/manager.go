@@ -348,11 +348,27 @@ func (m *Manager) SystemIdentifier(ctx context.Context) (string, error) {
 // attributes, the read-only session default, the public-schema CREATE
 // revocation, and no admin membership for the read-only role. A cluster
 // migration runs it right after replaying a source's globals so nothing the
-// source carried can widen the panel roles.
-func (m *Manager) HardenPanelRoles(ctx context.Context) error {
+// source carried can widen the panel roles. In the same transaction it grants
+// the migratedRoles (the roles the replay created) to the panel admin role the
+// way the panel's own role creation does on this server version (see
+// adoptMigratedRolesSQL), so guided actions can still manage them on PG16+.
+func (m *Manager) HardenPanelRoles(ctx context.Context, migratedRoles []string) error {
 	stmts, err := provisionSQL()
 	if err != nil {
 		return err
+	}
+	if len(migratedRoles) > 0 {
+		major, err := m.MajorVersion(ctx)
+		if err != nil {
+			return err
+		}
+		adopt, err := adoptMigratedRolesSQL(migratedRoles, major)
+		if err != nil {
+			return err
+		}
+		if adopt != "" {
+			stmts = append(stmts, adopt)
+		}
 	}
 	_, err = m.runPsqlStmtsTx(ctx, defaultConnectDatabase, stmts)
 	return err
