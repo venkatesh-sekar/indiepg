@@ -175,7 +175,7 @@ func onSocketAuthFiles(t *testing.T, r *exec.FakeRunner, hbaFile string) {
 	r.On("SHOW hba_file", exec.FakeResponse{Stdout: hbaFile})
 	r.On("SHOW ident_file", exec.FakeResponse{Stdout: identFile})
 	r.On("pg_reload_conf", exec.FakeResponse{})
-	r.On("pg_ident_file_mappings", exec.FakeResponse{Stdout: "0"})
+	r.On("pg_ident_file_mappings", exec.FakeResponse{})
 }
 
 // countReloads counts pg_reload_conf invocations in the recorded calls.

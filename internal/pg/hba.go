@@ -38,13 +38,44 @@ const (
 	// root-run indiepg service.
 	panelOSUser = "root"
 
-	// socketAuthParseErrorsSQL counts lines PostgreSQL fails to parse in the
-	// on-disk pg_hba.conf and pg_ident.conf. Both views re-read the files, so
-	// this validates an edit before it is loaded. pg_ident_file_mappings exists
-	// from PostgreSQL 15, the oldest supported major.
-	socketAuthParseErrorsSQL = "SELECT (SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL)" +
-		" + (SELECT count(*) FROM pg_ident_file_mappings WHERE error IS NOT NULL)"
+	// socketAuthParseErrorsSQL lists, one per line, the errors PostgreSQL reports
+	// for the on-disk pg_hba.conf and pg_ident.conf. Both views re-read the
+	// files, so this validates an edit before it is loaded. It is run before and
+	// after the write and only errors the write added count (see
+	// newSocketAuthParseErrors). pg_ident_file_mappings exists from PostgreSQL
+	// 15, the oldest supported major.
+	socketAuthParseErrorsSQL = "SELECT 'pg_hba.conf: ' || error FROM pg_hba_file_rules WHERE error IS NOT NULL" +
+		" UNION ALL SELECT 'pg_ident.conf: ' || error FROM pg_ident_file_mappings WHERE error IS NOT NULL"
 )
+
+// newSocketAuthParseErrors returns the parse errors in after (the
+// socketAuthParseErrorsSQL output once the managed blocks are written) that
+// were not already in before (its output for the untouched files). Errors are
+// compared as a multiset of messages, not by line number, because inserting
+// the managed block shifts the line numbers of every pre-existing error. A
+// pre-existing error — even a benign one such as "hostssl record cannot match
+// because SSL is disabled" — is the operator's and never blocks the change;
+// only an error the change introduced does.
+func newSocketAuthParseErrors(before, after string) []string {
+	seen := map[string]int{}
+	for _, line := range strings.Split(before, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			seen[line]++
+		}
+	}
+	var added []string
+	for _, line := range strings.Split(after, "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		if seen[line] > 0 {
+			seen[line]--
+			continue
+		}
+		added = append(added, line)
+	}
+	return added
+}
 
 // hbaManagedBlock is the pg_hba.conf block routing the two panel roles through
 // peer auth with the indiepg ident map, over the local unix socket only.
@@ -194,6 +225,13 @@ func (m *Manager) EnsureSocketAuth(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	// Baseline the errors the files already carry, so only an error this change
+	// introduces rolls it back.
+	parseErrorsBefore, err := m.runPsql(ctx, defaultConnectDatabase, socketAuthParseErrorsSQL)
+	if err != nil {
+		return false, core.InternalError("pg: checking pg_hba.conf/pg_ident.conf before the socket-auth change").Wrap(err)
+	}
+
 	for _, f := range files {
 		if err := writePreserving(f.path+".indiepg.bak", []byte(f.original), f.info); err != nil {
 			return false, core.InternalError("pg: backing up %s before socket-auth change", f.path).Wrap(err)
@@ -221,15 +259,19 @@ func (m *Manager) EnsureSocketAuth(ctx context.Context) (bool, error) {
 		written = append(written, f)
 	}
 
-	parseErrors, err := m.runPsql(ctx, defaultConnectDatabase, socketAuthParseErrorsSQL)
-	if err != nil || strings.TrimSpace(parseErrors) != "0" {
+	parseErrorsAfter, err := m.runPsql(ctx, defaultConnectDatabase, socketAuthParseErrorsSQL)
+	var added []string
+	if err == nil {
+		added = newSocketAuthParseErrors(parseErrorsBefore, parseErrorsAfter)
+	}
+	if err != nil || len(added) > 0 {
 		if rerr := restore(); rerr != nil {
 			return false, rerr
 		}
 		if err != nil {
 			return false, core.InternalError("pg: verifying pg_hba.conf/pg_ident.conf after socket-auth change; restored the previous files").Wrap(err)
 		}
-		return false, core.ConflictError("pg: pg_hba.conf or pg_ident.conf does not parse after the socket-auth change; restored the previous files").
+		return false, core.ConflictError("pg: the socket-auth change introduced a parse error in pg_hba.conf or pg_ident.conf (%s); restored the previous files", added[0]).
 			WithHint("inspect SELECT * FROM pg_hba_file_rules WHERE error IS NOT NULL and SELECT * FROM pg_ident_file_mappings WHERE error IS NOT NULL, repair the invalid lines, and restart the panel")
 	}
 
