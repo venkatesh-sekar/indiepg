@@ -795,6 +795,11 @@ func TestImportFromSession_happyPath(t *testing.T) {
 	require.Equal(t, []string{"appdb"}, eng.readGrants)
 	require.True(t, rec.succeeded)
 	require.Contains(t, rec.phases(), PhaseDownloading)
+	// P2-8: the plaintext dump is deleted from the shared bucket once the import is
+	// verified; the small session document stays so the source panel can still see
+	// "completed" (the expiry sweep removes it later).
+	require.NotContains(t, fs.objects, DumpKey(sess.Code), "a verified import must delete the dump from S3")
+	require.Contains(t, fs.objects, SessionKey(sess.Code))
 }
 
 func TestImportFromSession_noS3(t *testing.T) {
@@ -860,6 +865,8 @@ func TestImportFromSession_rowMismatch(t *testing.T) {
 	reloaded, gerr := svc.GetSession(context.Background(), sess.Code)
 	require.NoError(t, gerr)
 	require.Equal(t, StatusFailed, reloaded.Status)
+	// A failed session is terminal, so its dump is useless: delete it now (P2-8).
+	require.NotContains(t, fs.objects, DumpKey(sess.Code), "a terminally failed import must delete the dump from S3")
 }
 
 func TestImportFromSession_dumpTooLargeRefusedBeforeDownload(t *testing.T) {

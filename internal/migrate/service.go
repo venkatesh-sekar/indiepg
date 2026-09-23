@@ -3,6 +3,8 @@ package migrate
 import (
 	"context"
 	"encoding/json"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -10,8 +12,9 @@ import (
 )
 
 // DefaultTTL is the fallback session lifetime when CreateSession is given a
-// non-positive ttl. Sessions are short-lived by design: the shared S3 prefix is
-// only safe because it expires.
+// non-positive ttl. Sessions are short-lived by design: the dump is deleted as
+// soon as the import is verified or the session fails, and SweepExpiredSessions
+// removes anything left under the shared prefix once it expires.
 const DefaultTTL = 2 * time.Hour
 
 // sessionFile is the object name (under the per-code prefix) of the coordinating
@@ -187,6 +190,90 @@ func (s *Service) CleanupSession(ctx context.Context, code string) error {
 	}
 	s.log.InfoCtx(ctx, "migration session cleaned up", "code", code, "prefix", sessionDir(code))
 	return nil
+}
+
+// DeleteDump deletes a session's dump object (the full plaintext database) but
+// keeps the small session document, so the other panel can still read the
+// session's final status until the expiry sweep removes it. A missing dump is
+// not an error.
+func (s *Service) DeleteDump(ctx context.Context, code string) error {
+	if code == "" {
+		return core.ValidationError("session code is required")
+	}
+	if err := s.os.DeleteObject(ctx, DumpKey(code)); err != nil && core.CodeOf(err) != core.CodeNotFound {
+		return core.InternalError("failed to delete dump for session %s", code).Wrap(err)
+	}
+	return nil
+}
+
+// ObjectLister is the optional listing surface SweepExpiredSessions needs. It
+// returns every key under prefix with its last-modified time. The S3 adapter in
+// internal/backup implements it.
+type ObjectLister interface {
+	ListObjects(ctx context.Context, prefix string) (map[string]time.Time, error)
+}
+
+// SweepExpiredSessions deletes the objects of every session under SessionPrefix
+// whose document says it has expired, plus orphans (a dump or document with no
+// readable session document) whose newest object is older than DefaultTTL. It
+// lists the bucket rather than trusting local records, so it also reclaims
+// leftovers from the other panel or from a crash. It is best-effort: per-session
+// failures are logged and retried on the next sweep; only a listing failure is
+// returned. It returns how many sessions it cleaned up.
+func (s *Service) SweepExpiredSessions(ctx context.Context) (int, error) {
+	lister, ok := s.os.(ObjectLister)
+	if !ok {
+		return 0, core.InternalError("migration session sweep needs an object store that can list keys")
+	}
+	objs, err := lister.ListObjects(ctx, SessionPrefix+"/")
+	if err != nil {
+		return 0, core.InternalError("failed to list migration sessions").Wrap(err)
+	}
+	// Group keys by session code, keeping each session's newest modification time.
+	newest := map[string]time.Time{}
+	for key, mod := range objs {
+		code, _, ok := strings.Cut(strings.TrimPrefix(key, SessionPrefix+"/"), "/")
+		if !ok || code == "" {
+			continue
+		}
+		if cur, seen := newest[code]; !seen || mod.After(cur) {
+			newest[code] = mod
+		}
+	}
+	codes := make([]string, 0, len(newest))
+	for code := range newest {
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+
+	now := s.now().UTC()
+	swept := 0
+	for _, code := range codes {
+		var expired bool
+		data, err := s.os.GetObject(ctx, SessionKey(code))
+		switch {
+		case err == nil:
+			if sess, perr := unmarshalSession(data); perr == nil {
+				expired = sess.IsExpired(now)
+			} else {
+				expired = now.Sub(newest[code]) >= DefaultTTL
+			}
+		case core.CodeOf(err) == core.CodeNotFound:
+			expired = now.Sub(newest[code]) >= DefaultTTL
+		default:
+			s.log.Warn("could not read migration session during sweep; will retry", "code", code, "err", err)
+			continue
+		}
+		if !expired {
+			continue
+		}
+		if err := s.CleanupSession(ctx, code); err != nil {
+			s.log.Warn("could not delete expired migration session; will retry", "code", code, "err", err)
+			continue
+		}
+		swept++
+	}
+	return swept, nil
 }
 
 // marshalSession serializes a session, normalizing timestamps to UTC so the

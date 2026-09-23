@@ -68,6 +68,15 @@ func TestStartBackgroundJobsRegistersScheduledBackups(t *testing.T) {
 	require.True(t, names[incrementalBackupJob], "incremental backup must be scheduled")
 	require.True(t, names[restoreTestJob], "restore verification must be scheduled so backups are proven recoverable without a manual click")
 	require.True(t, names[telemetrySampleJob], "telemetry/alert loop must remain scheduled")
+	require.True(t, names[migrationSessionSweepJob], "expired ssh-less migration dumps must be swept from S3")
+}
+
+// TestSweepExpiredMigrationSessionsNoS3 proves the sweep is a harmless no-op when
+// no S3 target is configured (there can be no sessions).
+func TestSweepExpiredMigrationSessionsNoS3(t *testing.T) {
+	srv, _ := newTestServer(t)
+	require.Nil(t, srv.migrateService())
+	require.NoError(t, srv.sweepExpiredMigrationSessions(context.Background()))
 }
 
 // TestStartBackgroundJobsEmptyRestoreTestScheduleDisables proves an empty

@@ -647,6 +647,10 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 	if err := o.svc.Transition(ctx, sess, StatusCompleted); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
+	// The import is verified, so the full plaintext dump has no further use in the
+	// shared bucket. The session document stays so the source panel still sees
+	// "completed"; the expiry sweep reclaims it (and this dump, if this delete fails).
+	o.deleteSessionDump(ctx, sess.Code)
 	if err := o.succeed(ctx, rec, sess.SourceRowCounts, tgtCounts); err != nil {
 		return o.fail(ctx, rec, err)
 	}
@@ -762,6 +766,10 @@ func (o *Orchestrator) fail(ctx context.Context, rec Recorder, cause error) erro
 // The session's Error is set to the already-redacted cause and a transition to
 // StatusFailed is attempted only when the state machine permits it; transition
 // errors are logged, never masking the original cause.
+//
+// A failed session is terminal, so any dump already uploaded for it can never be
+// imported; it is deleted from the shared bucket best-effort (the expiry sweep
+// is the backstop).
 func (o *Orchestrator) failSession(ctx context.Context, sess *MigrationSession, rec Recorder, cause error) error {
 	if sess != nil && o.svc != nil && CanTransition(sess.Status, StatusFailed) {
 		sess.Error = cause.Error()
@@ -769,7 +777,18 @@ func (o *Orchestrator) failSession(ctx context.Context, sess *MigrationSession, 
 			o.log.Warn("could not transition session to failed", "code", sess.Code, "error", terr)
 		}
 	}
+	if sess != nil && o.svc != nil {
+		o.deleteSessionDump(ctx, sess.Code)
+	}
 	return o.fail(ctx, rec, cause)
+}
+
+// deleteSessionDump deletes a session's dump from the shared bucket, logging
+// (never returning) a failure: the expiry sweep retries it.
+func (o *Orchestrator) deleteSessionDump(ctx context.Context, code string) {
+	if err := o.svc.DeleteDump(ctx, code); err != nil {
+		o.log.Warn("could not delete migration session dump; the expiry sweep will retry", "code", code, "error", err)
+	}
 }
 
 // succeed records completion with verified counts and returns any Recorder error.

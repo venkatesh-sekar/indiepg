@@ -174,6 +174,33 @@ func TestDeleteObjectPurgesAllVersionsOnVersionedBucket(t *testing.T) {
 		"every exact-key version is removed by VersionID; the prefix-sibling is untouched")
 }
 
+// TestListObjectsReturnsKeysWithModTimes pins the listing the migration-session
+// expiry sweep relies on: every key under the prefix with its LastModified.
+func TestListObjectsReturnsKeysWithModTimes(t *testing.T) {
+	var gotPrefix string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		gotPrefix = q.Get("prefix")
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<ListBucketResult><Name>drops</Name><Prefix>`+gotPrefix+`</Prefix><KeyCount>2</KeyCount>`+
+			`<MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>`+
+			`<Contents><Key>pg-migrations/sessions/ABC/dump.bin</Key><LastModified>2026-09-23T10:00:00.000Z</LastModified><ETag>"a"</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Contents>`+
+			`<Contents><Key>pg-migrations/sessions/ABC/session.json</Key><LastModified>2026-09-23T11:00:00.000Z</LastModified><ETag>"b"</ETag><Size>2</Size><StorageClass>STANDARD</StorageClass></Contents>`+
+			`</ListBucketResult>`)
+	}))
+	defer srv.Close()
+
+	s := newStubStore(t, srv.URL)
+	got, err := s.ListObjects(context.Background(), "pg-migrations/sessions/")
+	require.NoError(t, err)
+	require.Equal(t, "pg-migrations/sessions/", gotPrefix)
+	require.Equal(t, map[string]time.Time{
+		"pg-migrations/sessions/ABC/dump.bin":     time.Date(2026, 9, 23, 10, 0, 0, 0, time.UTC),
+		"pg-migrations/sessions/ABC/session.json": time.Date(2026, 9, 23, 11, 0, 0, 0, time.UTC),
+	}, got)
+}
+
 // TestDeleteObjectPlainDeleteOnUnversionedBucket proves the common path is unchanged:
 // a non-versioned bucket uses a single plain delete and never lists or version-deletes
 // (so a minimal PutObject/GetObject/DeleteObject policy without ListBucket still works).
