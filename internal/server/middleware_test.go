@@ -389,3 +389,25 @@ func TestStoreAuditEntry(t *testing.T) {
 	require.Equal(t, auditActor, e.Actor)
 	require.False(t, e.TS.IsZero())
 }
+
+// TestAccessLogSupportsWriteDeadline proves a handler behind accessLog can still
+// reach the underlying connection through http.ResponseController. Without
+// statusRecorder.Unwrap, SetWriteDeadline fails with "feature not supported" and
+// extendForLongOperation silently leaves the 120s WriteTimeout in place, cutting
+// a long restore or apt install off mid-request.
+func TestAccessLogSupportsWriteDeadline(t *testing.T) {
+	s := &Server{log: core.Discard()}
+	var deadlineErr error
+	h := s.accessLog(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deadlineErr = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	require.NoError(t, deadlineErr)
+}

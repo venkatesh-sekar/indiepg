@@ -105,6 +105,9 @@ type installExtensionRequest struct {
 // Confirm comes back as a typed safety error the SPA renders as a confirm dialog.
 func (s *Server) handleInstallExtension(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// A tier 2/3 install runs apt and may restart Postgres, which can outlast the
+	// server's WriteTimeout; a cut-off response invites a retry (a second restart).
+	s.extendForLongOperation(w)
 
 	var req installExtensionRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {

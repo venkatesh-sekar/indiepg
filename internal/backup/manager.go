@@ -47,6 +47,14 @@ type Manager struct {
 	// (CodeConflict) with no failure row, never a false alarm.
 	backupMu sync.Mutex
 
+	// restoreMu is the process-local single-flight guard for the restore paths
+	// (the destructive Restore and the deep restore-test). A retried request (for
+	// example after a client timeout) must get a clean conflict, never a second
+	// overwrite of the live cluster or a second scratch restore. Held via TryLock.
+	// Lock order when both are held: restoreMu, then backupMu (both TryLock, so an
+	// overlap is refused rather than blocking).
+	restoreMu sync.Mutex
+
 	// outcomeMu guards lastOutcome, the most recent backup result observed this
 	// process. The immediate backup-failed alert is normally derived from the
 	// newest backup_history row, but recordBackup is best-effort — if a failed
@@ -208,7 +216,12 @@ func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
 			WithHint("backups run one at a time; the in-progress backup will finish on its own")
 	}
 	defer m.backupMu.Unlock()
+	return m.backupLocked(ctx, stanza, t)
+}
 
+// backupLocked is Backup's body. The caller must hold backupMu (Backup, or a
+// Restore taking its pre-restore safety backup under the guard it already holds).
+func (m *Manager) backupLocked(ctx context.Context, stanza string, t Type) (core.Result, error) {
 	// Single-writer ownership: claim (or verify mine), then heartbeat. A foreign
 	// non-stale owner returns *core.OwnershipError and stops us cold.
 	if err := m.acquireForWrite(ctx); err != nil {
@@ -432,6 +445,20 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 		return core.Result{}, serr
 	}
 
+	// Single-flight: one restore at a time, and never alongside a backup. Holding
+	// the backup guard for the whole restore also keeps a scheduled or manual
+	// backup from starting between the safety backup and the cluster stop, where
+	// it would fail and raise a false backup-failed alert.
+	if !m.restoreMu.TryLock() {
+		return core.Result{}, errRestoreRunning()
+	}
+	defer m.restoreMu.Unlock()
+	if !m.backupMu.TryLock() {
+		return core.Result{}, core.ConflictError("a backup is running; refusing to start a restore now").
+			WithHint("wait for the running backup to finish, then retry the restore; the live cluster was not touched")
+	}
+	defer m.backupMu.Unlock()
+
 	// Verify we own (or the repo is unclaimed by) the repo we restore from.
 	if err := m.verifyForRead(ctx); err != nil {
 		return core.Result{}, err
@@ -525,6 +552,13 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 		result = result.WithData("pitr", true)
 	}
 	return result, nil
+}
+
+// errRestoreRunning is the single-flight conflict returned when a restore or
+// deep restore-test is already in flight.
+func errRestoreRunning() error {
+	return core.ConflictError("a restore is already running; refusing to start another").
+		WithHint("wait for the running restore or deep restore test to finish, and check its result on the backups page before retrying")
 }
 
 // selectRestoreSet enumerates the available backup sets and returns the label
@@ -779,10 +813,11 @@ func (m *Manager) acquireForWrite(ctx context.Context) error {
 // the operator's recovery point) or, on failure, a HARD-STOP *core.SafetyError
 // carrying recovery instructions — the caller must not proceed with the restore.
 //
-// It reuses Backup, so the safety snapshot is recorded in backup_history and
-// goes through the same single-writer ownership discipline.
+// It reuses Backup's body, so the safety snapshot is recorded in backup_history
+// and goes through the same single-writer ownership discipline. The caller
+// (Restore) already holds backupMu.
 func (m *Manager) takeSafetyBackup(ctx context.Context) (string, error) {
-	res, err := m.Backup(ctx, TypeFull)
+	res, err := m.backupLocked(ctx, m.config().Stanza, TypeFull)
 	if err != nil {
 		m.log.Error("safety backup before restore failed; refusing to overwrite the live cluster", "error", err)
 		return "", core.NewSafetyError(

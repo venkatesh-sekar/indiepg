@@ -215,6 +215,7 @@ type preflightResponse struct {
 // preflight outcome for the start guard.
 func (s *Server) handleMajorPreflight(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	s.extendForLongOperation(w) // installs the target packages via apt
 
 	var req majorPreflightRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
