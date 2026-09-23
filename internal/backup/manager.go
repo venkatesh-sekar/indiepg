@@ -199,6 +199,16 @@ func (m *Manager) Info(ctx context.Context) ([]BackupInfo, error) {
 // runs pgBackRest. A pgBackRest failure is recorded as a failed history row and
 // returned as the underlying exec error.
 func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
+	return m.BackupPrepared(ctx, t, nil)
+}
+
+// BackupPrepared is Backup with a prepare step (the caller's pgBackRest config
+// self-heal, which runs stanza-create) run while holding the single-flight
+// guard, before ownership and pgBackRest. Running prepare outside the guard let
+// a second trigger's stanza-create collide with a running backup's stanza lock
+// and fail with a confusing error instead of the clean overlap conflict. A nil
+// prepare is skipped; a prepare error is returned as-is and nothing is recorded.
+func (m *Manager) BackupPrepared(ctx context.Context, t Type, prepare func(context.Context) error) (core.Result, error) {
 	stanza := m.config().Stanza
 	if err := validateStanza(stanza); err != nil {
 		return core.Result{}, err
@@ -216,6 +226,11 @@ func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
 			WithHint("backups run one at a time; the in-progress backup will finish on its own")
 	}
 	defer m.backupMu.Unlock()
+	if prepare != nil {
+		if err := prepare(ctx); err != nil {
+			return core.Result{}, err
+		}
+	}
 	return m.backupLocked(ctx, stanza, t)
 }
 
@@ -258,6 +273,13 @@ func (m *Manager) backupLocked(ctx context.Context, stanza string, t Type) (core
 // The single-flight guard is acquired here and released by the goroutine, so it
 // spans the entire run exactly as the synchronous Backup's defer does.
 func (m *Manager) StartBackup(ctx context.Context, t Type) (int64, error) {
+	return m.StartBackupPrepared(ctx, t, nil)
+}
+
+// StartBackupPrepared is StartBackup with a prepare step run synchronously under
+// the single-flight guard, before the ownership claim and the "running" row (see
+// BackupPrepared). A prepare error is returned inline and writes no row.
+func (m *Manager) StartBackupPrepared(ctx context.Context, t Type, prepare func(context.Context) error) (int64, error) {
 	stanza := m.config().Stanza
 	if err := validateStanza(stanza); err != nil {
 		return 0, err
@@ -285,6 +307,12 @@ func (m *Manager) StartBackup(ctx context.Context, t Type) (int64, error) {
 			m.backupMu.Unlock()
 		}
 	}()
+
+	if prepare != nil {
+		if err := prepare(ctx); err != nil {
+			return 0, err
+		}
+	}
 
 	// Claim ownership synchronously so a foreign-owner HARD STOP surfaces inline
 	// (no "running" row), mirroring Backup.

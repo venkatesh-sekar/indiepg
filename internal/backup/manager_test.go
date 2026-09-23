@@ -381,6 +381,69 @@ func TestManagerStartBackup_ConcurrentReturnsConflictNoRow(t *testing.T) {
 	require.Empty(t, recs)
 }
 
+// TestManagerBackupPrepared_ConcurrentTriggerIsConflictNotPrepareFailure proves
+// the config self-heal (stanza-create, which collides with a running backup's
+// lock) runs under the single-flight guard: a second trigger while a backup is
+// in flight gets the clean conflict and never runs prepare (P2-5).
+func TestManagerBackupPrepared_ConcurrentTriggerIsConflictNotPrepareFailure(t *testing.T) {
+	ctx := context.Background()
+	fake := exec.NewFakeRunner()
+	fake.On("backup", exec.FakeResponse{Stdout: "completed"})
+	fake.On("info", exec.FakeResponse{Stdout: sampleInfoJSON})
+	gate := newGateRunner(fake)
+	st := newTestStore(t)
+	m := New(Options{Runner: gate, Store: st, Config: testConfig(), Logger: core.Discard()})
+
+	var prepared int
+	prepare := func(context.Context) error {
+		prepared++
+		return nil
+	}
+	id, err := m.StartBackupPrepared(ctx, TypeFull, prepare)
+	require.NoError(t, err)
+	require.NotZero(t, id)
+	<-gate.started
+	require.Equal(t, 1, prepared)
+
+	lockClash := func(context.Context) error {
+		return core.ExecError("backup: stanza-create for %q failed", "main")
+	}
+	_, err = m.StartBackupPrepared(ctx, TypeIncr, lockClash)
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+	_, err = m.BackupPrepared(ctx, TypeIncr, lockClash)
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+
+	close(gate.release)
+	require.Eventually(t, func() bool {
+		recs, _ := st.ListBackups(ctx, 10)
+		return len(recs) == 1 && recs[0].Result == "success"
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// TestManagerBackupPrepared_PrepareFailureStopsBeforeBackup proves a failed
+// prepare is returned as-is, pgBackRest backup never runs, no row is written, and
+// the guard is released.
+func TestManagerBackupPrepared_PrepareFailureStopsBeforeBackup(t *testing.T) {
+	ctx := context.Background()
+	runner := exec.NewFakeRunner()
+	runner.On("backup", exec.FakeResponse{Stdout: "completed"})
+	runner.On("info", exec.FakeResponse{Stdout: sampleInfoJSON})
+	st := newTestStore(t)
+	m := New(Options{Runner: runner, Store: st, Config: testConfig(), Logger: core.Discard()})
+
+	boom := func(context.Context) error { return core.ExecError("configure failed") }
+	_, err := m.StartBackupPrepared(ctx, TypeFull, boom)
+	require.Equal(t, core.CodeExec, core.CodeOf(err))
+	_, err = m.BackupPrepared(ctx, TypeFull, boom)
+	require.Equal(t, core.CodeExec, core.CodeOf(err))
+	require.Zero(t, runner.CallCount())
+	recs, _ := st.ListBackups(ctx, 10)
+	require.Empty(t, recs)
+
+	_, err = m.BackupPrepared(ctx, TypeFull, nil)
+	require.NoError(t, err, "the guard must be released after a prepare failure")
+}
+
 // TestManagerStartBackup_ForeignOwnerHardStopNoRow proves a foreign-owned repo is
 // a HARD STOP surfaced inline (no row, pgBackRest never invoked), mirroring
 // Backup — the ownership claim runs synchronously before any row is inserted.

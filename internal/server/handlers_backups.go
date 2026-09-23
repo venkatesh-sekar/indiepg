@@ -135,20 +135,26 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 	// that started before Postgres was reachable never wrote it. Provision it now
 	// from the persisted config so the operator gets a clear, actionable error
 	// here instead of pgBackRest's cryptic "requires option: pg1-path".
+	//
+	// The self-heal runs under the backup single-flight guard (stanza-create
+	// collides with a running backup's lock), so an overlap is a clean conflict.
 	cfg, err := config.Load(ctx, s.store)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if _, err := s.ensureBackupConfigured(ctx, cfg); err != nil {
-		s.audit(ctx, "run_backup", req.Type, "failure", "configure pgBackRest before backup failed", core.CodeOf(err))
-		writeError(w, err)
-		return
-	}
-
-	id, err := s.backups.StartBackup(ctx, t)
+	configureFailed := false
+	id, err := s.backups.StartBackupPrepared(ctx, t, func(ctx context.Context) error {
+		_, cerr := s.ensureBackupConfigured(ctx, cfg)
+		configureFailed = cerr != nil
+		return cerr
+	})
 	if err != nil {
-		s.audit(ctx, "run_backup", req.Type, "failure", "backup failed to start", core.CodeOf(err))
+		msg := "backup failed to start"
+		if configureFailed {
+			msg = "configure pgBackRest before backup failed"
+		}
+		s.audit(ctx, "run_backup", req.Type, "failure", msg, core.CodeOf(err))
 		writeError(w, err)
 		return
 	}

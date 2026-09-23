@@ -705,13 +705,11 @@ func (s *Server) upgradeBackup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.ensureBackupConfigured(ctx, cfg); err != nil {
-		return err
-	}
-	if _, err := s.backups.Backup(ctx, backup.TypeFull); err != nil {
-		return err
-	}
-	return nil
+	_, err = s.backups.BackupPrepared(ctx, backup.TypeFull, func(ctx context.Context) error {
+		_, cerr := s.ensureBackupConfigured(ctx, cfg)
+		return cerr
+	})
+	return err
 }
 
 const upgradeJobTimeout = 24 * time.Hour
