@@ -2,12 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/alert"
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/config"
-	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/scheduler"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
@@ -125,7 +125,7 @@ func (s *Server) registerBackupJob(name, spec string, t backup.Type) {
 // It self-heals the pgBackRest config first (a panel that started before Postgres
 // was reachable, or before a backup target was saved, may never have written it),
 // then runs the backup. An overlap with another in-flight backup returns
-// CodeConflict from the Manager's single-flight guard; that is a benign skip, not
+// backup.ErrBackupBusy from the Manager's single-flight guard; that is a benign skip, not
 // a failure, so it is logged and swallowed — returning it would make the scheduler
 // log a spurious error and must never be mistaken for a backup failure.
 func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
@@ -140,7 +140,10 @@ func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
 			return cerr
 		})
 		if err != nil {
-			if core.CodeOf(err) == core.CodeConflict {
+			// Only a held single-flight guard is a benign skip. Any other conflict
+			// (e.g. a hand-edited pgbackrest.conf the self-heal refuses to
+			// overwrite) is a real failure and must surface as a job error.
+			if errors.Is(err, backup.ErrBackupBusy) {
 				s.log.Info("scheduled backup skipped; another backup is already running", "type", string(t))
 				return nil
 			}

@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -13,6 +14,12 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/identity"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
+
+// ErrBackupBusy is wrapped by the CodeConflict returned when the backup
+// single-flight guard is already held (a backup or restore is running). Callers
+// use errors.Is to tell that benign overlap apart from any other conflict, such
+// as a hand-edited pgbackrest.conf, which is a real failure.
+var ErrBackupBusy = errors.New("backup single-flight guard is held")
 
 // Manager orchestrates pgBackRest operations with single-writer ownership
 // enforcement and store-backed history.
@@ -223,7 +230,7 @@ func (m *Manager) BackupPrepared(ctx context.Context, t Type, prepare func(conte
 	// lock, be recorded as a "fail" row, and raise a false backup-failed alert.
 	if !m.backupMu.TryLock() {
 		return core.Result{}, core.ConflictError("a backup is already running; skipping this %s backup", t).
-			WithHint("backups run one at a time; the in-progress backup will finish on its own")
+			WithHint("backups run one at a time; the in-progress backup will finish on its own").Wrap(ErrBackupBusy)
 	}
 	defer m.backupMu.Unlock()
 	if prepare != nil {
@@ -244,7 +251,7 @@ func (m *Manager) BackupPrepared(ctx context.Context, t Type, prepare func(conte
 func (m *Manager) WithBackupGuard(ctx context.Context, fn func(context.Context) error) error {
 	if !m.backupMu.TryLock() {
 		return core.ConflictError("a backup or restore is running; refusing to touch the backup repo now").
-			WithHint("wait for the running backup or restore to finish, then retry")
+			WithHint("wait for the running backup or restore to finish, then retry").Wrap(ErrBackupBusy)
 	}
 	defer m.backupMu.Unlock()
 	return fn(ctx)
@@ -312,7 +319,7 @@ func (m *Manager) StartBackupPrepared(ctx context.Context, t Type, prepare func(
 	// backup-failed alert.
 	if !m.backupMu.TryLock() {
 		return 0, core.ConflictError("a backup is already running; skipping this %s backup", t).
-			WithHint("backups run one at a time; the in-progress backup will finish on its own")
+			WithHint("backups run one at a time; the in-progress backup will finish on its own").Wrap(ErrBackupBusy)
 	}
 
 	// The lock is now held. Every early-return path below must release it; on the
@@ -501,7 +508,7 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 	defer m.restoreMu.Unlock()
 	if !m.backupMu.TryLock() {
 		return core.Result{}, core.ConflictError("a backup is running; refusing to start a restore now").
-			WithHint("wait for the running backup to finish, then retry the restore; the live cluster was not touched")
+			WithHint("wait for the running backup to finish, then retry the restore; the live cluster was not touched").Wrap(ErrBackupBusy)
 	}
 	defer m.backupMu.Unlock()
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -798,7 +799,7 @@ func (s *Server) upgradeBackupStanza(ctx context.Context, stanza string, params 
 	deadline := time.Now().Add(upgradeStanzaGuardWait)
 	for {
 		err = s.backups.WithBackupGuard(ctx, run)
-		if core.CodeOf(err) != core.CodeConflict || !time.Now().Before(deadline) {
+		if !errors.Is(err, backup.ErrBackupBusy) || !time.Now().Before(deadline) {
 			break
 		}
 		select {
