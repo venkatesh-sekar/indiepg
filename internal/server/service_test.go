@@ -18,6 +18,15 @@ func TestRenderSystemdUnit(t *testing.T) {
 	require.NotContains(t, unit, "User=", "runs as root (manages Postgres + socket)")
 }
 
+func TestBindExposureNote(t *testing.T) {
+	for _, addr := range []string{":8443", "0.0.0.0:8443", "[::]:8443"} {
+		require.Contains(t, bindExposureNote(addr), "ALL interfaces", addr)
+	}
+	for _, addr := range []string{"127.0.0.1:8443", "100.64.0.1:443", "db.internal:8443"} {
+		require.Contains(t, bindExposureNote(addr), "PRIVATE", addr)
+	}
+}
+
 func TestPanelURL(t *testing.T) {
 	cases := map[string]string{
 		"127.0.0.1:8443":  "http://127.0.0.1:8443",  // loopback as-is

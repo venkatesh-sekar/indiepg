@@ -127,6 +127,8 @@ func TestPrivateBindRule(t *testing.T) {
 		{"100.64.0.1:8443", true}, // Tailscale CGNAT
 		{"db.internal:8443", true},
 		{"0.0.0.0:8443", false},
+		{":8443", false},     // empty host listens on every interface
+		{"[::]:8443", false}, // IPv6 wildcard
 		{"8.8.8.8:8443", false},
 	}
 	for _, tc := range tests {
@@ -145,11 +147,13 @@ func TestPrivateBindRule(t *testing.T) {
 }
 
 func TestForcePublicBindOverride(t *testing.T) {
-	cfg := Default()
-	cfg.BindAddr = "0.0.0.0:8443"
-	require.Error(t, cfg.Validate())
-	cfg.ForcePublicBind = true
-	require.NoError(t, cfg.Validate())
+	for _, addr := range []string{"0.0.0.0:8443", ":8443"} {
+		cfg := Default()
+		cfg.BindAddr = addr
+		require.Error(t, cfg.Validate(), addr)
+		cfg.ForcePublicBind = true
+		require.NoError(t, cfg.Validate(), addr)
+	}
 }
 
 func TestEnvOverride(t *testing.T) {

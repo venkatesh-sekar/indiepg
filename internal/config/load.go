@@ -246,10 +246,14 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// isPrivateBind reports whether host is a loopback, unspecified-but-local, or
-// RFC1918/CGNAT/private address suitable for private-by-default binding.
+// isPrivateBind reports whether host is a loopback or RFC1918/CGNAT/private
+// address suitable for private-by-default binding. An empty host (":8443")
+// listens on every interface, exactly like 0.0.0.0, so it is NOT private.
 func isPrivateBind(host string) bool {
-	if host == "" || host == "localhost" {
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
 		return true
 	}
 	ip := net.ParseIP(host)

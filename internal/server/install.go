@@ -314,9 +314,21 @@ func announceInstallSummary(bindAddr, generatedPassword string, pw pwOutcome, se
 	}
 	out.WriteString("  Reset it later  sudo indiepg reset-password\n")
 	out.WriteString("\n")
-	out.WriteString("  The panel binds a PRIVATE address — reach it over localhost,\n")
-	out.WriteString("  Tailscale, or your private network.\n")
+	out.WriteString(bindExposureNote(bindAddr))
 	out.WriteString(banner + "\n\n")
+}
+
+// bindExposureNote describes who can reach the panel. A wildcard/empty host is
+// only accepted with force_public_bind and listens on every interface, so the
+// summary must say so rather than implying a private bind.
+func bindExposureNote(bindAddr string) string {
+	host, _, err := net.SplitHostPort(bindAddr)
+	if err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		return "  WARNING: the panel listens on ALL interfaces (force_public_bind),\n" +
+			"  including any public IP. Firewall it or bind a private address.\n"
+	}
+	return "  The panel binds a PRIVATE address — reach it over localhost,\n" +
+		"  Tailscale, or your private network.\n"
 }
 
 // panelURL renders a clickable http URL from a bind address, normalizing a
