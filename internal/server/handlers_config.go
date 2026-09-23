@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/config"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
@@ -263,7 +264,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.checkCipherWriteOnce(ctx, prevBackup, cfg.Backup); err != nil {
+	if err := s.checkCipherWriteOnce(ctx, cfg.Stanza, prevBackup, cfg.Backup); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -407,14 +408,18 @@ func applyConfigUpdate(cfg *config.Config, req updateConfigRequest) {
 // passphrase leaves every backup, archive-push and restore unable to decrypt the
 // repo: WAL piles up until the disk fills and the old passphrase is gone. A new
 // cipher is only safe on a fresh repo, so a change that also moves the repo
-// (endpoint, bucket or prefix) is allowed.
+// (endpoint, bucket or prefix) is allowed only when the new location is fresh
+// (see checkMovedRepoCipher).
 //
 // "Initialised" is the managed pgbackrest.conf being on disk (the server writes
 // it right before enabling archiving and stanza-create, which also runs on every
 // startup) or any successful backup in history. Both are local, need no network,
 // and err on the side of refusing.
-func (s *Server) checkCipherWriteOnce(ctx context.Context, prev, next config.S3Target) error {
-	if prev.CipherPass == next.CipherPass || backupRepoMoved(prev, next) {
+func (s *Server) checkCipherWriteOnce(ctx context.Context, stanza string, prev, next config.S3Target) error {
+	if backupRepoMoved(prev, next) {
+		return s.checkMovedRepoCipher(ctx, stanza, next, prev.CipherPass != "" || next.CipherPass != "")
+	}
+	if prev.CipherPass == next.CipherPass {
 		return nil
 	}
 	initialised, err := s.backups.ConfigInstalled()
@@ -434,6 +439,44 @@ func (s *Server) checkCipherWriteOnce(ctx context.Context, prev, next config.S3T
 	return core.ConflictError("backup encryption settings can't change after the repo is initialised").
 		WithHint("encryption settings can't change after the repo is initialised; start a new repo prefix " +
 			"(and keep the old passphrase to restore existing backups)")
+}
+
+// checkMovedRepoCipher guards a move of the backup repo when encryption is
+// involved on either side. The stored passphrase is applied to whatever repo
+// the new location names, so the move is only safe when that location holds no
+// stanza yet: a previously used prefix is encrypted with the passphrase it was
+// created with, and the local repo (which startup initialises while no S3
+// target is set) is unencrypted. The panel cannot tell which cipher an existing
+// repo uses, so any existing stanza is refused, and a failed check (network,
+// permissions) is refused too: fail closed.
+func (s *Server) checkMovedRepoCipher(ctx context.Context, stanza string, next config.S3Target, encrypted bool) error {
+	if !encrypted {
+		return nil
+	}
+	held, err := s.backups.RepoHoldsStanza(ctx, backup.ConfigParams{
+		Stanza:        stanza,
+		Endpoint:      next.Endpoint,
+		Region:        next.Region,
+		Bucket:        next.Bucket,
+		Prefix:        next.Prefix,
+		AccessKey:     next.AccessKey,
+		SecretKey:     next.SecretKey,
+		UseSSL:        next.UseSSL,
+		URIStyle:      next.URIStyle,
+		LocalRepoPath: s.backups.LocalRepoPath(),
+	})
+	if err != nil {
+		return core.ConflictError("could not check whether the new backup location already holds a repo, so the encryption passphrase was not applied to it").
+			WithHint("check the S3 endpoint, bucket and credentials (or local repo permissions) and retry; " +
+				"encryption settings can't change after a repo is initialised, so only a new repo prefix is accepted").
+			Wrap(err)
+	}
+	if held {
+		return core.ConflictError("the new backup location already holds a pgBackRest repo whose encryption can't be changed").
+			WithHint("encryption settings can't change after the repo is initialised; start a new repo prefix that has never held " +
+				"backups (and keep each old passphrase to restore that repo's backups)")
+	}
+	return nil
 }
 
 // backupRepoMoved reports whether the repository location (endpoint, bucket or

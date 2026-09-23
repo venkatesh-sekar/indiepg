@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,21 +20,47 @@ import (
 )
 
 // cipherTestServer builds a test server with an S3 target (and optional cipher)
-// already saved, whose backup Manager keeps its managed pgbackrest.conf in a
-// temp dir.
+// already saved, whose backup Manager keeps its managed pgbackrest.conf and its
+// local repo in temp dirs. The S3 endpoint is a stub that answers HEAD with 404
+// (an empty bucket) unless reconfigured via s3Stub.
 func cipherTestServer(t *testing.T, storedCipher string) (*Server, string) {
 	t.Helper()
 	srv, st := newTestServer(t)
 	cfg := config.Default()
-	cfg.Backup.Endpoint = "s3.example.com"
+	cfg.Backup.Endpoint = s3Stub(t, http.StatusNotFound)
+	cfg.Backup.Region = "us-east-1"
+	cfg.Backup.URIStyle = "path"
+	cfg.Backup.UseSSL = false
 	cfg.Backup.Bucket = "bkt"
 	cfg.Backup.Prefix = "/indiepg/one"
 	cfg.Backup.AccessKey = "AK"
 	cfg.Backup.SecretKey = "SK"
 	cfg.Backup.CipherPass = storedCipher
 	require.NoError(t, config.Save(context.Background(), st, cfg))
-	srv.backups = backup.New(backup.Options{Store: st, Config: cfg, Logger: core.Discard(), ConfDir: t.TempDir()})
+	srv.backups = backup.New(backup.Options{
+		Store: st, Config: cfg, Logger: core.Discard(), ConfDir: t.TempDir(), LocalRepoPath: t.TempDir(),
+	})
 	return srv, login(t, srv, testPassword)
+}
+
+// s3Stub serves a path-style S3 endpoint answering 200 for the listed object
+// paths (e.g. "bkt/indiepg/two/archive/main/archive.info") and status for
+// everything else. It returns the endpoint host:port.
+func s3Stub(t *testing.T, status int, present ...string) string {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, p := range present {
+			if r.URL.Path == "/"+p {
+				w.Header().Set("ETag", `"abc"`)
+				w.Header().Set("Last-Modified", "Wed, 23 Sep 2026 10:00:00 GMT")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(ts.Close)
+	return strings.TrimPrefix(ts.URL, "http://")
 }
 
 // markRepoInitialised puts indiepg's managed pgBackRest config on disk, which
@@ -113,6 +140,65 @@ func TestUpdateConfigAllowsCipherChangeWithNewRepoPrefix(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "new-pass", saved.Backup.CipherPass)
 	require.Equal(t, "/indiepg/two", saved.Backup.Prefix)
+}
+
+// Moving back to a prefix that already holds a stanza (encrypted with the OLD
+// passphrase) with a new passphrase would leave that repo undecryptable.
+func TestUpdateConfigRejectsCipherChangeOnPreviouslyUsedPrefix(t *testing.T) {
+	srv, token := cipherTestServer(t, "old-pass")
+	markRepoInitialised(t, srv)
+	endpoint := s3Stub(t, http.StatusNotFound, "bkt/indiepg/two/archive/main/archive.info")
+	cfg, err := config.Load(context.Background(), srv.store)
+	require.NoError(t, err)
+	cfg.Backup.Endpoint = endpoint
+	require.NoError(t, config.Save(context.Background(), srv.store, cfg))
+
+	requireCipherLocked(t, srv, putCipher(t, srv, token,
+		map[string]any{"prefix": "/indiepg/two", "cipher_pass": "new-pass"}), "old-pass")
+	saved, err := config.Load(context.Background(), srv.store)
+	require.NoError(t, err)
+	require.Equal(t, "/indiepg/one", saved.Backup.Prefix, "a rejected move must not persist")
+}
+
+// Clearing S3 points backups back at the local repo, which startup created
+// unencrypted: applying the stored passphrase to it would break it.
+func TestUpdateConfigRejectsStoredCipherOnExistingLocalRepo(t *testing.T) {
+	srv, token := cipherTestServer(t, "old-pass")
+	markRepoInitialised(t, srv)
+	dir := filepath.Join(srv.backups.LocalRepoPath(), "archive", "main")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "archive.info"), []byte("[backrest]\n"), 0o600))
+
+	requireCipherLocked(t, srv, putCipher(t, srv, token,
+		map[string]any{"endpoint": "", "bucket": ""}), "old-pass")
+	saved, err := config.Load(context.Background(), srv.store)
+	require.NoError(t, err)
+	require.Equal(t, "bkt", saved.Backup.Bucket, "a rejected move must not persist")
+}
+
+// If the target cannot be checked (denied, unreachable), fail closed.
+func TestUpdateConfigCipherMoveFailsClosedWhenRepoCheckFails(t *testing.T) {
+	srv, token := cipherTestServer(t, "old-pass")
+	cfg, err := config.Load(context.Background(), srv.store)
+	require.NoError(t, err)
+	cfg.Backup.Endpoint = s3Stub(t, http.StatusForbidden)
+	require.NoError(t, config.Save(context.Background(), srv.store, cfg))
+
+	rec := putCipher(t, srv, token, map[string]any{"prefix": "/indiepg/two", "cipher_pass": "new-pass"})
+	requireCipherLocked(t, srv, rec, "old-pass")
+	require.Contains(t, rec.Body.String(), "could not check")
+}
+
+// A move with no encryption on either side needs no check and stays allowed.
+func TestUpdateConfigUnencryptedMoveSkipsRepoCheck(t *testing.T) {
+	srv, token := cipherTestServer(t, "")
+	cfg, err := config.Load(context.Background(), srv.store)
+	require.NoError(t, err)
+	cfg.Backup.Endpoint = s3Stub(t, http.StatusForbidden)
+	require.NoError(t, config.Save(context.Background(), srv.store, cfg))
+
+	rec := putCipher(t, srv, token, map[string]any{"prefix": "/indiepg/two"})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 }
 
 // A settings save while a backup (or restore) holds the backup guard must not

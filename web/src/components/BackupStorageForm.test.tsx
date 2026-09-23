@@ -112,6 +112,8 @@ describe("BackupStorageForm", () => {
     expect(
       screen.getByText(/can't change after the repository is initialised/i),
     ).toBeInTheDocument();
+    // The server refuses a prefix that already holds a repo, so say so up front.
+    expect(screen.getByText(/one that has never held backups/i)).toBeInTheDocument();
 
     // Pointing at a new repo prefix is the supported way to use a new passphrase.
     fireEvent.change(screen.getByLabelText(/Path prefix/i), {

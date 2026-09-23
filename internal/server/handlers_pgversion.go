@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -615,7 +616,9 @@ func (s *Server) runMajorUpgrade(fromMajor, toMajor int) {
 	if steps, berr := s.upgradeBackupStanza(ctx, cfg.Stanza, func(ctx context.Context) (backup.ConfigParams, error) {
 		return s.backupConfigParams(ctx, cfg)
 	}); berr != nil {
-		s.failUpgradeOp(berr)
+		s.failUpgradeOp(core.InternalError(
+			"the backup repo could not be moved to PostgreSQL %d; fix the cause below and retry "+
+				"`pgbackrest --stanza=%s stanza-upgrade`, or roll the upgrade back", toMajor, cfg.Stanza).Wrap(berr))
 		return
 	} else {
 		s.appendUpgradeLog(steps...)
@@ -702,7 +705,45 @@ func (s *Server) runRollback(fromMajor, toMajor int, oldPort string) {
 		s.failUpgradeOp(core.InternalError("old cluster was restored but rollback state could not be cleared; retry rollback").Wrap(err))
 		return
 	}
+
+	cfg, err := config.Load(ctx, s.store)
+	if err != nil {
+		s.failUpgradeOp(rollbackBackupError(fromMajor, config.DefaultStanza, err))
+		return
+	}
+	s.finishRollback(ctx, fromMajor, cfg.Stanza, func(ctx context.Context) (backup.ConfigParams, error) {
+		return s.backupConfigParams(ctx, cfg)
+	})
+}
+
+// finishRollback re-points the pgBackRest repo at the restored old cluster and
+// records the rollback's outcome. A stanza-upgrade during the major upgrade
+// made the NEW cluster the repo's current db, so until the stanza is moved back
+// the old cluster's archive-push is rejected ("does not match stanza version"),
+// WAL piles up in pg_wal and backups stop. pgBackRest only compares the db for
+// inequality, so the same re-render + stanza-upgrade + check path works in
+// reverse. A failure is recorded as a failed operation, never as a clean
+// rollback. No-op (beyond succeeding) when backups were never configured.
+func (s *Server) finishRollback(ctx context.Context, fromMajor int, stanza string, params func(context.Context) (backup.ConfigParams, error)) {
+	s.upgradePhase("backup", "re-pointing the pgBackRest repo at the restored cluster")
+	steps, err := s.upgradeBackupStanza(ctx, stanza, params)
+	if err != nil {
+		s.failUpgradeOp(rollbackBackupError(fromMajor, stanza, err))
+		return
+	}
+	s.appendUpgradeLog(steps...)
 	s.succeedUpgradeOp(fmt.Sprintf("rolled back to PostgreSQL %d", fromMajor))
+}
+
+// rollbackBackupError is the loud, actionable failure for a rollback whose
+// cluster swap succeeded but whose backup repo could not be re-pointed.
+func rollbackBackupError(fromMajor int, stanza string, cause error) error {
+	return core.InternalError(
+		"rolled back to PostgreSQL %d, but the backup repo could not be re-pointed at it: "+
+			"WAL archiving and backups are failing and WAL is accumulating in pg_wal. "+
+			"Fix the cause below, then run as the postgres user `pgbackrest --stanza=%s stanza-upgrade` "+
+			"and `pgbackrest --stanza=%s check` (or save the backup settings again to re-render the config first)",
+		fromMajor, stanza, stanza).Wrap(cause)
 }
 
 // upgradeBackup runs the synchronous pre-upgrade pgBackRest full backup, reusing
@@ -720,7 +761,8 @@ func (s *Server) upgradeBackup(ctx context.Context) error {
 	return err
 }
 
-// upgradeBackupStanza moves the pgBackRest repo onto the upgraded cluster. The
+// upgradeBackupStanza moves the pgBackRest repo onto the upgraded cluster (and,
+// from finishRollback, back onto the restored old cluster). The
 // new cluster has a new version and system id, so until `stanza-upgrade` runs
 // every archive-push fails and WAL piles up until the disk fills. It re-renders
 // the managed config (pg1-path/port now name the new cluster), runs
@@ -757,7 +799,7 @@ func (s *Server) upgradeBackupStanza(ctx context.Context, stanza string, params 
 	deadline := time.Now().Add(upgradeStanzaGuardWait)
 	for {
 		err = s.backups.WithBackupGuard(ctx, run)
-		if core.CodeOf(err) != core.CodeConflict || !time.Now().Before(deadline) {
+		if !errors.Is(err, backup.ErrBackupBusy) || !time.Now().Before(deadline) {
 			break
 		}
 		select {
@@ -769,7 +811,7 @@ func (s *Server) upgradeBackupStanza(ctx context.Context, stanza string, params 
 	if err != nil {
 		return nil, err
 	}
-	return []string{"pgBackRest stanza upgraded to the new cluster", "pgBackRest check passed (WAL archiving reaches the repo)"}, nil
+	return []string{"pgBackRest stanza pointed at the running cluster", "pgBackRest check passed (WAL archiving reaches the repo)"}, nil
 }
 
 // upgradeStanzaGuardWait bounds how long the upgrade's stanza-upgrade waits for
