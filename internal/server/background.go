@@ -284,7 +284,7 @@ func (s *Server) dispatchAlertEvents(ctx context.Context, events []alert.Event) 
 
 	for _, ev := range events {
 		for _, n := range notifiers {
-			if err := n.Send(ctx, ev); err != nil {
+			if err := sendAlertWithTimeout(ctx, n, ev, alertSendTimeout); err != nil {
 				s.recordAlertHistory(ctx, alertHistoryFromEvent(ev, n.Name(), "failed", alertHistoryError(err)))
 				s.log.Error("alert notification failed",
 					"channel", n.Name(), "rule", ev.Rule.ID, "state", string(ev.State), "err", err)
@@ -293,6 +293,17 @@ func (s *Server) dispatchAlertEvents(ctx context.Context, events []alert.Event) 
 			s.recordAlertHistory(ctx, alertHistoryFromEvent(ev, n.Name(), "sent", ""))
 		}
 	}
+}
+
+// alertSendTimeout caps a single channel send, so one hung channel cannot
+// starve the channels (and events) dispatched after it.
+const alertSendTimeout = 30 * time.Second
+
+// sendAlertWithTimeout sends ev via n under its own deadline derived from ctx.
+func sendAlertWithTimeout(ctx context.Context, n alert.Notifier, ev alert.Event, d time.Duration) error {
+	sendCtx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	return n.Send(sendCtx, ev)
 }
 
 // activeNotifiers builds a Notifier for each enabled, configured channel. A nil

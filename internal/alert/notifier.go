@@ -400,6 +400,16 @@ func (n *EmailNotifier) send(ctx context.Context, subject, body string) error {
 	}
 	defer conn.Close()
 
+	// The dialer only bounds the TCP connect. Bound the whole SMTP exchange too,
+	// so a server that accepts but never replies cannot hang the alert job (and,
+	// with it, every other channel and shutdown). Cancelling ctx also aborts any
+	// blocked read/write by closing the conn.
+	if err := conn.SetDeadline(time.Now().Add(n.timeout)); err != nil {
+		return core.ExecError("email smtp connection failed").Wrap(err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
 	c, err := smtp.NewClient(conn, n.host)
 	if err != nil {
 		return core.ExecError("email smtp handshake failed").Wrap(err)
