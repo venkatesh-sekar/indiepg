@@ -38,9 +38,18 @@ type fakeEngine struct {
 	dumpErr           error
 	globalsErr        error
 	globalsRestoreErr error
-	restoreErr        error
-	readGrantErr      error
-	rowCountErr       error
+	// globalsSQL is what DumpGlobals writes (default "-- globals"); the content
+	// RestoreGlobals was handed is captured in restoredGlobals.
+	globalsSQL      string
+	restoredGlobals string
+	// roles are the role names ListRoles reports on the target.
+	roles    []string
+	rolesErr error
+	// events records globals-replay / hardening order.
+	events       []string
+	restoreErr   error
+	readGrantErr error
+	rowCountErr  error
 	// rowCounts maps "<conn-tag>:<db>" -> counts so the source and target can be
 	// distinguished. connTag is "src" for non-local, "tgt" for local.
 	rowCounts map[string]map[string]int64
@@ -130,16 +139,37 @@ func (f *fakeEngine) DumpGlobals(ctx context.Context, conn ConnInfo, outPath str
 	// Write a tiny file so RestoreGlobals' real engine os.ReadFile would succeed;
 	// the orchestrator only passes the path along so this is belt-and-suspenders.
 	if outPath != "" {
-		_ = os.WriteFile(outPath, []byte("-- globals"), 0o600)
+		sql := f.globalsSQL
+		if sql == "" {
+			sql = "-- globals"
+		}
+		_ = os.WriteFile(outPath, []byte(sql), 0o600)
 	}
 	return nil
 }
 
 func (f *fakeEngine) RestoreGlobals(ctx context.Context, conn ConnInfo, path string) error {
+	data, _ := os.ReadFile(path)
 	f.mu.Lock()
 	f.globalsRestore++
+	f.restoredGlobals = string(data)
+	f.events = append(f.events, "restore-globals")
 	f.mu.Unlock()
 	return f.globalsRestoreErr
+}
+
+func (f *fakeEngine) ListRoles(ctx context.Context, conn ConnInfo) ([]string, error) {
+	return f.roles, f.rolesErr
+}
+
+// hardener returns a panel-role hardening hook that records its call on f.
+func (f *fakeEngine) hardener(err error) func(context.Context) error {
+	return func(context.Context) error {
+		f.mu.Lock()
+		f.events = append(f.events, "harden")
+		f.mu.Unlock()
+		return err
+	}
 }
 
 func (f *fakeEngine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDatabase string, opts RestoreOpts) error {
@@ -274,7 +304,11 @@ func tgtConn() ConnInfo {
 
 func newOrch(t *testing.T, eng PgEngine, svc *Service, os ObjectStore) *Orchestrator {
 	t.Helper()
-	return NewOrchestrator(eng, svc, os, t.TempDir(), core.Discard())
+	o := NewOrchestrator(eng, svc, os, t.TempDir(), core.Discard())
+	if fe, ok := eng.(*fakeEngine); ok {
+		o.SetPanelRoleHardener(fe.hardener(nil))
+	}
+	return o
 }
 
 // ---------------------------------------------------------------------------
@@ -470,6 +504,29 @@ func TestDirect_cluster_overwriteDropsEachDB(t *testing.T) {
 	require.Equal(t, []string{"appdb", "analytics"}, eng.dropped)
 }
 
+// TestDirect_cluster_excludedDatabaseUntouched is the P2-3 regression: a database
+// named in ExcludeDatabases must be neither dumped, dropped, nor restored — even
+// with overwrite on — and must not appear in the verified counts.
+func TestDirect_cluster_excludedDatabaseUntouched(t *testing.T) {
+	eng := &fakeEngine{
+		databases: []DatabaseSize{{Name: "appdb"}, {Name: "analytics"}},
+		dumpInfo:  DumpInfo{SizeBytes: 1},
+		rowCounts: map[string]map[string]int64{
+			"src:analytics": {"public.b": 2},
+		},
+	}
+	rec := &fakeRecorder{}
+	o := newOrch(t, eng, nil, nil)
+	job := Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: true, ExcludeDatabases: []string{"analytics"}}
+	require.NoError(t, o.Direct(context.Background(), job, rec))
+	require.Equal(t, []string{"appdb"}, eng.dumps)
+	require.Equal(t, []string{"appdb"}, eng.dropped, "an excluded database must never be dropped")
+	require.Equal(t, []string{"postgres"}, eng.restores)
+	require.Equal(t, []string{"appdb"}, eng.readGrants)
+	require.NotContains(t, rec.srcCounts, "analytics.public.b")
+	require.Equal(t, progressCall{0, 1, 0}, rec.progress[0], "progress total counts only included databases")
+}
+
 func TestDirect_cluster_globalsFail(t *testing.T) {
 	eng := &fakeEngine{
 		databases:  []DatabaseSize{{Name: "appdb"}},
@@ -498,7 +555,68 @@ func TestDirect_cluster_nonEmptyTargetWithoutOverwrite(t *testing.T) {
 	require.Equal(t, core.CodeSafety, core.CodeOf(err))
 	require.Empty(t, eng.dumps, "must not dump a database it would refuse to overwrite")
 	require.Empty(t, eng.restores)
-	require.Equal(t, 1, eng.globalsRestore, "globals are replayed before the per-db safety stop")
+	require.Zero(t, eng.globalsRestore, "the per-db safety stop runs before globals are replayed")
+}
+
+// TestDirect_cluster_existingRolesWithoutOverwriteRefused is the P1-4 regression:
+// when source roles already exist locally and overwrite is not confirmed, the
+// migration is refused BEFORE any globals replay (which would reset their
+// passwords/attributes/memberships), naming the colliding roles.
+func TestDirect_cluster_existingRolesWithoutOverwriteRefused(t *testing.T) {
+	eng := &fakeEngine{
+		databases:  []DatabaseSize{{Name: "appdb"}},
+		globalsSQL: "CREATE ROLE app;\nALTER ROLE app WITH LOGIN PASSWORD 'x';\nCREATE ROLE postgres;\nCREATE ROLE fresh;\n",
+		roles:      []string{"postgres", "indiepg_admin", "indiepg_readonly", "app"},
+	}
+	rec := &fakeRecorder{}
+	o := newOrch(t, eng, nil, nil)
+	err := o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec)
+	require.Error(t, err)
+	require.Equal(t, core.CodeSafety, core.CodeOf(err))
+	require.Contains(t, err.Error(), "app")
+	require.NotContains(t, err.Error(), "postgres", "protected roles are filtered, never reported as collisions")
+	require.NotContains(t, err.Error(), "fresh")
+	require.Zero(t, eng.globalsRestore, "nothing may be replayed before the role-collision gate")
+	require.Empty(t, eng.dumps)
+	require.Equal(t, 1, rec.failCount)
+}
+
+// TestDirect_cluster_existingRolesWithOverwriteProceeds: the confirmed overwrite
+// covers resetting existing roles; the replayed globals are filtered and the
+// panel role hardening runs right after the replay.
+func TestDirect_cluster_existingRolesWithOverwriteProceeds(t *testing.T) {
+	eng := &fakeEngine{
+		databases:  []DatabaseSize{{Name: "appdb"}},
+		dumpInfo:   DumpInfo{SizeBytes: 1},
+		globalsSQL: "CREATE ROLE app;\nALTER ROLE postgres WITH PASSWORD 'src';\nGRANT app TO indiepg_readonly;\n",
+		roles:      []string{"app"},
+	}
+	rec := &fakeRecorder{}
+	o := newOrch(t, eng, nil, nil)
+	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: true}, rec))
+	require.Contains(t, eng.restoredGlobals, "CREATE ROLE app;")
+	require.NotContains(t, eng.restoredGlobals, "postgres")
+	require.NotContains(t, eng.restoredGlobals, "indiepg_readonly")
+	require.Equal(t, []string{"restore-globals", "harden"}, eng.events)
+}
+
+func TestDirect_cluster_hardeningFailureFails(t *testing.T) {
+	eng := &fakeEngine{databases: []DatabaseSize{{Name: "appdb"}}}
+	rec := &fakeRecorder{}
+	o := newOrch(t, eng, nil, nil)
+	o.SetPanelRoleHardener(eng.hardener(core.ExecError("boom")))
+	err := o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec)
+	require.Error(t, err)
+	require.Empty(t, eng.dumps, "no database is moved when panel roles could not be re-hardened")
+}
+
+func TestDirect_cluster_requiresHardener(t *testing.T) {
+	eng := &fakeEngine{databases: []DatabaseSize{{Name: "appdb"}}}
+	rec := &fakeRecorder{}
+	o := NewOrchestrator(eng, nil, nil, t.TempDir(), core.Discard())
+	err := o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec)
+	require.Error(t, err)
+	require.Zero(t, eng.globalsRestore, "cluster mode refuses to replay globals without a hardening hook")
 }
 
 func TestDirect_cluster_globalsRestoreFail(t *testing.T) {
@@ -677,6 +795,11 @@ func TestImportFromSession_happyPath(t *testing.T) {
 	require.Equal(t, []string{"appdb"}, eng.readGrants)
 	require.True(t, rec.succeeded)
 	require.Contains(t, rec.phases(), PhaseDownloading)
+	// P2-8: the plaintext dump is deleted from the shared bucket once the import is
+	// verified; the small session document stays so the source panel can still see
+	// "completed" (the expiry sweep removes it later).
+	require.NotContains(t, fs.objects, DumpKey(sess.Code), "a verified import must delete the dump from S3")
+	require.Contains(t, fs.objects, SessionKey(sess.Code))
 }
 
 func TestImportFromSession_noS3(t *testing.T) {
@@ -742,6 +865,8 @@ func TestImportFromSession_rowMismatch(t *testing.T) {
 	reloaded, gerr := svc.GetSession(context.Background(), sess.Code)
 	require.NoError(t, gerr)
 	require.Equal(t, StatusFailed, reloaded.Status)
+	// A failed session is terminal, so its dump is useless: delete it now (P2-8).
+	require.NotContains(t, fs.objects, DumpKey(sess.Code), "a terminally failed import must delete the dump from S3")
 }
 
 func TestImportFromSession_dumpTooLargeRefusedBeforeDownload(t *testing.T) {

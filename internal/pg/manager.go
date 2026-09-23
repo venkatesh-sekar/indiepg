@@ -343,6 +343,21 @@ func (m *Manager) SystemIdentifier(ctx context.Context) (string, error) {
 // Connecting as the postgres OS user over the unix socket is peer-authenticated,
 // so no PGPASSWORD/connection secret is inlined here; the only secret risk is a
 // PASSWORD literal inside the statement itself, which redaction handles.
+// HardenPanelRoles re-applies the panel roles' provisioning SQL (provisionSQL)
+// in one transaction as the postgres OS user: NOSUPERUSER and the other role
+// attributes, the read-only session default, the public-schema CREATE
+// revocation, and no admin membership for the read-only role. A cluster
+// migration runs it right after replaying a source's globals so nothing the
+// source carried can widen the panel roles.
+func (m *Manager) HardenPanelRoles(ctx context.Context) error {
+	stmts, err := provisionSQL()
+	if err != nil {
+		return err
+	}
+	_, err = m.runPsqlStmtsTx(ctx, defaultConnectDatabase, stmts)
+	return err
+}
+
 func (m *Manager) runPsql(ctx context.Context, database, sql string) (string, error) {
 	res, err := m.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",

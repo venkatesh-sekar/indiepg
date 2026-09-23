@@ -73,9 +73,12 @@ type Job struct {
 	Target         ConnInfo
 	TargetDatabase string
 	Overwrite      bool
-	// Exclude lists tables to skip in the dump (single-db) — passed through to
-	// DumpOpts.ExcludeTables.
+	// Exclude lists tables to skip in the dump (single-db only) — passed through
+	// to DumpOpts.ExcludeTables.
 	Exclude []string
+	// ExcludeDatabases lists source databases a cluster migration skips entirely:
+	// they are never dumped, dropped, or restored (cluster only).
+	ExcludeDatabases []string
 }
 
 // Orchestrator runs the actual data movement for a migration job. It composes
@@ -93,6 +96,19 @@ type Orchestrator struct {
 	// preserveWorkDir is set when a restore fails after an overwrite drop, so
 	// the dump file is preserved for manual recovery instead of cleaned up.
 	preserveWorkDir bool
+	// hardenPanelRoles re-applies the panel roles' provisioning hardening on the
+	// local target (see SetPanelRoleHardener). Required for cluster mode.
+	hardenPanelRoles func(ctx context.Context) error
+}
+
+// SetPanelRoleHardener sets the hook a cluster migration runs right after the
+// source globals are replayed, to restore the panel roles' attributes and
+// grants (the server passes pg.Manager.HardenPanelRoles, which re-runs the
+// provisioning SQL). The globals are already filtered so they never name the
+// panel roles; this is the defense-in-depth second layer. Cluster mode refuses
+// to replay globals when it is unset.
+func (o *Orchestrator) SetPanelRoleHardener(fn func(ctx context.Context) error) {
+	o.hardenPanelRoles = fn
 }
 
 // NewOrchestrator builds an Orchestrator.
@@ -211,11 +227,17 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 // --create and --no-owner so a benign mismatch degrades to a warning rather than
 // aborting the whole cluster move.
 //
+// Globals safety: the dump is filtered (filterGlobals) so it never redefines the
+// local postgres superuser or the panel's own roles, and the panel role
+// hardening is re-applied right after the replay. A source role that already
+// exists locally would have its password, attributes, and memberships reset by
+// the replay, so that is refused unless Overwrite is set.
+//
 // Safety: when Overwrite is NOT set, each target database that already holds user
-// tables is a hard stop (a typed-name SafetyError) so an existing database is
-// never silently written on top of. When Overwrite IS set, the handler has
-// already required the typed sentinel confirmation, and each target is dropped
-// for a clean slate.
+// tables is a hard stop (a typed-name SafetyError), checked for every database
+// before anything is written. When Overwrite IS set, the handler has already
+// required the typed sentinel confirmation, and each target is dropped for a
+// clean slate.
 func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder) error {
 	// --- validating ------------------------------------------------------
 	o.stage(ctx, rec, StatusImporting, PhaseValidating)
@@ -226,8 +248,29 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 	if err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	dbs = withoutDatabases(dbs, job.ExcludeDatabases)
 	total := int64(len(dbs))
 	_ = rec.Progress(ctx, 0, total, 0)
+	if o.hardenPanelRoles == nil {
+		return o.fail(ctx, rec, core.InternalError("cluster migration requires the panel role hardening hook"))
+	}
+
+	// Safety: refuse to write over a non-empty target database unless the
+	// operator opted into overwrite (the handler already required the typed
+	// sentinel confirmation for that). Mirrors directSingle's gate, and runs for
+	// every database BEFORE the globals replay so a refusal changes nothing.
+	if !job.Overwrite {
+		for _, db := range dbs {
+			nonEmpty, err := o.engine.DatabaseNonEmpty(ctx, job.Target, db.Name)
+			if err != nil {
+				return o.fail(ctx, rec, err)
+			}
+			if nonEmpty {
+				return o.fail(ctx, rec, core.RequireConfirmation(
+					"overwrite database "+db.Name, db.Name, ""))
+			}
+		}
+	}
 
 	// --- globals first ---------------------------------------------------
 	o.stage(ctx, rec, StatusImporting, PhaseDumping)
@@ -235,12 +278,22 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 	if err := o.engine.DumpGlobals(ctx, job.Source, globalsPath); err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	if err := o.prepareGlobals(ctx, job, globalsPath); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	// Replay globals into the local target BEFORE per-database restores so the
 	// roles/grants the archives reference exist. Without this, --no-owner masks
-	// missing roles and source ownership/GRANTs would be silently dropped.
+	// missing roles and source ownership/GRANTs would be silently dropped. The
+	// panel role hardening runs even when the replay reports an error, since a
+	// partial replay may still have applied statements.
 	o.stage(ctx, rec, StatusImporting, PhaseRestoring)
-	if err := o.engine.RestoreGlobals(ctx, job.Target, globalsPath); err != nil {
-		return o.fail(ctx, rec, err)
+	restoreErr := o.engine.RestoreGlobals(ctx, job.Target, globalsPath)
+	hardenErr := o.hardenPanelRoles(ctx)
+	if restoreErr != nil {
+		return o.fail(ctx, rec, restoreErr)
+	}
+	if hardenErr != nil {
+		return o.fail(ctx, rec, core.ExecError("re-applying panel role hardening after the globals replay failed").Wrap(hardenErr))
 	}
 
 	// --- per-database loop ----------------------------------------------
@@ -251,20 +304,6 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 	// so the verification compares against the snapshot, not the live source.
 	frozenSrcCounts := map[string]map[string]int64{}
 	for i, db := range dbs {
-		// Safety: refuse to write over a non-empty target database unless the
-		// operator opted into overwrite (the handler already required the typed
-		// sentinel confirmation for that). Mirrors directSingle's gate per database.
-		if !job.Overwrite {
-			nonEmpty, err := o.engine.DatabaseNonEmpty(ctx, job.Target, db.Name)
-			if err != nil {
-				return o.fail(ctx, rec, err)
-			}
-			if nonEmpty {
-				return o.fail(ctx, rec, core.RequireConfirmation(
-					"overwrite database "+db.Name, db.Name, ""))
-			}
-		}
-
 		o.stage(ctx, rec, StatusImporting, PhaseDumping)
 		dumpPath := filepath.Join(o.workDir, "db_"+strconv.Itoa(i)+".dump")
 		info, err := o.engine.Dump(ctx, job.Source, db.Name, dumpPath, DumpOpts{})
@@ -333,6 +372,57 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 		return o.fail(ctx, rec, err)
 	}
 	return nil
+}
+
+// maxListedRoles bounds how many colliding role names an error message lists.
+const maxListedRoles = 10
+
+// prepareGlobals rewrites the dumped globals file in place with filterGlobals
+// (dropping every statement that would redefine postgres or a panel role), then
+// refuses — unless the job opted into overwrite — when any role the source
+// would create already exists locally, since the replay would reset its
+// password, attributes, and memberships.
+func (o *Orchestrator) prepareGlobals(ctx context.Context, job Job, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return core.InternalError("cannot read globals dump").Wrap(err)
+	}
+	filtered := filterGlobals(string(raw))
+	if err := os.WriteFile(path, []byte(filtered), 0o600); err != nil {
+		return core.InternalError("cannot write filtered globals dump").Wrap(err)
+	}
+	if job.Overwrite {
+		return nil
+	}
+	local, err := o.engine.ListRoles(ctx, job.Target)
+	if err != nil {
+		return err
+	}
+	exists := make(map[string]bool, len(local))
+	for _, r := range local {
+		exists[r] = true
+	}
+	var clash []string
+	for _, r := range globalsCreatedRoles(filtered) {
+		if exists[r] {
+			clash = append(clash, r)
+		}
+	}
+	if len(clash) == 0 {
+		return nil
+	}
+	listed, more := clash, ""
+	if len(listed) > maxListedRoles {
+		more = fmt.Sprintf(", and %d more", len(listed)-maxListedRoles)
+		listed = listed[:maxListedRoles]
+	}
+	quoted := make([]string, len(listed))
+	for i, r := range listed {
+		quoted[i] = core.QuoteIdent(r)
+	}
+	return core.NewSafetyError("overwrite existing roles", []string{"overwrite", "confirm"},
+		"%d source role(s) already exist on this server: %s%s; migrating would reset their passwords, attributes, and memberships to the source's (turn on overwrite to allow this)",
+		len(clash), strings.Join(quoted, ", "), more)
 }
 
 // MaxSessionDumpBytes caps the size of a dump moved through the ssh-less
@@ -557,6 +647,10 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 	if err := o.svc.Transition(ctx, sess, StatusCompleted); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
+	// The import is verified, so the full plaintext dump has no further use in the
+	// shared bucket. The session document stays so the source panel still sees
+	// "completed"; the expiry sweep reclaims it (and this dump, if this delete fails).
+	o.deleteSessionDump(ctx, sess.Code)
 	if err := o.succeed(ctx, rec, sess.SourceRowCounts, tgtCounts); err != nil {
 		return o.fail(ctx, rec, err)
 	}
@@ -672,6 +766,10 @@ func (o *Orchestrator) fail(ctx context.Context, rec Recorder, cause error) erro
 // The session's Error is set to the already-redacted cause and a transition to
 // StatusFailed is attempted only when the state machine permits it; transition
 // errors are logged, never masking the original cause.
+//
+// A failed session is terminal, so any dump already uploaded for it can never be
+// imported; it is deleted from the shared bucket best-effort (the expiry sweep
+// is the backstop).
 func (o *Orchestrator) failSession(ctx context.Context, sess *MigrationSession, rec Recorder, cause error) error {
 	if sess != nil && o.svc != nil && CanTransition(sess.Status, StatusFailed) {
 		sess.Error = cause.Error()
@@ -679,7 +777,18 @@ func (o *Orchestrator) failSession(ctx context.Context, sess *MigrationSession, 
 			o.log.Warn("could not transition session to failed", "code", sess.Code, "error", terr)
 		}
 	}
+	if sess != nil && o.svc != nil {
+		o.deleteSessionDump(ctx, sess.Code)
+	}
 	return o.fail(ctx, rec, cause)
+}
+
+// deleteSessionDump deletes a session's dump from the shared bucket, logging
+// (never returning) a failure: the expiry sweep retries it.
+func (o *Orchestrator) deleteSessionDump(ctx context.Context, code string) {
+	if err := o.svc.DeleteDump(ctx, code); err != nil {
+		o.log.Warn("could not delete migration session dump; the expiry sweep will retry", "code", code, "error", err)
+	}
 }
 
 // succeed records completion with verified counts and returns any Recorder error.
@@ -727,6 +836,25 @@ func rowMismatchError(diffs []RowCountDiff) error {
 	return core.InternalError("row count verification failed: %d table(s) differ", len(diffs)).
 		WithDetail("mismatches", b.String()).
 		WithHint("the restore did not reproduce the source row counts")
+}
+
+// withoutDatabases returns dbs minus any whose name is in exclude, preserving
+// order. Names match exactly (Postgres database names are case-sensitive).
+func withoutDatabases(dbs []DatabaseSize, exclude []string) []DatabaseSize {
+	if len(exclude) == 0 {
+		return dbs
+	}
+	skip := make(map[string]bool, len(exclude))
+	for _, name := range exclude {
+		skip[name] = true
+	}
+	out := make([]DatabaseSize, 0, len(dbs))
+	for _, db := range dbs {
+		if !skip[db.Name] {
+			out = append(out, db)
+		}
+	}
+	return out
 }
 
 // mergeCounts folds a per-database count map into an aggregate map, prefixing

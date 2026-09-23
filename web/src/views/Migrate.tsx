@@ -488,7 +488,9 @@ function ClusterForm() {
       </p>
       <Callout tone="warn">
         This is a big operation. With overwrite on, it can drop every matching database on this
-        server. Make sure this is the right target.
+        server. Make sure this is the right target. A source role that already exists here stops the
+        migration unless overwrite is on, because copying it resets that role&apos;s password. This
+        server&apos;s <code>postgres</code> and panel roles are never changed.
       </Callout>
       <form className="mt-3 max-w-xl" onSubmit={submit}>
         <FieldGroup className="gap-5">
@@ -513,7 +515,7 @@ function ClusterForm() {
             onCheckedChange={(c) => setOverwrite(c === true)}
           />
           <FieldLabel htmlFor="cluster-overwrite" className="font-normal">
-            Replace databases that already exist here (destructive)
+            Replace databases and reset roles that already exist here (destructive)
           </FieldLabel>
         </Field>
         <Button type="submit" className="self-start" disabled={!ready || busy}>
@@ -562,6 +564,8 @@ function ClusterForm() {
       >
         <Callout tone="danger" title="This replaces databases on this server">
           Every matching database on this server will be dropped and recreated from the source.
+          Every role that exists on both servers gets the source&apos;s passwords, attributes, and
+          memberships, so apps on this server that log in as those roles may stop working.
         </Callout>
         <Field className="mt-4" data-invalid={confirm.length > 0 && !overwriteMatches}>
           <FieldLabel htmlFor="cluster-confirm">

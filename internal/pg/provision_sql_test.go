@@ -1,12 +1,14 @@
 package pg
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/exec"
 )
 
 func TestProvisionSQL(t *testing.T) {
@@ -66,4 +68,31 @@ func TestProvisionSQL(t *testing.T) {
 func TestProvisionSQL_RolesAreValidIdentifiers(t *testing.T) {
 	require.True(t, core.IsValidIdentifier(ReadOnlyRole))
 	require.True(t, core.IsValidIdentifier(AdminRole))
+}
+
+// TestHardenPanelRoles_ReappliesProvisionSQL verifies the post-migration hardening
+// re-runs exactly the provisioning role SQL, atomically, as the postgres OS user.
+func TestHardenPanelRoles_ReappliesProvisionSQL(t *testing.T) {
+	r := exec.NewFakeRunner()
+	m := newManager(r)
+	require.NoError(t, m.HardenPanelRoles(context.Background()))
+
+	calls := r.Calls()
+	require.Len(t, calls, 1)
+	require.Equal(t, "psql", calls[0].Name)
+	require.Equal(t, "postgres", calls[0].AsUser)
+	require.Contains(t, calls[0].Args, "--single-transaction")
+	require.Contains(t, calls[0].Args, defaultConnectDatabase)
+	stmts, err := provisionSQL()
+	require.NoError(t, err)
+	for _, stmt := range stmts {
+		require.Contains(t, calls[0].Stdin, stmt)
+	}
+}
+
+// TestPanelRoleNames pins the role names the migrate package mirrors (it must
+// not import pg) so a rename cannot silently unprotect them from globals replay.
+func TestPanelRoleNames(t *testing.T) {
+	require.Equal(t, "indiepg_readonly", ReadOnlyRole)
+	require.Equal(t, "indiepg_admin", AdminRole)
 }

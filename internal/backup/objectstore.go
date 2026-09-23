@@ -206,6 +206,33 @@ func (s *S3ObjectStore) DeleteObject(ctx context.Context, key string) error {
 	return nil
 }
 
+// maxListedObjects bounds one ListObjects call so a bucket flooded under a prefix
+// cannot exhaust the panel's memory; a later sweep picks up the rest.
+const maxListedObjects = 10000
+
+// ListObjects returns every key under prefix (recursively) with its last-modified
+// time, up to maxListedObjects. The migration-session expiry sweep uses it to
+// find leftover session dumps in the shared bucket.
+func (s *S3ObjectStore) ListObjects(ctx context.Context, prefix string) (map[string]time.Time, error) {
+	// Iterator form (see purgeAllVersions): breaking out stops it cleanly.
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out := map[string]time.Time{}
+	for info := range s.client.ListObjectsIter(listCtx, s.bucket, minio.ListObjectsOptions{
+		Prefix:    prefix,
+		Recursive: true,
+	}) {
+		if info.Err != nil {
+			return nil, core.InternalError("backup: list S3 objects under %q", prefix).Wrap(info.Err)
+		}
+		out[info.Key] = info.LastModified
+		if len(out) >= maxListedObjects {
+			break
+		}
+	}
+	return out, nil
+}
+
 // bucketVersioningEnabled reports whether the bucket retains object versions (S3
 // versioning Enabled OR Suspended), caching only a POSITIVE result (see the
 // S3ObjectStore.versioned doc). A read failure is returned to the caller, which

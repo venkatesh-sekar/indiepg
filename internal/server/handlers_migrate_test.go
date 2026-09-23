@@ -164,6 +164,26 @@ func TestMigrateClusterOverwriteRequiresTypedConfirm(t *testing.T) {
 	require.Empty(t, recs, "a rejected cluster overwrite must not start a job")
 }
 
+// TestMigrateClusterRejectsInvalidExcludeName verifies excluded database names
+// are validated before any job starts.
+func TestMigrateClusterRejectsInvalidExcludeName(t *testing.T) {
+	srv, st := newTestServer(t)
+	token := login(t, srv, testPassword)
+
+	rec := authedRequest(t, srv, http.MethodPost, "/api/migrate/cluster", token, map[string]any{
+		"source":  map[string]any{"host": "10.0.0.5"},
+		"exclude": []string{"My-App", "bad\x01name"},
+	})
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+	var ae apiError
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ae))
+	require.Equal(t, core.CodeValidation, ae.Code)
+
+	recs, err := st.ListMigrations(context.Background(), 50)
+	require.NoError(t, err)
+	require.Empty(t, recs, "an invalid exclude list must not start a job")
+}
+
 // TestMigrateSingleDBRejectsMissingSourceHost verifies input validation: a direct
 // pull with no source host is a CodeValidation error, not a job.
 func TestMigrateSingleDBRejectsMissingSourceHost(t *testing.T) {

@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,9 @@ type fakeObjectStore struct {
 	delErr  error
 	puts    int
 	deletes []string
+	// modTimes are the last-modified times ListObjects reports per key.
+	modTimes map[string]time.Time
+	listErr  error
 }
 
 func newFakeStore() *fakeObjectStore {
@@ -61,6 +65,23 @@ func (f *fakeObjectStore) DeleteObject(ctx context.Context, key string) error {
 	f.deletes = append(f.deletes, key)
 	delete(f.objects, key)
 	return nil
+}
+
+// ListObjects implements ObjectLister: every key under prefix with its
+// last-modified time (modTimes, or the zero time — "very old" — when unset).
+func (f *fakeObjectStore) ListObjects(ctx context.Context, prefix string) (map[string]time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	out := map[string]time.Time{}
+	for k := range f.objects {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = f.modTimes[k]
+		}
+	}
+	return out, nil
 }
 
 func newService(t *testing.T) (*Service, *fakeObjectStore) {
@@ -336,4 +357,51 @@ func TestNewService_nilLogger(t *testing.T) {
 		svc := NewService(newFakeStore(), exec.NewFakeRunner(), nil)
 		_, _ = svc.CreateSession(context.Background(), "appdb", time.Hour)
 	})
+}
+
+// TestSweepExpiredSessions is the P2-8 sweep: expired sessions and orphaned dumps
+// (no readable session document) older than DefaultTTL are deleted from the
+// shared bucket; live sessions and recent orphans are left alone.
+func TestSweepExpiredSessions(t *testing.T) {
+	svc, fs := newService(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 9, 23, 10, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return t0 }
+
+	expired, err := svc.CreateSession(ctx, "old", time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, fs.PutObject(ctx, DumpKey(expired.Code), []byte("dump")))
+	live, err := svc.CreateSession(ctx, "live", 5*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, fs.PutObject(ctx, DumpKey(live.Code), []byte("dump")))
+	// Orphaned dumps with no session document (e.g. a crash between deletes).
+	require.NoError(t, fs.PutObject(ctx, DumpKey("ORPHAN"), []byte("dump")))
+	require.NoError(t, fs.PutObject(ctx, DumpKey("RECENT"), []byte("dump")))
+	// A malformed session document is treated like an orphan.
+	require.NoError(t, fs.PutObject(ctx, SessionKey("BADDOC"), []byte("{not json")))
+	now := t0.Add(3 * time.Hour)
+	fs.modTimes = map[string]time.Time{
+		DumpKey("ORPHAN"):    t0,
+		DumpKey("RECENT"):    now.Add(-time.Minute),
+		SessionKey("BADDOC"): t0,
+	}
+	svc.now = func() time.Time { return now }
+
+	n, err := svc.SweepExpiredSessions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.NotContains(t, fs.objects, DumpKey(expired.Code))
+	require.NotContains(t, fs.objects, SessionKey(expired.Code))
+	require.NotContains(t, fs.objects, DumpKey("ORPHAN"))
+	require.NotContains(t, fs.objects, SessionKey("BADDOC"))
+	require.Contains(t, fs.objects, DumpKey(live.Code), "a live session's dump must survive")
+	require.Contains(t, fs.objects, SessionKey(live.Code))
+	require.Contains(t, fs.objects, DumpKey("RECENT"), "a recent orphan may still be mid-export")
+}
+
+func TestSweepExpiredSessions_listError(t *testing.T) {
+	svc, fs := newService(t)
+	fs.listErr = core.InternalError("denied")
+	_, err := svc.SweepExpiredSessions(context.Background())
+	require.Error(t, err)
 }

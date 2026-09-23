@@ -93,6 +93,8 @@ func (s *Server) startBackgroundJobs(ctx context.Context) {
 	// hardcoded spec only disables the loop, never takes the panel down).
 	s.registerJob(dropoffSweepJob, dropoffSweepSchedule, s.scheduledDropoffSweep(),
 		"drop-off expiry sweep is disabled; expired drop-off dumps may linger in S3")
+	s.registerJob(migrationSessionSweepJob, dropoffSweepSchedule, s.scheduledMigrationSessionSweep(),
+		"migration session sweep is disabled; expired ssh-less migration dumps may linger in S3")
 
 	s.sched.Start(ctx)
 }

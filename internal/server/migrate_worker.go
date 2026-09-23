@@ -13,10 +13,38 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/migrate"
+	"github.com/venkatesh-sekar/indiepg/internal/scheduler"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
+
+// The session sweep lists the shared bucket through the S3 adapter.
+var _ migrate.ObjectLister = (*backup.S3ObjectStore)(nil)
+
+// migrationSessionSweepJob deletes leftover ssh-less migration session objects
+// (full plaintext dumps) from the shared S3 bucket once their session expires.
+const migrationSessionSweepJob = "migration-session-sweep"
+
+// sweepExpiredMigrationSessions runs the ssh-less session expiry sweep when an S3
+// target is configured (no S3 means no sessions, so it is a no-op).
+func (s *Server) sweepExpiredMigrationSessions(ctx context.Context) error {
+	svc := s.migrateService()
+	if svc == nil {
+		return nil
+	}
+	n, err := svc.SweepExpiredSessions(ctx)
+	if n > 0 {
+		s.log.Info("deleted expired migration sessions from S3", "count", n)
+	}
+	return err
+}
+
+// scheduledMigrationSessionSweep is the JobFunc for migrationSessionSweepJob.
+func (s *Server) scheduledMigrationSessionSweep() scheduler.JobFunc {
+	return s.sweepExpiredMigrationSessions
+}
 
 // migrateWorkBaseDir is the base directory under which every migration job gets
 // a private 0700 working directory (named by job id) for its dump files. It is
@@ -263,6 +291,8 @@ func (s *Server) runDirectJob(id int64, job migrate.Job) {
 	}
 	// Direct pull needs no S3 Service; snapshot it once anyway for a consistent read.
 	orch := migrate.NewOrchestrator(s.migrateEngine, s.migrateService(), nil, workDir, s.log)
+	// Cluster mode replays source globals; re-apply the panel role hardening after.
+	orch.SetPanelRoleHardener(s.pg.HardenPanelRoles)
 	if derr := orch.Direct(ctx, job, rec); derr != nil {
 		s.log.Warn("direct migration failed", "id", id, "err", derr)
 	}

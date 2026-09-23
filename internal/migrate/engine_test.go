@@ -210,6 +210,18 @@ func TestListDatabases_parses(t *testing.T) {
 	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "-d postgres")
 }
 
+func TestListRoles_parsesJSON(t *testing.T) {
+	e, r := newEngine()
+	r.On("pg_roles", exec.FakeResponse{Stdout: `["app","odd|name\nx","postgres"]` + "\n"})
+	roles, err := e.ListRoles(context.Background(), localConn())
+	require.NoError(t, err)
+	require.Equal(t, []string{"app", "odd|name\nx", "postgres"}, roles)
+
+	r.On("pg_roles", exec.FakeResponse{Stdout: "not json"})
+	_, err = e.ListRoles(context.Background(), localConn())
+	require.Equal(t, core.CodeInternal, core.CodeOf(err))
+}
+
 func TestListDatabases_empty(t *testing.T) {
 	e, r := newEngine()
 	r.On("pg_database_size", exec.FakeResponse{Stdout: "\n"})
