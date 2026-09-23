@@ -40,7 +40,9 @@ type fakeEngine struct {
 	globalsRestoreErr error
 	// globalsSQL is what DumpGlobals writes (default "-- globals"); the content
 	// RestoreGlobals was handed is captured in restoredGlobals.
-	globalsSQL      string
+	globalsSQL string
+	// hardenedRoles records the migrated roles passed to the hardening hook.
+	hardenedRoles   []string
 	restoredGlobals string
 	// roles are the role names ListRoles reports on the target.
 	roles    []string
@@ -163,10 +165,11 @@ func (f *fakeEngine) ListRoles(ctx context.Context, conn ConnInfo) ([]string, er
 }
 
 // hardener returns a panel-role hardening hook that records its call on f.
-func (f *fakeEngine) hardener(err error) func(context.Context) error {
-	return func(context.Context) error {
+func (f *fakeEngine) hardener(err error) func(context.Context, []string) error {
+	return func(_ context.Context, roles []string) error {
 		f.mu.Lock()
 		f.events = append(f.events, "harden")
+		f.hardenedRoles = roles
 		f.mu.Unlock()
 		return err
 	}
@@ -598,6 +601,24 @@ func TestDirect_cluster_existingRolesWithOverwriteProceeds(t *testing.T) {
 	require.NotContains(t, eng.restoredGlobals, "postgres")
 	require.NotContains(t, eng.restoredGlobals, "indiepg_readonly")
 	require.Equal(t, []string{"restore-globals", "harden"}, eng.events)
+}
+
+// TestDirect_cluster_hardenerAdoptsMigratedRoles: the source's own grant of a
+// migrated role to the panel admin role is still filtered out, and the hook is
+// handed the roles the replay created so it can grant them to the panel admin
+// the way the panel's own role creation does (PG16+ needs ADMIN OPTION).
+func TestDirect_cluster_hardenerAdoptsMigratedRoles(t *testing.T) {
+	eng := &fakeEngine{
+		databases: []DatabaseSize{{Name: "appdb"}},
+		dumpInfo:  DumpInfo{SizeBytes: 1},
+		globalsSQL: "CREATE ROLE postgres;\nCREATE ROLE app;\nCREATE ROLE \"Other\";\n" +
+			"GRANT app TO indiepg_admin WITH ADMIN OPTION, INHERIT FALSE, SET FALSE GRANTED BY postgres;\n",
+	}
+	rec := &fakeRecorder{}
+	o := newOrch(t, eng, nil, nil)
+	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec))
+	require.NotContains(t, eng.restoredGlobals, "indiepg_admin", "source-supplied grants to panel roles stay filtered")
+	require.Equal(t, []string{"app", "Other"}, eng.hardenedRoles)
 }
 
 func TestDirect_cluster_hardeningFailureFails(t *testing.T) {

@@ -2,6 +2,7 @@ package pg
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
@@ -111,4 +112,41 @@ END $$;`,
 		`CREATE EXTENSION IF NOT EXISTS pg_stat_statements;`,
 	}
 	return stmts, nil
+}
+
+// adoptMigratedRolesSQL builds the statement that gives the panel admin role
+// the same hold on roles a cluster migration created (replayed as postgres) that
+// it has on roles the panel creates itself. On PostgreSQL 16+ a CREATEROLE role
+// may only manage (ALTER/DROP, grant membership in) roles it holds ADMIN OPTION
+// on, and CREATE ROLE by the panel admin implicitly grants the new role to its
+// creator WITH ADMIN OPTION, INHERIT FALSE, SET FALSE. The source's copy of that
+// grant is always stripped by the migration's globals filter, so it is
+// re-granted here. Before 16, CREATEROLE alone manages every non-superuser role
+// and the panel's own role creation grants no membership, so nothing is needed
+// and "" is returned.
+//
+// Superusers and the protected roles are never granted: the superuser test runs
+// server-side (a psql \gexec over pg_roles), and role names only ever travel as
+// escaped string literals, with each GRANT's identifiers quoted by format(%I).
+func adoptMigratedRolesSQL(roles []string, major int) (string, error) {
+	if major < 16 {
+		return "", nil
+	}
+	var lits []string
+	for _, r := range roles {
+		if r == "postgres" || r == AdminRole || r == ReadOnlyRole {
+			continue
+		}
+		if err := core.ValidateCatalogName(r, "role"); err != nil {
+			return "", err
+		}
+		lits = append(lits, core.QuoteLiteral(r))
+	}
+	if len(lits) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf(
+		`SELECT format('GRANT %%I TO %%I WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;', rolname, %s) FROM pg_roles WHERE NOT rolsuper AND rolname = ANY (ARRAY[%s]::text[]) \gexec`,
+		core.QuoteLiteral(AdminRole), strings.Join(lits, ", "),
+	), nil
 }
