@@ -32,6 +32,9 @@ const (
 	localRepoDirMode os.FileMode = 0o700
 	// stanzaCreateTimeout bounds the stanza-create call, which reaches the repo.
 	stanzaCreateTimeout = 2 * time.Minute
+	// stanzaCheckTimeout bounds `pgbackrest check`, which forces a WAL switch and
+	// waits for the segment to be archived.
+	stanzaCheckTimeout = 5 * time.Minute
 )
 
 // ConfigPath is the absolute path to the managed pgBackRest config file.
@@ -130,6 +133,22 @@ func (m *Manager) StanzaCreate(ctx context.Context, stanza string) error {
 		return core.InternalError("backup: StanzaCreate requires a Runner")
 	}
 	return m.stanzaCreate(ctx, stanza, m.ConfigPath())
+}
+
+// ConfigInstalled reports whether indiepg's managed pgBackRest config is on
+// disk. The server writes it immediately before enabling WAL archiving and
+// running stanza-create, so its presence means the current repo may already
+// hold archive/backup metadata written with the current cipher settings. A
+// missing file (or one indiepg did not write) reports false.
+func (m *Manager) ConfigInstalled() (bool, error) {
+	data, err := readNoFollow(m.ConfigPath())
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, core.InternalError("backup: read pgBackRest config %q", m.ConfigPath()).Wrap(err)
+	}
+	return HasManagedMarker(string(data)), nil
 }
 
 // readNoFollow reads the config file refusing to traverse a symlink at the
@@ -253,22 +272,55 @@ func pgUserIDs() (int, int, error) {
 // different one. The argv carries no secret (those live in the 0600 file), so it
 // is not marked Sensitive.
 func (m *Manager) stanzaCreate(ctx context.Context, stanza, configPath string) error {
+	return m.runStanzaCommand(ctx, stanza, configPath, "stanza-create", stanzaCreateTimeout,
+		func(stderr string) string { return stanzaCreateHint(stanza, stderr) })
+}
+
+// StanzaUpgrade updates the repository's stanza metadata to the running cluster
+// after a PostgreSQL major upgrade (new version and system id). Without it every
+// archive-push fails with a mismatch, WAL piles up in pg_wal and backups
+// silently stop. Like StanzaCreate it uses the managed config, whose pg1-path
+// must already point at the new cluster.
+func (m *Manager) StanzaUpgrade(ctx context.Context, stanza string) error {
+	if m.runner == nil {
+		return core.InternalError("backup: StanzaUpgrade requires a Runner")
+	}
+	return m.runStanzaCommand(ctx, stanza, m.ConfigPath(), "stanza-upgrade", stanzaCreateTimeout, staticHint(
+		"verify the upgraded Postgres is running and the managed pgBackRest config points at its data directory, "+
+			"then run `pgbackrest --stanza="+stanza+" stanza-upgrade`; or roll the upgrade back"))
+}
+
+// Check runs `pgbackrest check`, which confirms the stanza matches the running
+// cluster and that WAL archiving actually reaches the repo.
+func (m *Manager) Check(ctx context.Context, stanza string) error {
+	if m.runner == nil {
+		return core.InternalError("backup: Check requires a Runner")
+	}
+	return m.runStanzaCommand(ctx, stanza, m.ConfigPath(), "check", stanzaCheckTimeout, staticHint(
+		"WAL archiving is not reaching the backup repo; check archive_command and the repo, "+
+			"then run `pgbackrest --stanza="+stanza+" check`; or roll the upgrade back"))
+}
+
+// runStanzaCommand runs `pgbackrest --config=<path> --stanza=<stanza> <command>`
+// as the postgres user. The argv carries no secret (those live in the 0600
+// file), so it is not marked Sensitive. hint builds the operator guidance from
+// the command's stderr, so a hint can depend on the precise failure.
+func (m *Manager) runStanzaCommand(ctx context.Context, stanza, configPath, command string, timeout time.Duration, hint func(stderr string) string) error {
 	if err := validateStanza(stanza); err != nil {
 		return err
 	}
 	_, err := m.runner.Run(ctx, exec.RunSpec{
 		Name:    pgbackrestBin,
-		Args:    []string{"--config=" + configPath, "--stanza=" + stanza, "stanza-create"},
+		Args:    []string{"--config=" + configPath, "--stanza=" + stanza, command},
 		AsUser:  pgUser,
-		Timeout: stanzaCreateTimeout,
+		Timeout: timeout,
 	})
 	if err != nil {
 		stderr := ""
 		if inner, ok := core.AsError(err); ok {
 			stderr, _ = inner.Details["stderr"].(string)
 		}
-		out := core.ExecError("backup: stanza-create for %q failed", stanza).
-			WithHint(stanzaCreateHint(stanza, stderr))
+		out := core.ExecError("backup: %s for %q failed", command, stanza).WithHint(hint(stderr))
 		// Lift the underlying command's stderr (the precise reason) onto this error
 		// so it reaches the operator at the point of configuration (the settings
 		// save doubles as a connection test), not only the backup-history row.
@@ -279,6 +331,9 @@ func (m *Manager) stanzaCreate(ctx context.Context, stanza, configPath string) e
 	}
 	return nil
 }
+
+// staticHint is a runStanzaCommand hint that ignores stderr.
+func staticHint(h string) func(string) string { return func(string) string { return h } }
 
 // stanzaCreateHint is the operator guidance for a failed stanza-create. Most
 // failures are harmless and transient (a running backup holds the stanza lock, a

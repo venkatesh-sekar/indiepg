@@ -612,6 +612,14 @@ func (s *Server) runMajorUpgrade(fromMajor, toMajor int) {
 	} else {
 		s.appendUpgradeLog(steps...)
 	}
+	if steps, berr := s.upgradeBackupStanza(ctx, cfg.Stanza, func(ctx context.Context) (backup.ConfigParams, error) {
+		return s.backupConfigParams(ctx, cfg)
+	}); berr != nil {
+		s.failUpgradeOp(berr)
+		return
+	} else {
+		s.appendUpgradeLog(steps...)
+	}
 
 	// 4. Rebuild planner statistics (not carried by pg_upgrade). Non-fatal.
 	s.upgradePhase("analyze", "rebuilding planner statistics (vacuumdb --analyze-in-stages)")
@@ -710,6 +718,37 @@ func (s *Server) upgradeBackup(ctx context.Context) error {
 		return cerr
 	})
 	return err
+}
+
+// upgradeBackupStanza moves the pgBackRest repo onto the upgraded cluster. The
+// new cluster has a new version and system id, so until `stanza-upgrade` runs
+// every archive-push fails and WAL piles up until the disk fills. It re-renders
+// the managed config (pg1-path/port now name the new cluster), runs
+// stanza-upgrade, then `check` to prove archiving reaches the repo. It is a
+// no-op when backups were never configured. params is only called when needed
+// (it discovers the live data directory).
+func (s *Server) upgradeBackupStanza(ctx context.Context, stanza string, params func(context.Context) (backup.ConfigParams, error)) ([]string, error) {
+	installed, err := s.backups.ConfigInstalled()
+	if err != nil {
+		return nil, err
+	}
+	if !installed {
+		return []string{"pgBackRest not configured; skipped stanza-upgrade"}, nil
+	}
+	p, err := params(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.backups.EnsureConfig(ctx, p); err != nil {
+		return nil, err
+	}
+	if err := s.backups.StanzaUpgrade(ctx, stanza); err != nil {
+		return nil, err
+	}
+	if err := s.backups.Check(ctx, stanza); err != nil {
+		return nil, err
+	}
+	return []string{"pgBackRest stanza upgraded to the new cluster", "pgBackRest check passed (WAL archiving reaches the repo)"}, nil
 }
 
 const upgradeJobTimeout = 24 * time.Hour

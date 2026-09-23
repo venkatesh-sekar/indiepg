@@ -225,3 +225,69 @@ func TestEnsureConfigured_DoesNotLeakSecretIntoStanzaArgv(t *testing.T) {
 		require.NotContains(t, joined, "s3cr3t", "the S3 secret must never appear in a command argv")
 	}
 }
+
+func TestConfigInstalled(t *testing.T) {
+	m := newProvisionManager(t, exec.NewFakeRunner())
+
+	// Nothing on disk yet: not installed.
+	ok, err := m.ConfigInstalled()
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// A hand-written file without our marker is not an indiepg-managed repo.
+	require.NoError(t, os.WriteFile(m.ConfigPath(), []byte("[global]\n"), 0o600))
+	ok, err = m.ConfigInstalled()
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Once indiepg has written its managed config, it reports installed.
+	require.NoError(t, os.Remove(m.ConfigPath()))
+	_, err = m.EnsureConfig(context.Background(), baseS3Params())
+	require.NoError(t, err)
+	ok, err = m.ConfigInstalled()
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestStanzaUpgradeAndCheck_RunAgainstManagedConfig(t *testing.T) {
+	runner := exec.NewFakeRunner().
+		On("stanza-upgrade", exec.FakeResponse{Stdout: "ok"}).
+		On(" check", exec.FakeResponse{Stdout: "ok"})
+	m := newProvisionManager(t, runner)
+
+	require.NoError(t, m.StanzaUpgrade(context.Background(), "main"))
+	require.NoError(t, m.Check(context.Background(), "main"))
+
+	calls := runner.Calls()
+	require.Len(t, calls, 2)
+	require.Equal(t, []string{"--config=" + m.ConfigPath(), "--stanza=main", "stanza-upgrade"}, calls[0].Args)
+	require.Equal(t, []string{"--config=" + m.ConfigPath(), "--stanza=main", "check"}, calls[1].Args)
+	for _, c := range calls {
+		require.Equal(t, pgUser, c.AsUser)
+	}
+}
+
+func TestStanzaUpgradeAndCheck_SurfaceFailureWithStderr(t *testing.T) {
+	runner := exec.NewFakeRunner().
+		On("stanza-upgrade", exec.FakeResponse{ExitCode: 1, Err: core.ExecError("exit 1").WithDetail("stderr", "ERROR: [055]: unable to load info file")}).
+		On(" check", exec.FakeResponse{ExitCode: 1, Err: core.ExecError("exit 1").WithDetail("stderr", "ERROR: [082]: WAL segment was not archived")})
+	m := newProvisionManager(t, runner)
+
+	err := m.StanzaUpgrade(context.Background(), "main")
+	require.Error(t, err)
+	ce, ok := core.AsError(err)
+	require.True(t, ok)
+	require.Contains(t, ce.Message, "stanza-upgrade")
+	require.NotEmpty(t, ce.Hint)
+	require.Contains(t, ce.Details["stderr"], "unable to load info file")
+
+	err = m.Check(context.Background(), "main")
+	require.Error(t, err)
+	ce, ok = core.AsError(err)
+	require.True(t, ok)
+	require.Contains(t, ce.Message, "check")
+	require.NotEmpty(t, ce.Hint)
+	require.Contains(t, ce.Details["stderr"], "not archived")
+
+	require.Error(t, m.StanzaUpgrade(context.Background(), "bad stanza"), "stanza names are validated")
+}

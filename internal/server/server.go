@@ -269,31 +269,9 @@ func (s *Server) ensureBackupConfigured(ctx context.Context, cfg config.Config) 
 		s.backups.Reconfigure(cfg, backupOwnerFor(ctx, s.store, cfg, s.log))
 	}
 
-	dataDir, err := s.pg.DataDirectory(ctx)
+	params, err := s.backupConfigParams(ctx, cfg)
 	if err != nil {
-		return false, core.InternalError("server: discover Postgres data directory for backup config").Wrap(err)
-	}
-	port, err := s.pg.Port(ctx)
-	if err != nil {
-		return false, core.InternalError("server: discover Postgres port for backup config").Wrap(err)
-	}
-
-	params := backup.ConfigParams{
-		Stanza:        cfg.Stanza,
-		Endpoint:      cfg.Backup.Endpoint,
-		Region:        cfg.Backup.Region,
-		Bucket:        cfg.Backup.Bucket,
-		Prefix:        cfg.Backup.Prefix,
-		AccessKey:     cfg.Backup.AccessKey,
-		SecretKey:     cfg.Backup.SecretKey,
-		UseSSL:        cfg.Backup.UseSSL,
-		URIStyle:      cfg.Backup.URIStyle,
-		RetentionDays: cfg.RetentionDays,
-		CipherPass:    cfg.Backup.CipherPass,
-		PGDataDir:     dataDir,
-		PGPort:        port,
-		PGSocketDir:   cfg.PGSocketDir,
-		ProcessMax:    backup.DefaultProcessMax(),
+		return false, err
 	}
 
 	// Provision in the order pgBackRest requires (ported from server-management):
@@ -324,6 +302,37 @@ func (s *Server) ensureBackupConfigured(ctx context.Context, cfg config.Config) 
 	}
 
 	return prefixChanged || cfgChanged || archChanged, nil
+}
+
+// backupConfigParams builds the pgBackRest config params from cfg plus the live
+// Postgres data directory and port, so Postgres must be reachable.
+func (s *Server) backupConfigParams(ctx context.Context, cfg config.Config) (backup.ConfigParams, error) {
+	dataDir, err := s.pg.DataDirectory(ctx)
+	if err != nil {
+		return backup.ConfigParams{}, core.InternalError("server: discover Postgres data directory for backup config").Wrap(err)
+	}
+	port, err := s.pg.Port(ctx)
+	if err != nil {
+		return backup.ConfigParams{}, core.InternalError("server: discover Postgres port for backup config").Wrap(err)
+	}
+
+	return backup.ConfigParams{
+		Stanza:        cfg.Stanza,
+		Endpoint:      cfg.Backup.Endpoint,
+		Region:        cfg.Backup.Region,
+		Bucket:        cfg.Backup.Bucket,
+		Prefix:        cfg.Backup.Prefix,
+		AccessKey:     cfg.Backup.AccessKey,
+		SecretKey:     cfg.Backup.SecretKey,
+		UseSSL:        cfg.Backup.UseSSL,
+		URIStyle:      cfg.Backup.URIStyle,
+		RetentionDays: cfg.RetentionDays,
+		CipherPass:    cfg.Backup.CipherPass,
+		PGDataDir:     dataDir,
+		PGPort:        port,
+		PGSocketDir:   cfg.PGSocketDir,
+		ProcessMax:    backup.DefaultProcessMax(),
+	}, nil
 }
 
 // ensureNamespacedBackupPrefix makes a remote backup target collision-proof when

@@ -50,6 +50,13 @@ export function BackupStorageForm({
 
   const [secretIsSet, setSecretIsSet] = useState(initial.backup_secret_is_set);
   const [cipherIsSet, setCipherIsSet] = useState(initial.backup_cipher_is_set);
+  // The repo location last saved. The passphrase is write-once per repo, so it
+  // can only be changed together with a move to a new endpoint/bucket/prefix.
+  const [savedRepo, setSavedRepo] = useState({
+    endpoint: b.endpoint,
+    bucket: b.bucket,
+    prefix: b.prefix,
+  });
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
@@ -79,7 +86,8 @@ export function BackupStorageForm({
     // Write-only secrets: only send when the operator typed a new value, so a
     // blank field preserves the stored credential rather than clearing it.
     if (secretKey) backup.secret_key = secretKey;
-    if (cipherPass) backup.cipher_pass = cipherPass;
+    // A locked passphrase (repo already initialised) is never sent.
+    if (cipherPass && !cipherLocked) backup.cipher_pass = cipherPass;
 
     const req: UpdateConfigRequest = { retention_days: retentionDays, backup };
 
@@ -87,6 +95,11 @@ export function BackupStorageForm({
       const res = await api.updateConfig(req);
       setSecretIsSet(res.backup_secret_is_set);
       setCipherIsSet(res.backup_cipher_is_set);
+      setSavedRepo({
+        endpoint: res.config.backup.endpoint,
+        bucket: res.config.backup.bucket,
+        prefix: res.config.backup.prefix,
+      });
       setSecretKey("");
       setCipherPass("");
       setConfigured(res.backup_configured ?? null);
@@ -111,6 +124,11 @@ export function BackupStorageForm({
   };
 
   const hasTarget = endpoint.trim() !== "" || bucket.trim() !== "";
+  const repoMoved =
+    endpoint.trim() !== savedRepo.endpoint ||
+    bucket.trim() !== savedRepo.bucket ||
+    prefix.trim() !== savedRepo.prefix;
+  const cipherLocked = cipherIsSet && !repoMoved;
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-5">
@@ -325,12 +343,31 @@ export function BackupStorageForm({
               value={cipherPass}
               autoComplete="new-password"
               spellCheck={false}
-              placeholder={cipherIsSet ? "Leave blank to keep current" : "Encrypt backups at rest"}
+              placeholder={
+                cipherLocked
+                  ? "Locked for this repository"
+                  : cipherIsSet
+                    ? "Enter a passphrase for the new repository"
+                    : "Encrypt backups at rest"
+              }
+              readOnly={cipherLocked}
+              disabled={cipherLocked}
               aria-describedby="backup-cipher-desc"
               onChange={(e) => setCipherPass(e.target.value)}
             />
             <FieldDescription id="backup-cipher-desc">
-              Enables AES-256 encryption of the backup repository.{" "}
+              {cipherLocked ? (
+                <>
+                  Encryption settings can&apos;t change after the repository is initialised —
+                  existing backups would become unreadable. To use a new passphrase, start a new
+                  repository by changing the prefix.{" "}
+                </>
+              ) : (
+                <>
+                  Enables AES-256 encryption of the backup repository. It can&apos;t be changed
+                  once the repository is initialised.{" "}
+                </>
+              )}
               <strong>Keep it safe</strong> — without it, encrypted backups can never be restored.
             </FieldDescription>
           </Field>
