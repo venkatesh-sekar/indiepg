@@ -234,6 +234,22 @@ func (m *Manager) BackupPrepared(ctx context.Context, t Type, prepare func(conte
 	return m.backupLocked(ctx, stanza, BackupCmd(stanza, t), t)
 }
 
+// WithBackupGuard runs fn while holding the backup single-flight guard, for
+// repo-touching work that is not itself a backup: re-rendering the pgBackRest
+// config and running stanza-create on a settings save, or stanza-upgrade/check
+// after a major upgrade. Either would collide with a running backup's stanza
+// lock (or rewrite its config mid-run), and a restore holds the same guard for
+// its whole run. Like the backup paths it only TryLocks: when the guard is held
+// it returns CodeConflict at once and never runs fn, so it cannot deadlock.
+func (m *Manager) WithBackupGuard(ctx context.Context, fn func(context.Context) error) error {
+	if !m.backupMu.TryLock() {
+		return core.ConflictError("a backup or restore is running; refusing to touch the backup repo now").
+			WithHint("wait for the running backup or restore to finish, then retry")
+	}
+	defer m.backupMu.Unlock()
+	return fn(ctx)
+}
+
 // backupLocked is Backup's body. The caller must hold backupMu (Backup, or a
 // Restore taking its pre-restore safety backup under the guard it already holds).
 func (m *Manager) backupLocked(ctx context.Context, stanza string, spec exec.RunSpec, t Type) (core.Result, error) {

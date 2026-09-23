@@ -727,6 +727,12 @@ func (s *Server) upgradeBackup(ctx context.Context) error {
 // stanza-upgrade, then `check` to prove archiving reaches the repo. It is a
 // no-op when backups were never configured. params is only called when needed
 // (it discovers the live data directory).
+//
+// The config rewrite, stanza-upgrade and check run under the backup
+// single-flight guard, like every other config self-heal, so they never race a
+// backup's stanza lock. A backup that started mid-upgrade fails fast against the
+// changed cluster, so a held guard is retried (TryLock only, never blocking) for
+// up to upgradeStanzaGuardWait before the phase fails.
 func (s *Server) upgradeBackupStanza(ctx context.Context, stanza string, params func(context.Context) (backup.ConfigParams, error)) ([]string, error) {
 	installed, err := s.backups.ConfigInstalled()
 	if err != nil {
@@ -739,17 +745,40 @@ func (s *Server) upgradeBackupStanza(ctx context.Context, stanza string, params 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.backups.EnsureConfig(ctx, p); err != nil {
-		return nil, err
+	run := func(ctx context.Context) error {
+		if _, err := s.backups.EnsureConfig(ctx, p); err != nil {
+			return err
+		}
+		if err := s.backups.StanzaUpgrade(ctx, stanza); err != nil {
+			return err
+		}
+		return s.backups.Check(ctx, stanza)
 	}
-	if err := s.backups.StanzaUpgrade(ctx, stanza); err != nil {
-		return nil, err
+	deadline := time.Now().Add(upgradeStanzaGuardWait)
+	for {
+		err = s.backups.WithBackupGuard(ctx, run)
+		if core.CodeOf(err) != core.CodeConflict || !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(upgradeStanzaGuardPoll):
+		}
 	}
-	if err := s.backups.Check(ctx, stanza); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return []string{"pgBackRest stanza upgraded to the new cluster", "pgBackRest check passed (WAL archiving reaches the repo)"}, nil
 }
+
+// upgradeStanzaGuardWait bounds how long the upgrade's stanza-upgrade waits for
+// a running backup to release the backup guard; upgradeStanzaGuardPoll is the
+// retry interval. Variables so tests can shorten them.
+var (
+	upgradeStanzaGuardWait = 10 * time.Minute
+	upgradeStanzaGuardPoll = 2 * time.Second
+)
 
 const upgradeJobTimeout = 24 * time.Hour
 

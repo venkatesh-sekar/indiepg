@@ -198,7 +198,10 @@ func New(opts Options) (*Server, error) {
 	// upgrade/restart re-applies a backup target configured in a prior run. Best
 	// effort: a failure (Postgres down, not root, bad credentials) only logs —
 	// the panel still serves, and a later config save re-attempts it.
-	if _, berr := srv.ensureBackupConfigured(connectCtx, srv.cfg); berr != nil {
+	if berr := srv.backups.WithBackupGuard(connectCtx, func(ctx context.Context) error {
+		_, cerr := srv.ensureBackupConfigured(ctx, srv.cfg)
+		return cerr
+	}); berr != nil {
 		log.Warn("could not configure pgBackRest from stored settings; backups may be unavailable until fixed", "err", berr)
 	}
 

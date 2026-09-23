@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -108,4 +109,41 @@ func TestUpgradeBackupStanzaSkipsWhenBackupsNotConfigured(t *testing.T) {
 	require.NotEmpty(t, steps)
 	require.False(t, called, "no live-Postgres discovery when backups are not configured")
 	require.Zero(t, runner.CallCount())
+}
+
+// The post-upgrade stanza-upgrade runs under the backup guard: while a backup
+// (or restore) holds it, nothing touches the repo, and once the bounded wait
+// expires the phase fails with the conflict rather than blocking forever.
+func TestUpgradeBackupStanzaWaitsForBackupGuard(t *testing.T) {
+	wait, poll := upgradeStanzaGuardWait, upgradeStanzaGuardPoll
+	upgradeStanzaGuardWait, upgradeStanzaGuardPoll = 50*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { upgradeStanzaGuardWait, upgradeStanzaGuardPoll = wait, poll })
+
+	runner := exec.NewFakeRunner()
+	srv, repo := stanzaUpgradeServer(t, runner, true)
+	params := fixedParams(localParams(repo, "/var/lib/postgresql/17/main"))
+
+	// Guard held for the whole wait: conflict, and pgBackRest never runs.
+	err := srv.backups.WithBackupGuard(context.Background(), func(ctx context.Context) error {
+		_, uerr := srv.upgradeBackupStanza(ctx, "main", params)
+		return uerr
+	})
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+	require.Empty(t, runner.Calls())
+
+	// Guard released mid-wait: the phase proceeds.
+	upgradeStanzaGuardWait = 5 * time.Second
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = srv.backups.WithBackupGuard(context.Background(), func(context.Context) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	time.AfterFunc(30*time.Millisecond, func() { close(release) })
+	_, err = srv.upgradeBackupStanza(context.Background(), "main", params)
+	require.NoError(t, err)
+	require.Equal(t, []string{"stanza-upgrade", "check"}, commandsRun(runner.Calls()))
 }

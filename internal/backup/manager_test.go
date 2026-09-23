@@ -914,3 +914,39 @@ func TestManagerRestore_InvalidTarget(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
 }
+
+// TestManagerWithBackupGuard_ConflictsWithRunningBackup proves non-backup repo
+// work (config self-heal on a settings save, stanza-upgrade after a major
+// upgrade) is refused with a clean conflict while a backup holds the guard, never
+// runs fn, and runs normally once the guard is free.
+func TestManagerWithBackupGuard_ConflictsWithRunningBackup(t *testing.T) {
+	ctx := context.Background()
+	fake := exec.NewFakeRunner()
+	fake.On("backup", exec.FakeResponse{Stdout: "completed"})
+	fake.On("info", exec.FakeResponse{Stdout: sampleInfoJSON})
+	gate := newGateRunner(fake)
+	st := newTestStore(t)
+	m := New(Options{Runner: gate, Store: st, Config: testConfig(), Logger: core.Discard()})
+
+	_, err := m.StartBackup(ctx, TypeFull)
+	require.NoError(t, err)
+	<-gate.started
+
+	ran := false
+	err = m.WithBackupGuard(ctx, func(context.Context) error { ran = true; return nil })
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+	require.False(t, ran, "fn must not run while a backup holds the guard")
+
+	close(gate.release)
+	require.Eventually(t, func() bool {
+		return m.WithBackupGuard(ctx, func(context.Context) error { ran = true; return nil }) == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	require.True(t, ran)
+
+	// While fn holds the guard, a backup is the clean overlap conflict.
+	err = m.WithBackupGuard(ctx, func(ctx context.Context) error {
+		_, berr := m.Backup(ctx, TypeIncr)
+		return berr
+	})
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+}

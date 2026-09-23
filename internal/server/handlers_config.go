@@ -326,7 +326,19 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	// failure does NOT fail the request — it is surfaced as a non-fatal warning so
 	// the operator can fix the underlying cause (Postgres down, bad credentials)
 	// and re-save. Never echo secrets in the warning (typed errors are curated).
-	if changed, perr := s.ensureBackupConfigured(ctx, cfg); perr != nil {
+	//
+	// It runs under the backup single-flight guard: stanza-create (and a config
+	// rewrite) would collide with a running backup's stanza lock, and a restore
+	// holds the guard for its whole run. A held guard surfaces as the same
+	// non-fatal warning; the next backup re-applies the saved config under the
+	// guard anyway.
+	var changed bool
+	perr := s.backups.WithBackupGuard(ctx, func(ctx context.Context) error {
+		var cerr error
+		changed, cerr = s.ensureBackupConfigured(ctx, cfg)
+		return cerr
+	})
+	if perr != nil {
 		s.audit(ctx, "configure_backup", "pgbackrest", "failure", "configure pgBackRest failed", core.CodeOf(perr))
 		ae, _ := toAPIError(perr)
 		resp["backup_configured"] = false

@@ -114,3 +114,33 @@ func TestUpdateConfigAllowsCipherChangeWithNewRepoPrefix(t *testing.T) {
 	require.Equal(t, "new-pass", saved.Backup.CipherPass)
 	require.Equal(t, "/indiepg/two", saved.Backup.Prefix)
 }
+
+// A settings save while a backup (or restore) holds the backup guard must not
+// run stanza-create against the busy repo: the config still saves, and the
+// pgBackRest re-apply is reported as the non-fatal "busy" warning.
+func TestUpdateConfigBackupReapplyRespectsBackupGuard(t *testing.T) {
+	srv, token := cipherTestServer(t, "")
+	held, release := make(chan struct{}), make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.backups.WithBackupGuard(context.Background(), func(context.Context) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	rec := putCipher(t, srv, token, map[string]any{"bucket": "bkt"})
+	close(release)
+	<-done
+
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	var env struct {
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+	resp := env.Data
+	require.Equal(t, false, resp["backup_configured"])
+	require.Contains(t, resp["backup_warning"], "backup or restore is running")
+}
