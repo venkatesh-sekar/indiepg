@@ -136,6 +136,15 @@ func Classify(sql string) Classification {
 		cls.Class = ClassUnknown
 	}
 
+	// SELECT ... INTO (also reachable via WITH ... SELECT ... INTO and EXPLAIN
+	// ANALYZE SELECT ... INTO) creates a new table from the result, so it is a
+	// write even though it leads with a read verb. INTO is a reserved word, so an
+	// unquoted depth-0 INTO in a read-classified statement is always this clause.
+	// A plain EXPLAIN of one is also refused: conservative, never widening.
+	if cls.Class == ClassRead && hasTopLevelInto(toks) {
+		cls.Class = ClassWrite
+	}
+
 	// Destructive detection is independent of read/write class but only relevant
 	// for write/DDL statements.
 	if cls.Class == ClassWrite || cls.Class == ClassDDL {
@@ -519,6 +528,17 @@ func limitInjectable(toks []token) bool {
 // carrying both LIMIT and FETCH), so a valid FETCH-bounded read must run verbatim.
 func hasTopLevelRowBound(toks []token) bool {
 	return hasTopLevelLimit(toks) || hasTopLevelFetch(toks)
+}
+
+// hasTopLevelInto reports whether an unquoted INTO word appears at parenthesis
+// depth 0 (the SELECT ... INTO new_table clause).
+func hasTopLevelInto(toks []token) bool {
+	for _, t := range toks {
+		if t.depth == 0 && t.isWord("INTO") {
+			return true
+		}
+	}
+	return false
 }
 
 // hasTopLevelLimit reports whether a LIMIT clause appears at parenthesis depth 0.

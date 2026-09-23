@@ -100,3 +100,19 @@ func TestPoolsNilWhenNotConnected(t *testing.T) {
 	// Close on an unconnected manager is a safe no-op.
 	require.NotPanics(t, m.Close)
 }
+
+// Read-only pools reset session state when a connection goes back to the pool,
+// so a GUC flipped by one caller (e.g. set_config(..., false)) cannot leak to
+// the next. The privileged pool is left alone.
+func TestPoolConfig_ReadOnlyResetsSessionOnRelease(t *testing.T) {
+	ro, err := poolConfig(connConfig{SocketDir: "/s", Database: "postgres", User: ReadOnlyRole}, 2)
+	require.NoError(t, err)
+	require.NotNil(t, ro.AfterConnect)
+	require.NotNil(t, ro.AfterRelease, "read-only pool must reset session state on release")
+	require.Equal(t, int32(2), ro.MaxConns)
+
+	priv, err := poolConfig(connConfig{SocketDir: "/s", Database: "postgres", User: AdminRole}, 2)
+	require.NoError(t, err)
+	require.Nil(t, priv.AfterConnect)
+	require.Nil(t, priv.AfterRelease)
+}

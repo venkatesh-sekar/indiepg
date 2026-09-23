@@ -10,7 +10,8 @@ import (
 
 // The table explorer: server-side filtered/sorted/paginated row browsing for
 // the Data page. Everything here rides the read-only path (indiepg_readonly
-// role + statement_timeout via acquireRead). SQL is built from validated,
+// role, in a READ ONLY transaction with a local statement_timeout that is
+// always rolled back, via acquireRead). SQL is built from validated,
 // QuoteIdent-quoted identifiers with every user value bound as a parameter —
 // a filter value can never reach the SQL text.
 

@@ -191,3 +191,53 @@ func TestReadOnlyPool_StatementTimeoutEnforced(t *testing.T) {
 	require.NoError(t, err,
 		"the privileged pool must not impose the read pool's statement_timeout")
 }
+
+// TestExecuteRead_SetConfigDoesNotPersist proves the query box cannot disable
+// its own guard rails: a session-level set_config(..., false) issued through
+// ExecuteRead is reverted when the call's read-only transaction rolls back, and
+// the pool resets session state on release, so neither statement_timeout nor
+// default_transaction_read_only leaks to later calls on the same pooled
+// connection. The pool is shrunk to one connection so every call reuses it.
+func TestExecuteRead_SetConfigDoesNotPersist(t *testing.T) {
+	sock := os.Getenv("INDIEPG_TEST_SOCKET")
+	if sock == "" {
+		t.Skip("set INDIEPG_TEST_SOCKET to a cluster provisioned with the indiepg roles")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	m := New(Options{Config: config.Config{
+		PGSocketDir:      sock,
+		StatementTimeout: 250 * time.Millisecond,
+	}})
+	pool, err := m.openPool(ctx, connConfig{
+		SocketDir:        sock,
+		Database:         defaultConnectDatabase,
+		User:             ReadOnlyRole,
+		StatementTimeout: 250 * time.Millisecond,
+	}, 1)
+	require.NoError(t, err)
+	m.readPool = pool
+	defer pool.Close()
+
+	_, err = m.ExecuteRead(ctx, "SELECT set_config('statement_timeout','0',false), "+
+		"set_config('default_transaction_read_only','off',false)")
+	require.NoError(t, err)
+
+	rows, err := m.ExecuteRead(ctx, "SELECT current_setting('statement_timeout'), "+
+		"current_setting('default_transaction_read_only'), current_setting('transaction_read_only')")
+	require.NoError(t, err)
+	require.Equal(t, 1, rows.RowCount)
+	require.Equal(t, []any{"250ms", "on", "on"}, rows.Rows[0])
+
+	// The timeout still bites on the very connection the set_config ran on.
+	_, err = m.ExecuteRead(ctx, "SELECT pg_sleep(5)")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "statement timeout")
+
+	// SELECT ... INTO is refused by the read-only transaction even if the guard
+	// were bypassed.
+	_, err = m.ExecuteRead(ctx, "SELECT 1 AS x INTO TEMP indiepg_ro_into_probe")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "read-only transaction")
+}
