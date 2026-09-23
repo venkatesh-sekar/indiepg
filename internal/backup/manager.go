@@ -47,6 +47,14 @@ type Manager struct {
 	// (CodeConflict) with no failure row, never a false alarm.
 	backupMu sync.Mutex
 
+	// restoreMu is the process-local single-flight guard for the restore paths
+	// (the destructive Restore and the deep restore-test). A retried request (for
+	// example after a client timeout) must get a clean conflict, never a second
+	// overwrite of the live cluster or a second scratch restore. Held via TryLock.
+	// Lock order when both are held: restoreMu, then backupMu (both TryLock, so an
+	// overlap is refused rather than blocking).
+	restoreMu sync.Mutex
+
 	// outcomeMu guards lastOutcome, the most recent backup result observed this
 	// process. The immediate backup-failed alert is normally derived from the
 	// newest backup_history row, but recordBackup is best-effort — if a failed
@@ -191,6 +199,16 @@ func (m *Manager) Info(ctx context.Context) ([]BackupInfo, error) {
 // runs pgBackRest. A pgBackRest failure is recorded as a failed history row and
 // returned as the underlying exec error.
 func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
+	return m.BackupPrepared(ctx, t, nil)
+}
+
+// BackupPrepared is Backup with a prepare step (the caller's pgBackRest config
+// self-heal, which runs stanza-create) run while holding the single-flight
+// guard, before ownership and pgBackRest. Running prepare outside the guard let
+// a second trigger's stanza-create collide with a running backup's stanza lock
+// and fail with a confusing error instead of the clean overlap conflict. A nil
+// prepare is skipped; a prepare error is returned as-is and nothing is recorded.
+func (m *Manager) BackupPrepared(ctx context.Context, t Type, prepare func(context.Context) error) (core.Result, error) {
 	stanza := m.config().Stanza
 	if err := validateStanza(stanza); err != nil {
 		return core.Result{}, err
@@ -208,7 +226,17 @@ func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
 			WithHint("backups run one at a time; the in-progress backup will finish on its own")
 	}
 	defer m.backupMu.Unlock()
+	if prepare != nil {
+		if err := prepare(ctx); err != nil {
+			return core.Result{}, err
+		}
+	}
+	return m.backupLocked(ctx, stanza, BackupCmd(stanza, t), t)
+}
 
+// backupLocked is Backup's body. The caller must hold backupMu (Backup, or a
+// Restore taking its pre-restore safety backup under the guard it already holds).
+func (m *Manager) backupLocked(ctx context.Context, stanza string, spec exec.RunSpec, t Type) (core.Result, error) {
 	// Single-writer ownership: claim (or verify mine), then heartbeat. A foreign
 	// non-stale owner returns *core.OwnershipError and stops us cold.
 	if err := m.acquireForWrite(ctx); err != nil {
@@ -216,7 +244,7 @@ func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
 	}
 
 	started := time.Now().UTC()
-	rec, runErr := m.executeBackup(ctx, stanza, t, started)
+	rec, runErr := m.executeBackup(ctx, spec, t, started)
 
 	// Persist the terminal row regardless of outcome, on a detached context: a
 	// shutdown that cancels the operation ctx must not also drop the record of how
@@ -245,6 +273,13 @@ func (m *Manager) Backup(ctx context.Context, t Type) (core.Result, error) {
 // The single-flight guard is acquired here and released by the goroutine, so it
 // spans the entire run exactly as the synchronous Backup's defer does.
 func (m *Manager) StartBackup(ctx context.Context, t Type) (int64, error) {
+	return m.StartBackupPrepared(ctx, t, nil)
+}
+
+// StartBackupPrepared is StartBackup with a prepare step run synchronously under
+// the single-flight guard, before the ownership claim and the "running" row (see
+// BackupPrepared). A prepare error is returned inline and writes no row.
+func (m *Manager) StartBackupPrepared(ctx context.Context, t Type, prepare func(context.Context) error) (int64, error) {
 	stanza := m.config().Stanza
 	if err := validateStanza(stanza); err != nil {
 		return 0, err
@@ -272,6 +307,12 @@ func (m *Manager) StartBackup(ctx context.Context, t Type) (int64, error) {
 			m.backupMu.Unlock()
 		}
 	}()
+
+	if prepare != nil {
+		if err := prepare(ctx); err != nil {
+			return 0, err
+		}
+	}
 
 	// Claim ownership synchronously so a foreign-owner HARD STOP surfaces inline
 	// (no "running" row), mirroring Backup.
@@ -320,7 +361,7 @@ func (m *Manager) StartBackup(ctx context.Context, t Type) (int64, error) {
 				}
 			}
 		}()
-		rec, _ := m.executeBackup(context.Background(), stanza, t, started)
+		rec, _ := m.executeBackup(context.Background(), BackupCmd(stanza, t), t, started)
 		rec.ID = id
 		upCtx, upCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer upCancel()
@@ -338,8 +379,8 @@ func (m *Manager) StartBackup(ctx context.Context, t Type) (int64, error) {
 // On success the record is enriched, best-effort, with stats from `pgbackrest
 // info`. It is shared by the synchronous Backup (which inserts the record) and
 // the asynchronous StartBackup (which updates a pre-inserted "running" row).
-func (m *Manager) executeBackup(ctx context.Context, stanza string, t Type, started time.Time) (store.BackupRecord, error) {
-	_, runErr := m.runner.Run(ctx, BackupCmd(stanza, t))
+func (m *Manager) executeBackup(ctx context.Context, spec exec.RunSpec, t Type, started time.Time) (store.BackupRecord, error) {
+	_, runErr := m.runner.Run(ctx, spec)
 	stopped := time.Now().UTC()
 
 	// Remember this outcome in memory FIRST, independent of the history-row write
@@ -411,7 +452,9 @@ func backupResult(t, stanza string, rec store.BackupRecord, id int64) core.Resul
 // safety backup fails, the restore is a HARD STOP: it returns the failure with
 // recovery instructions and never invokes pgBackRest restore. On success the
 // safety backup label is recorded on the Result ("safety_backup_label") so the
-// operator has an explicit recovery point.
+// operator has an explicit recovery point. If pgBackRest restore itself fails,
+// PostgreSQL is left stopped and a *core.SafetyError carries that label and the
+// exact rollback command.
 //
 // Restore does not write the repo (other than the safety backup), so it verifies
 // (not claims) ownership when an Owner is configured: restoring from a repo owned
@@ -431,6 +474,20 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 	if serr := core.RequireConfirmation("restore stanza "+stanza, stanza, confirmTyped); serr != nil {
 		return core.Result{}, serr
 	}
+
+	// Single-flight: one restore at a time, and never alongside a backup. Holding
+	// the backup guard for the whole restore also keeps a scheduled or manual
+	// backup from starting between the safety backup and the cluster stop, where
+	// it would fail and raise a false backup-failed alert.
+	if !m.restoreMu.TryLock() {
+		return core.Result{}, errRestoreRunning()
+	}
+	defer m.restoreMu.Unlock()
+	if !m.backupMu.TryLock() {
+		return core.Result{}, core.ConflictError("a backup is running; refusing to start a restore now").
+			WithHint("wait for the running backup to finish, then retry the restore; the live cluster was not touched")
+	}
+	defer m.backupMu.Unlock()
 
 	// Verify we own (or the repo is unclaimed by) the repo we restore from.
 	if err := m.verifyForRead(ctx); err != nil {
@@ -453,6 +510,14 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 	safetyLabel, serr := m.takeSafetyBackup(ctx)
 	if serr != nil {
 		return core.Result{}, serr
+	}
+
+	// Check reachability again now that the safety backup exists, before the
+	// cluster is stopped. The safety backup skips auto-expire, but retention can
+	// still move under us (a concurrent expire from another tool), and stopping
+	// Postgres for a restore that cannot reach its target is the worst outcome.
+	if err := m.preflightTargetReachable(ctx, target); err != nil {
+		return core.Result{}, err
 	}
 
 	// Pin the backup set so the recovery target stays reachable even though the
@@ -485,9 +550,12 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 	// Safety ordering:
 	//   - A failed STOP is a HARD STOP before the restore: the data dir is untouched
 	//     and the cluster is still up, so we surface the error and restore nothing.
-	//   - After the restore (success OR failure) we ALWAYS attempt a START, on a
-	//     context detached from cancellation, so a cancelled request or a failed
-	//     restore can never leave the box with PostgreSQL down.
+	//   - A FAILED restore leaves PostgreSQL stopped: the data dir may be
+	//     half-written, and booting it could serve (and accept writes on)
+	//     inconsistent data. The operator gets a safety error with the exact
+	//     rollback to the safety backup instead.
+	//   - After a SUCCESSFUL restore we start the cluster on a context detached
+	//     from cancellation, so a cancelled request never leaves it down.
 	if m.cluster != nil {
 		if serr := m.cluster.StopCluster(ctx); serr != nil {
 			return core.Result{}, core.ExecError(
@@ -495,24 +563,18 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 		}
 	}
 
-	_, runErr := m.runner.Run(ctx, spec)
+	if _, runErr := m.runner.Run(ctx, spec); runErr != nil {
+		m.log.Error("restore failed; PostgreSQL left stopped for a manual rollback", "safety_backup_label", safetyLabel, "error", runErr)
+		return core.Result{}, restoreFailedError(stanza, safetyLabel, runErr)
+	}
 
 	if m.cluster != nil {
 		// Detached so a cancelled operation ctx never leaves PostgreSQL down.
 		startCtx := context.WithoutCancel(ctx)
 		if startErr := m.cluster.StartCluster(startCtx); startErr != nil {
-			if runErr != nil {
-				return core.Result{}, core.InternalError(
-					"restore failed AND restarting PostgreSQL afterwards also failed — manual recovery is required").
-					WithDetail("restore_error", runErr.Error()).
-					WithDetail("start_error", startErr.Error())
-			}
 			return core.Result{}, core.ExecError(
 				"restore completed but restarting PostgreSQL (to replay WAL and promote) failed; start the cluster manually").Wrap(startErr)
 		}
-	}
-	if runErr != nil {
-		return core.Result{}, runErr
 	}
 
 	result := core.Ok("restore completed").
@@ -525,6 +587,43 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 		result = result.WithData("pitr", true)
 	}
 	return result, nil
+}
+
+// restoreFailedError is the HARD-STOP error for a pgBackRest restore that failed
+// after the cluster was stopped. PostgreSQL is deliberately not started on the
+// possibly half-written data dir. The error carries the pre-restore safety
+// backup label and the exact command that rolls the data dir back to it (a delta
+// restore of that set, replaying WAL to the end of the archive, which is the
+// state just before this restore). The hint carries the command because the UI
+// renders hints.
+func restoreFailedError(stanza, safetyLabel string, runErr error) *core.SafetyError {
+	rollback := "sudo -u " + pgUser + " " + pgbackrestBin + " --stanza=" + stanza + " --delta"
+	point := "the newest backup set, which is the pre-restore safety backup"
+	if safetyLabel != "" {
+		rollback += " --set=" + safetyLabel
+		point = "the pre-restore safety backup " + safetyLabel
+	}
+	rollback += " restore"
+	se := core.NewSafetyError(
+		"restore stanza "+stanza,
+		[]string{"a manual rollback to the pre-restore safety backup"},
+		"restore failed; PostgreSQL was NOT started because its data directory may be half-written",
+	)
+	se.Err = se.Err.
+		WithHint("to roll back to "+point+", run `"+rollback+"`, then start PostgreSQL "+
+			"(`sudo pg_ctlcluster <version> main start`). Do not start PostgreSQL before the rollback succeeds.").
+		WithDetail("safety_backup_label", safetyLabel).
+		WithDetail("rollback_command", rollback).
+		WithDetail("restore_error", runErr.Error()).
+		Wrap(runErr)
+	return se
+}
+
+// errRestoreRunning is the single-flight conflict returned when a restore or
+// deep restore-test is already in flight.
+func errRestoreRunning() error {
+	return core.ConflictError("a restore is already running; refusing to start another").
+		WithHint("wait for the running restore or deep restore test to finish, and check its result on the backups page before retrying")
 }
 
 // selectRestoreSet enumerates the available backup sets and returns the label
@@ -779,10 +878,12 @@ func (m *Manager) acquireForWrite(ctx context.Context) error {
 // the operator's recovery point) or, on failure, a HARD-STOP *core.SafetyError
 // carrying recovery instructions — the caller must not proceed with the restore.
 //
-// It reuses Backup, so the safety snapshot is recorded in backup_history and
-// goes through the same single-writer ownership discipline.
+// It reuses Backup's body, so the safety snapshot is recorded in backup_history
+// and goes through the same single-writer ownership discipline. The caller
+// (Restore) already holds backupMu.
 func (m *Manager) takeSafetyBackup(ctx context.Context) (string, error) {
-	res, err := m.Backup(ctx, TypeFull)
+	stanza := m.config().Stanza
+	res, err := m.backupLocked(ctx, stanza, SafetyBackupCmd(stanza), TypeFull)
 	if err != nil {
 		m.log.Error("safety backup before restore failed; refusing to overwrite the live cluster", "error", err)
 		return "", core.NewSafetyError(

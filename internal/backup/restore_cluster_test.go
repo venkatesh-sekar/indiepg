@@ -105,17 +105,31 @@ func TestRestore_StopFailureAbortsBeforeRestore(t *testing.T) {
 	}
 }
 
-// TestRestore_RestoreFailureStillStarts proves that when the restore itself fails,
-// the cluster is still started again so the box is never left down — and the
-// restore error is surfaced.
-func TestRestore_RestoreFailureStillStarts(t *testing.T) {
+// TestRestore_RestoreFailureDoesNotStartAndCarriesRollback proves that when the
+// restore itself fails, Postgres is NOT started on the half-written data dir
+// (it could boot on inconsistent data and accept writes). Instead the operator
+// gets a safety error naming the safety backup and the exact rollback command
+// (P2-9).
+func TestRestore_RestoreFailureDoesNotStartAndCarriesRollback(t *testing.T) {
 	events := &[]string{}
 	m, _ := newRestoreManager(t, events, &recordingCluster{events: events}, core.ExecError("restore boom"))
 
 	_, err := m.Restore(context.Background(), nil, true, "main")
 	require.Error(t, err)
-	require.Equal(t, []string{"stop", "restore", "start"}, *events,
-		"a failed restore must still start the cluster so it is never left down")
+	require.Equal(t, []string{"stop", "restore"}, *events,
+		"a failed restore must leave the cluster stopped, never start it on a half-written PGDATA")
+
+	var se *core.SafetyError
+	require.ErrorAs(t, err, &se)
+	require.Equal(t, core.CodeSafety, core.CodeOf(err))
+	// sampleInfoJSON's newest set is what the safety backup's info refresh reports.
+	const label = "20260102-030000F_20260102-040000I"
+	require.Equal(t, label, se.Err.Details["safety_backup_label"])
+	rollback, _ := se.Err.Details["rollback_command"].(string)
+	require.Contains(t, rollback, "--stanza=main")
+	require.Contains(t, rollback, "--delta --set="+label)
+	require.Contains(t, se.Err.Hint, rollback, "the UI renders the hint, so it must carry the command")
+	require.Contains(t, se.Err.Details["restore_error"], "restore boom")
 }
 
 // TestRestore_StartFailureAfterSuccessfulRestore proves a START failure after a

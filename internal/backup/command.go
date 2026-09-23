@@ -229,6 +229,17 @@ func BackupCmd(stanza string, t Type) exec.RunSpec {
 	}
 }
 
+// SafetyBackupCmd builds the pre-restore safety full backup. It passes
+// --expire-auto=n: pgBackRest otherwise runs retention expiry after every
+// backup, which (with time-based retention and a gap since the last backup) can
+// remove the older full and WAL the restore target the preflight approved needs.
+// Retention catches up on the next regular backup.
+func SafetyBackupCmd(stanza string) exec.RunSpec {
+	spec := BackupCmd(stanza, TypeFull)
+	spec.Args = []string{"--stanza=" + stanza, "--type=" + string(TypeFull), "--expire-auto=n", "backup"}
+	return spec
+}
+
 // RestoreCmd builds the `pgbackrest restore` invocation for a stanza, optional
 // PITR target, and delta mode. It validates the target and returns *core.Error
 // on a conflicting target.

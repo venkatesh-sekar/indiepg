@@ -132,10 +132,11 @@ func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
 		if err != nil {
 			return err
 		}
-		if _, err := s.ensureBackupConfigured(ctx, cfg); err != nil {
-			return err
-		}
-		res, err := s.backups.Backup(ctx, t)
+		// Self-heal under the single-flight guard so an overlap is a clean skip.
+		res, err := s.backups.BackupPrepared(ctx, t, func(ctx context.Context) error {
+			_, cerr := s.ensureBackupConfigured(ctx, cfg)
+			return cerr
+		})
 		if err != nil {
 			if core.CodeOf(err) == core.CodeConflict {
 				s.log.Info("scheduled backup skipped; another backup is already running", "type", string(t))

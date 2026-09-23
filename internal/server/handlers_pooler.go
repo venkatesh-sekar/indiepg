@@ -135,6 +135,7 @@ const exposePoolerConfirm = "EXPOSE"
 // only persisted once the service is confirmed up (see pgbouncer.Manager.Enable).
 func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	s.extendForLongOperation(w) // installs pgbouncer via apt
 
 	var req poolerEnableRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {

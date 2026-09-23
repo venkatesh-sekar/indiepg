@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +142,70 @@ func TestEarliestBackupStart(t *testing.T) {
 // must still skip the safety backup when its label is UNKNOWN (an empty label
 // from a failed post-backup info enrichment) — the newest set is the safety
 // backup regardless, so pinning to it would make an xid recovery unreachable.
+// expiringRunner answers `info` with before until a pgBackRest backup has run,
+// then with after, modelling a safety backup whose expire removed older sets.
+type expiringRunner struct {
+	inner         *exec.FakeRunner
+	before, after string
+	backedUp      bool
+}
+
+func (r *expiringRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	joined := strings.Join(spec.Args, " ")
+	switch {
+	case strings.HasSuffix(joined, " backup"):
+		r.backedUp = true
+	case strings.HasSuffix(joined, " info"):
+		out := r.before
+		if r.backedUp {
+			out = r.after
+		}
+		res, err := r.inner.Run(ctx, spec)
+		res.Stdout = out
+		return res, err
+	}
+	return r.inner.Run(ctx, spec)
+}
+
+func (r *expiringRunner) DryRun() bool { return false }
+
+// TestManagerRestore_SafetyBackupSkipsExpireAndPreflightRerunsBeforeStop proves
+// the safety backup runs with --expire-auto=n, and that reachability is checked
+// again after it: if the repo no longer holds a base for the target, the restore
+// is refused while the live cluster is still up (P2-7).
+func TestManagerRestore_SafetyBackupSkipsExpireAndPreflightRerunsBeforeStop(t *testing.T) {
+	events := &[]string{}
+	fake := exec.NewFakeRunner()
+	fake.On("backup", exec.FakeResponse{Stdout: "ok"})
+	fake.On("restore", exec.FakeResponse{Stdout: "ok"})
+	// After the safety backup only the incr (started 2026-01-02 03:00) is left.
+	var parsed []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(sampleInfoJSON), &parsed))
+	parsed[0]["backup"] = parsed[0]["backup"].([]any)[1:]
+	after, err := json.Marshal(parsed)
+	require.NoError(t, err)
+	runner := &expiringRunner{inner: fake, before: sampleInfoJSON, after: string(after)}
+	m := New(Options{Runner: runner, Store: newTestStore(t), Config: testConfig(),
+		Logger: core.Discard(), Cluster: &recordingCluster{events: events}})
+
+	target := earliestSampleBackupStart.Add(1 * time.Hour)
+	_, err = m.Restore(context.Background(), &RecoveryTarget{Time: &target}, false, "main")
+	require.Error(t, err)
+	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	require.Empty(t, *events, "the cluster must not be stopped once the target is unreachable")
+
+	var sawSafety bool
+	for _, c := range fake.Calls() {
+		joined := strings.Join(c.Args, " ")
+		require.NotContains(t, joined, "restore")
+		if strings.HasSuffix(joined, " backup") {
+			sawSafety = true
+			require.Contains(t, c.Args, "--expire-auto=n")
+		}
+	}
+	require.True(t, sawSafety, "the safety backup must have run")
+}
+
 func TestChooseRestoreSetSkipsSafetyBackup(t *testing.T) {
 	t3 := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC) // newest = the safety backup
 	t2 := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)

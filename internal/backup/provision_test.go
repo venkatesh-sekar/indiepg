@@ -156,6 +156,49 @@ func TestEnsureConfigured_PropagatesStanzaCreateFailure(t *testing.T) {
 	require.NoError(t, statErr)
 }
 
+// stanzaCreateErr runs StanzaCreate against a runner whose stanza-create fails
+// with the given stderr and returns the typed error.
+func stanzaCreateErr(t *testing.T, stderr string) *core.Error {
+	t.Helper()
+	runner := exec.NewFakeRunner().On("stanza-create", exec.FakeResponse{
+		ExitCode: 1, Err: core.ExecError("command failed").WithDetail("stderr", stderr),
+	})
+	m := newProvisionManager(t, runner)
+	err := m.StanzaCreate(context.Background(), "main")
+	require.Error(t, err)
+	pe, ok := core.AsError(err)
+	require.True(t, ok)
+	return pe
+}
+
+// TestStanzaCreate_HintNeverSuggestsStanzaDeleteForBenignFailures proves a lock
+// collision with a running backup, or a bad/rotated S3 key, never tells the
+// operator to run stanza-delete, which permanently deletes every backup (P2-4).
+func TestStanzaCreate_HintNeverSuggestsStanzaDeleteForBenignFailures(t *testing.T) {
+	for name, stderr := range map[string]string{
+		"lock":    "ERROR: [050]: unable to acquire lock on file '/tmp/pgbackrest/main.lock': Resource temporarily unavailable",
+		"s3 auth": "ERROR: [039]: HTTP request failed with 403 (Forbidden)",
+		"generic": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pe := stanzaCreateErr(t, stderr)
+			require.NotContains(t, pe.Hint, "stanza-delete")
+			require.Contains(t, pe.Hint, "credentials")
+			require.Contains(t, pe.Hint, "running backup")
+		})
+	}
+}
+
+// TestStanzaCreate_PartialRepoHintWarnsStanzaDeleteDeletesEverything proves the
+// stanza-delete escape hatch is only mentioned for a detected partial repo, and
+// then only with an explicit data-loss warning.
+func TestStanzaCreate_PartialRepoHintWarnsStanzaDeleteDeletesEverything(t *testing.T) {
+	pe := stanzaCreateErr(t, "ERROR: [055]: archive.info exists but backup.info is missing\n"+
+		"HINT: this may be a symptom of repository corruption!")
+	require.Contains(t, pe.Hint, "stanza-delete")
+	require.Contains(t, pe.Hint, "permanently deletes ALL backups")
+}
+
 func TestEnsureConfigured_RejectsInjectionBeforeAnyWrite(t *testing.T) {
 	runner := exec.NewFakeRunner().On("stanza-create", exec.FakeResponse{Stdout: "ok"})
 	m := newProvisionManager(t, runner)

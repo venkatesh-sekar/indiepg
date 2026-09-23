@@ -190,6 +190,13 @@ func (m *Manager) RestoreTestDeep(ctx context.Context) (core.Result, error) {
 		return core.Result{}, err
 	}
 
+	// Single-flight with Restore: a retried request must not start a second
+	// scratch restore, or run alongside a live restore.
+	if !m.restoreMu.TryLock() {
+		return core.Result{}, errRestoreRunning()
+	}
+	defer m.restoreMu.Unlock()
+
 	// Reading a foreign-owned repo is a HARD STOP (mirrors Restore's read side).
 	if err := m.verifyForRead(ctx); err != nil {
 		return core.Result{}, err

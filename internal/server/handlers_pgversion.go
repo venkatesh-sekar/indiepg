@@ -215,6 +215,7 @@ type preflightResponse struct {
 // preflight outcome for the start guard.
 func (s *Server) handleMajorPreflight(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	s.extendForLongOperation(w) // installs the target packages via apt
 
 	var req majorPreflightRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -704,13 +705,11 @@ func (s *Server) upgradeBackup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.ensureBackupConfigured(ctx, cfg); err != nil {
-		return err
-	}
-	if _, err := s.backups.Backup(ctx, backup.TypeFull); err != nil {
-		return err
-	}
-	return nil
+	_, err = s.backups.BackupPrepared(ctx, backup.TypeFull, func(ctx context.Context) error {
+		_, cerr := s.ensureBackupConfigured(ctx, cfg)
+		return cerr
+	})
+	return err
 }
 
 const upgradeJobTimeout = 24 * time.Hour

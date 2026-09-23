@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -262,18 +263,36 @@ func (m *Manager) stanzaCreate(ctx context.Context, stanza, configPath string) e
 		Timeout: stanzaCreateTimeout,
 	})
 	if err != nil {
+		stderr := ""
+		if inner, ok := core.AsError(err); ok {
+			stderr, _ = inner.Details["stderr"].(string)
+		}
 		out := core.ExecError("backup: stanza-create for %q failed", stanza).
-			WithHint("verify Postgres is running and the S3 credentials/bucket are correct; " +
-				"if it reports an existing or partial repo, run `pgbackrest --stanza=" + stanza + " stanza-delete` and retry")
+			WithHint(stanzaCreateHint(stanza, stderr))
 		// Lift the underlying command's stderr (the precise reason) onto this error
 		// so it reaches the operator at the point of configuration (the settings
 		// save doubles as a connection test), not only the backup-history row.
-		if inner, ok := core.AsError(err); ok {
-			if s, _ := inner.Details["stderr"].(string); s != "" {
-				out = out.WithDetail("stderr", s)
-			}
+		if stderr != "" {
+			out = out.WithDetail("stderr", stderr)
 		}
 		return out.Wrap(err)
 	}
 	return nil
+}
+
+// stanzaCreateHint is the operator guidance for a failed stanza-create. Most
+// failures are harmless and transient (a running backup holds the stanza lock, a
+// wrong or rotated S3 key, an unreachable endpoint), so the default hint is
+// neutral. stanza-delete permanently deletes every backup and WAL archive in the
+// repo, so it is mentioned only when pgBackRest reports a partially initialized
+// repo (an info file missing, error [055]), and then with an explicit warning.
+func stanzaCreateHint(stanza, stderr string) string {
+	hint := "verify Postgres is running and the S3 endpoint, bucket and credentials are correct; " +
+		"if a running backup holds the lock, wait for it to finish and retry"
+	if strings.Contains(stderr, "[055]") && strings.Contains(stderr, ".info") {
+		hint += ". The repo looks partially initialized (an info file is missing). Only if this repo holds " +
+			"no backups you need, `pgbackrest --stanza=" + stanza + " stanza-delete` resets it: " +
+			"WARNING, stanza-delete permanently deletes ALL backups and WAL archives in this repo"
+	}
+	return hint
 }
