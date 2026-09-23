@@ -237,6 +237,30 @@ describe("Migrate mode tabs", () => {
   });
 });
 
+describe("Migrate — whole-cluster overwrite says it resets existing roles", () => {
+  beforeEach(() => {
+    pollState.current = state({});
+  });
+
+  it("explains same-name roles before and in the typed OVERWRITE confirmation", () => {
+    render(<Migrate />);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /whole cluster/i }), { button: 0 });
+
+    // Up front: roles that already exist here stop the migration unless overwrite is on.
+    expect(screen.getByText(/already exists here stops the migration/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/reset roles that already exist here/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "10.0.0.5" } });
+    fireEvent.click(screen.getByLabelText(/reset roles that already exist here/i));
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+
+    // The confirmation names the role consequence, not just the database drop.
+    expect(
+      screen.getByText(/passwords, attributes, and memberships/i),
+    ).toBeInTheDocument();
+  });
+});
+
 describe("Migrate — 'Start another' readies the form for the next run", () => {
   beforeEach(() => {
     pollState.current = state({});

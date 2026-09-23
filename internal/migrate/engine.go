@@ -213,6 +213,8 @@ type PgEngine interface {
 	// surface as benign `ERROR: ... already exists` lines that are tolerated; any
 	// other error:/fatal: line is fatal.
 	RestoreGlobals(ctx context.Context, conn ConnInfo, path string) error
+	// ListRoles returns the names of every role on the server.
+	ListRoles(ctx context.Context, conn ConnInfo) ([]string, error)
 	// Restore runs pg_restore of dumpPath into targetDatabase.
 	Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDatabase string, opts RestoreOpts) error
 	// GrantPanelReadAccess grants indiepg's internal read-only role read access to
@@ -370,6 +372,22 @@ func (e *engine) DatabaseExists(ctx context.Context, conn ConnInfo, name string)
 		return false, err
 	}
 	return out == "1", nil
+}
+
+// ListRoles returns every role name on the server. The names are aggregated as a
+// JSON array so any legal role name (even one containing a newline or '|')
+// round-trips exactly.
+func (e *engine) ListRoles(ctx context.Context, conn ConnInfo) ([]string, error) {
+	out, err := e.psqlScalar(ctx, conn, "postgres",
+		"SELECT coalesce(json_agg(rolname ORDER BY rolname), '[]') FROM pg_roles")
+	if err != nil {
+		return nil, err
+	}
+	var roles []string
+	if err := json.Unmarshal([]byte(out), &roles); err != nil {
+		return nil, core.InternalError("malformed role list from %s", conn.Redacted()).Wrap(err)
+	}
+	return roles, nil
 }
 
 // DatabaseNonEmpty reports whether the database exists and has at least one user

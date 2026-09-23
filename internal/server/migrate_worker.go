@@ -263,6 +263,8 @@ func (s *Server) runDirectJob(id int64, job migrate.Job) {
 	}
 	// Direct pull needs no S3 Service; snapshot it once anyway for a consistent read.
 	orch := migrate.NewOrchestrator(s.migrateEngine, s.migrateService(), nil, workDir, s.log)
+	// Cluster mode replays source globals; re-apply the panel role hardening after.
+	orch.SetPanelRoleHardener(s.pg.HardenPanelRoles)
 	if derr := orch.Direct(ctx, job, rec); derr != nil {
 		s.log.Warn("direct migration failed", "id", id, "err", derr)
 	}
