@@ -147,17 +147,54 @@ func (m *Manager) Connect(ctx context.Context) error {
 	return nil
 }
 
+// readConnResetTimeout bounds the session reset run when a read-only
+// connection is released back to its pool.
+const readConnResetTimeout = 5 * time.Second
+
+// resetReadConnSQL restores a released read-only connection to its startup
+// state: RESET ALL reverts every session GUC (including a statement_timeout or
+// default_transaction_read_only flipped via set_config) to the value from the
+// connection string / role defaults, and the read-only default is re-asserted
+// as AfterConnect does. DISCARD ALL is avoided because it would also drop pgx's
+// cached prepared statements.
+const resetReadConnSQL = "RESET ALL; SET default_transaction_read_only = on"
+
 // openPool builds a pgxpool.Pool for the given connConfig and pings it.
-//
-// For pools that connect as the read-only role, an AfterConnect hook re-asserts
-// the read-only transaction default on every pooled connection as
-// defense-in-depth (see provisionSQL): the authoritative DB-level boundary is the
-// role's lack of write privilege, but re-asserting the GUC at connect time costs
-// nothing and closes the window where a reused connection might have had it
-// flipped off. The hook is gated on the connecting user, so it covers both the
-// main read-only pool and any transient per-database read-only pool, and is never
-// installed on the privileged (admin) pool.
 func (m *Manager) openPool(ctx context.Context, c connConfig, maxConns int32) (*pgxpool.Pool, error) {
+	poolCfg, err := poolConfig(c, maxConns)
+	if err != nil {
+		return nil, err
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, core.InternalError("pg: creating pool").Wrap(err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, core.ExecError("pg: pinging %s as %s", c.Database, c.User).Wrap(err)
+	}
+	return pool, nil
+}
+
+// poolConfig builds the pgxpool config for c. It is pure (no IO) so the hooks
+// installed per role are unit-testable.
+//
+// For pools that connect as the read-only role (the main read pool and any
+// transient per-database read pool), two hooks are installed as
+// defense-in-depth behind the authoritative boundary, which is the role's lack
+// of write privilege (see provisionSQL):
+//   - AfterConnect sets default_transaction_read_only on each NEW connection.
+//     It runs once per physical connection, not on reuse.
+//   - AfterRelease resets session state every time a connection returns to the
+//     pool, so a GUC changed by one caller (e.g. set_config('statement_timeout',
+//     '0', false)) never reaches the next. A connection that cannot be reset is
+//     destroyed rather than reused.
+//
+// The read paths additionally run inside a READ ONLY transaction that is
+// always rolled back (beginReadTx), which reverts session-level set_config
+// changes on its own. Neither hook is installed on the privileged (admin) pool.
+func poolConfig(c connConfig, maxConns int32) (*pgxpool.Config, error) {
 	dsn, err := buildDSN(c)
 	if err != nil {
 		return nil, err
@@ -172,25 +209,21 @@ func (m *Manager) openPool(ctx context.Context, c connConfig, maxConns int32) (*
 
 	if c.User == ReadOnlyRole {
 		poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-			// Re-assert read-only on each new pooled connection. Secondary to the
-			// privilege-denial boundary; a failure here means we cannot vouch for
-			// the connection, so surface it rather than hand back a writable conn.
+			// A failure here means we cannot vouch for the connection, so
+			// surface it rather than hand back a writable conn.
 			if _, err := conn.Exec(ctx, "SET default_transaction_read_only = on"); err != nil {
 				return err
 			}
 			return nil
 		}
+		poolCfg.AfterRelease = func(conn *pgx.Conn) bool {
+			ctx, cancel := context.WithTimeout(context.Background(), readConnResetTimeout)
+			defer cancel()
+			_, err := conn.Exec(ctx, resetReadConnSQL)
+			return err == nil
+		}
 	}
-
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
-	if err != nil {
-		return nil, core.InternalError("pg: creating pool").Wrap(err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, core.ExecError("pg: pinging %s as %s", c.Database, c.User).Wrap(err)
-	}
-	return pool, nil
+	return poolCfg, nil
 }
 
 // Close releases both pools. It is safe to call when not connected and safe to

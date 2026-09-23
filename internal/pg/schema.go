@@ -216,36 +216,45 @@ func (m *Manager) DescribeTable(ctx context.Context, database, schema, table str
 	return info, nil
 }
 
-// queryier is the read surface used for schema browsing: either the pooled
-// connect-database pool or a transient connection to another database. Both the
-// pgxpool.Pool and *pgxpool.Conn satisfy it.
+// queryier is the read surface used for schema browsing and the explorer. A
+// read-only pgx.Tx (from acquireRead) and a pgxpool.Pool both satisfy it.
 type queryier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// acquireRead returns a read-only queryier scoped to database. When database is
-// the pool's connect database, the shared read-only pool is returned directly.
-// Otherwise a transient pool to that database is opened (as the read-only role)
-// and closed by the returned release func, so cross-database browsing still goes
-// through the read-only path.
+// acquireRead returns a read-only queryier scoped to database: a READ ONLY
+// transaction (with a local statement_timeout, see beginReadTx) on the shared
+// read-only pool when database is the pool's connect database, or on a
+// transient pool opened to that database as the read-only role otherwise. The
+// returned release func rolls the transaction back (never commits) and closes
+// any transient pool, so cross-database browsing still goes through the
+// read-only path and leaves no session state behind.
 func (m *Manager) acquireRead(ctx context.Context, database string) (queryier, func(), error) {
-	if database == defaultConnectDatabase {
-		pool := m.ReadPool()
-		if pool == nil {
-			return nil, nil, core.InternalError("pg: not connected")
+	pool := m.ReadPool()
+	closePool := func() {}
+	if database != defaultConnectDatabase {
+		transient, err := m.openPool(ctx, connConfig{
+			SocketDir:        m.socketDir(),
+			Database:         database,
+			User:             ReadOnlyRole,
+			StatementTimeout: m.cfg.StatementTimeout,
+		}, readPoolMaxConns)
+		if err != nil {
+			return nil, nil, core.InternalError("pg: connecting to %s", database).Wrap(err)
 		}
-		return pool, func() {}, nil
+		pool, closePool = transient, transient.Close
+	} else if pool == nil {
+		return nil, nil, core.InternalError("pg: not connected")
 	}
 
-	pool, err := m.openPool(ctx, connConfig{
-		SocketDir:        m.socketDir(),
-		Database:         database,
-		User:             ReadOnlyRole,
-		StatementTimeout: m.cfg.StatementTimeout,
-	}, readPoolMaxConns)
+	tx, err := beginReadTx(ctx, pool, m.cfg.StatementTimeout)
 	if err != nil {
-		return nil, nil, core.InternalError("pg: connecting to %s", database).Wrap(err)
+		closePool()
+		return nil, nil, core.InternalError("pg: starting read transaction on %s", database).Wrap(err)
 	}
-	return pool, pool.Close, nil
+	return tx, func() {
+		_ = tx.Rollback(ctx)
+		closePool()
+	}, nil
 }

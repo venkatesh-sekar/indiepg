@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
 
@@ -35,11 +37,40 @@ type QueryRows struct {
 // silently truncating (which would misreport the result).
 const maxReadRows = 500_000
 
+// txBeginner is the part of *pgxpool.Pool that beginReadTx needs, split out so
+// the transaction setup is unit-testable without a live Postgres.
+type txBeginner interface {
+	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
+}
+
+// beginReadTx opens a READ ONLY transaction and bounds it with a
+// transaction-local statement_timeout. Callers must always Rollback the
+// returned tx (never Commit): rollback also reverts any session-level
+// set_config(...) the SQL made, so a query cannot lift the timeout or the
+// read-only default for later users of the pooled connection. A read-only
+// transaction cannot be switched to read-write from inside itself.
+func beginReadTx(ctx context.Context, b txBeginner, timeout time.Duration) (pgx.Tx, error) {
+	tx, err := b.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	if timeout > 0 {
+		// An integer literal from our own config, never operator input.
+		stmt := fmt.Sprintf("SET LOCAL statement_timeout = %d", timeout.Milliseconds())
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
 // ExecuteRead runs an already-classified read statement on the read-only pool
 // and serializes the result generically (any column set). The caller is
 // responsible for classifying/limiting the SQL via the guard first; this method
-// only executes and serializes. The read-only role plus the pool's
-// statement_timeout bound what this can do and how long it can run.
+// only executes and serializes. The read-only role bounds what this can do; the
+// statement runs inside a READ ONLY transaction with a local statement_timeout
+// that is always rolled back, so nothing it changes outlives the call.
 func (m *Manager) ExecuteRead(ctx context.Context, sql string) (*QueryRows, error) {
 	pool := m.ReadPool()
 	if pool == nil {
@@ -47,13 +78,15 @@ func (m *Manager) ExecuteRead(ctx context.Context, sql string) (*QueryRows, erro
 			WithHint("Postgres is not reachable from the panel")
 	}
 
-	conn, err := pool.Acquire(ctx)
+	tx, err := beginReadTx(ctx, pool, m.cfg.StatementTimeout)
 	if err != nil {
 		return nil, core.InternalError("pg: acquiring read connection").Wrap(err)
 	}
-	defer conn.Release()
+	// Always roll back: this is a read, and rollback reverts any session-level
+	// set_config the statement made.
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := conn.Query(ctx, sql)
+	rows, err := tx.Query(ctx, sql)
 	if err != nil {
 		// A failed query is the operator's SQL error, not an internal fault:
 		// surface it as a CodeExec so the SPA shows the message verbatim.
@@ -62,7 +95,7 @@ func (m *Manager) ExecuteRead(ctx context.Context, sql string) (*QueryRows, erro
 	defer rows.Close()
 
 	fds := rows.FieldDescriptions()
-	tm := conn.Conn().TypeMap()
+	tm := tx.Conn().TypeMap()
 	columns := make([]QueryColumn, len(fds))
 	for i, fd := range fds {
 		typeName := fmt.Sprintf("oid:%d", fd.DataTypeOID)

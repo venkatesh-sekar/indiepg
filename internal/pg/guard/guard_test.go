@@ -66,6 +66,14 @@ func TestClassify(t *testing.T) {
 		{"copy from program is write", "COPY t FROM PROGRAM 'curl http://x'", ClassWrite, false},
 		{"with delete is write", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", ClassWrite, false},
 		{"with insert is write", "WITH x AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM x", ClassWrite, false},
+		// SELECT ... INTO creates a table from the result: a write, not a read.
+		{"select into is write", "SELECT * INTO new_t FROM t", ClassWrite, false},
+		{"select into temp is write", "select id into temp scratch from t", ClassWrite, false},
+		{"select into unlogged is write", "SELECT 1 AS x INTO UNLOGGED TABLE u", ClassWrite, false},
+		{"with select into is write", "WITH c AS (SELECT 1 AS x) SELECT * INTO t2 FROM c", ClassWrite, false},
+		{"explain analyze select into is write", "EXPLAIN ANALYZE SELECT * INTO t2 FROM t", ClassWrite, false},
+		{"into inside string is still read", "SELECT 'INTO x' AS s FROM t", ClassRead, false},
+		{"quoted into identifier is still read", `SELECT "into" FROM t`, ClassRead, false},
 
 		// ddl
 		{"create table", "CREATE TABLE t (id int)", ClassDDL, false},
