@@ -30,6 +30,12 @@ const (
 	// directory. It holds backup data, so it is owner-only (the postgres user):
 	// no group/other access.
 	localRepoDirMode os.FileMode = 0o700
+	// backupSuffix names the copy of the previous managed config kept on every
+	// rewrite. pgBackRest only reads pgbackrest.conf and conf.d/*.conf, so the
+	// .bak is inert.
+	backupSuffix = ".bak"
+	// repoProbeTimeout bounds RepoHoldsStanza's S3 existence check.
+	repoProbeTimeout = 30 * time.Second
 	// stanzaCreateTimeout bounds the stanza-create call, which reaches the repo.
 	stanzaCreateTimeout = 2 * time.Minute
 	// stanzaCheckTimeout bounds `pgbackrest check`, which forces a WAL switch and
@@ -108,6 +114,14 @@ func (m *Manager) EnsureConfig(ctx context.Context, p ConfigParams) (bool, error
 		return false, core.InternalError("backup: read pgBackRest config %q", path).Wrap(err)
 	}
 
+	// Keep the config being replaced as a .bak (same 0600 mode and owner, written
+	// atomically) so a bad change can be rolled back by hand. It is also the only
+	// remaining copy of the old repo's cipher passphrase once the repo moves on.
+	if existing != nil {
+		if err := m.writeConfigFile(path+backupSuffix, existing); err != nil {
+			return false, err
+		}
+	}
 	if err := m.writeConfigFile(path, []byte(desired)); err != nil {
 		return false, err
 	}
@@ -149,6 +163,64 @@ func (m *Manager) ConfigInstalled() (bool, error) {
 		return false, core.InternalError("backup: read pgBackRest config %q", m.ConfigPath()).Wrap(err)
 	}
 	return HasManagedMarker(string(data)), nil
+}
+
+// RepoHoldsStanza reports whether the repository p points at (S3 when a remote
+// target is set, otherwise the local repo path) already holds metadata for
+// p.Stanza, i.e. stanza-create has run there and its info files are encrypted
+// (or not) with whatever cipher was in force at the time. It looks for the
+// stanza's archive.info or backup.info. Any failure to find out (network,
+// permissions) is returned as an error so callers can fail closed; only a
+// definite absence reports false. No secret is logged.
+func (m *Manager) RepoHoldsStanza(ctx context.Context, p ConfigParams) (bool, error) {
+	if err := validateStanza(p.Stanza); err != nil {
+		return false, err
+	}
+	rels := []string{"archive/" + p.Stanza + "/archive.info", "backup/" + p.Stanza + "/backup.info"}
+
+	if !p.RemoteConfigured() {
+		root := p.localRepoPath()
+		for _, rel := range rels {
+			_, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+			if err == nil {
+				return true, nil
+			}
+			if !os.IsNotExist(err) {
+				return false, core.InternalError("backup: check local repo %q for an existing stanza", root).Wrap(err)
+			}
+		}
+		return false, nil
+	}
+
+	store, err := NewS3ObjectStore(S3StoreParams{
+		Endpoint:  p.Endpoint,
+		Region:    p.Region,
+		Bucket:    p.Bucket,
+		AccessKey: p.AccessKey,
+		SecretKey: p.SecretKey,
+		UseSSL:    p.UseSSL,
+		PathStyle: normalizeURIStyle(p.URIStyle) == "path",
+	})
+	if err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, repoProbeTimeout)
+	defer cancel()
+	base := strings.TrimPrefix(normalizeRepoPath(p.Prefix), "/")
+	for _, rel := range rels {
+		key := rel
+		if base != "" {
+			key = base + "/" + rel
+		}
+		_, exists, err := store.StatObject(ctx, key)
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // readNoFollow reads the config file refusing to traverse a symlink at the

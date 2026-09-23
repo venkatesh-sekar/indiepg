@@ -360,7 +360,8 @@ export function BackupStorageForm({
                 <>
                   Encryption settings can&apos;t change after the repository is initialised —
                   existing backups would become unreadable. To use a new passphrase, start a new
-                  repository by changing the prefix.{" "}
+                  repository by changing the prefix to one that has never held backups; a location
+                  that already holds a repository is refused.{" "}
                 </>
               ) : (
                 <>

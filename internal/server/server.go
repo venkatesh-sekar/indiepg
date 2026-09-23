@@ -334,6 +334,7 @@ func (s *Server) backupConfigParams(ctx context.Context, cfg config.Config) (bac
 		PGDataDir:     dataDir,
 		PGPort:        port,
 		PGSocketDir:   cfg.PGSocketDir,
+		LocalRepoPath: s.backups.LocalRepoPath(),
 		ProcessMax:    backup.DefaultProcessMax(),
 	}, nil
 }

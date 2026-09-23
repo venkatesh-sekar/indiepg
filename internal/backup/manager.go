@@ -37,6 +37,8 @@ type Manager struct {
 	// to /etc/pgbackrest and is overridable (tests) so the config-writing path is
 	// exercisable without touching the real system directory.
 	confDir string
+	// localRepo is the local (posix) repo path; see LocalRepoPath.
+	localRepo string
 
 	// mu guards cfg and owner, which Reconfigure swaps when the operator saves new
 	// settings (e.g. wiring an S3 target + ownership guard) without restarting the
@@ -98,6 +100,10 @@ type ClusterController interface {
 	StartCluster(ctx context.Context) error
 }
 
+// LocalRepoPath is the on-disk path of the local (posix) repo, used when no S3
+// target is configured.
+func (m *Manager) LocalRepoPath() string { return m.localRepo }
+
 // config returns the current configuration snapshot under the read lock.
 func (m *Manager) config() config.Config {
 	m.mu.RLock()
@@ -138,6 +144,9 @@ type Options struct {
 	// ConfDir overrides where the managed pgbackrest.conf is written. Empty uses
 	// the default /etc/pgbackrest. Intended for tests.
 	ConfDir string
+	// LocalRepoPath overrides the on-disk path of the local (posix) repo. Empty
+	// uses the default /var/lib/pgbackrest. Intended for tests.
+	LocalRepoPath string
 	// ScratchRoot is the directory under which the deep restore-test creates its
 	// throwaway scratch cluster. Empty uses the OS temp dir. Point it at a volume
 	// with headroom; the deep test never writes anywhere else and always cleans up.
@@ -171,6 +180,7 @@ func New(opts Options) *Manager {
 		owner:        opts.Owner,
 		log:          log,
 		confDir:      confDir,
+		localRepo:    ConfigParams{LocalRepoPath: opts.LocalRepoPath}.localRepoPath(),
 		scratchRoot:  scratchRoot,
 		diskFree:     defaultDiskFree,
 		resolvePGBin: defaultResolvePGBin,
