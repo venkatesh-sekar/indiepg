@@ -231,12 +231,12 @@ func (m *Manager) BackupPrepared(ctx context.Context, t Type, prepare func(conte
 			return core.Result{}, err
 		}
 	}
-	return m.backupLocked(ctx, stanza, t)
+	return m.backupLocked(ctx, stanza, BackupCmd(stanza, t), t)
 }
 
 // backupLocked is Backup's body. The caller must hold backupMu (Backup, or a
 // Restore taking its pre-restore safety backup under the guard it already holds).
-func (m *Manager) backupLocked(ctx context.Context, stanza string, t Type) (core.Result, error) {
+func (m *Manager) backupLocked(ctx context.Context, stanza string, spec exec.RunSpec, t Type) (core.Result, error) {
 	// Single-writer ownership: claim (or verify mine), then heartbeat. A foreign
 	// non-stale owner returns *core.OwnershipError and stops us cold.
 	if err := m.acquireForWrite(ctx); err != nil {
@@ -244,7 +244,7 @@ func (m *Manager) backupLocked(ctx context.Context, stanza string, t Type) (core
 	}
 
 	started := time.Now().UTC()
-	rec, runErr := m.executeBackup(ctx, stanza, t, started)
+	rec, runErr := m.executeBackup(ctx, spec, t, started)
 
 	// Persist the terminal row regardless of outcome, on a detached context: a
 	// shutdown that cancels the operation ctx must not also drop the record of how
@@ -361,7 +361,7 @@ func (m *Manager) StartBackupPrepared(ctx context.Context, t Type, prepare func(
 				}
 			}
 		}()
-		rec, _ := m.executeBackup(context.Background(), stanza, t, started)
+		rec, _ := m.executeBackup(context.Background(), BackupCmd(stanza, t), t, started)
 		rec.ID = id
 		upCtx, upCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer upCancel()
@@ -379,8 +379,8 @@ func (m *Manager) StartBackupPrepared(ctx context.Context, t Type, prepare func(
 // On success the record is enriched, best-effort, with stats from `pgbackrest
 // info`. It is shared by the synchronous Backup (which inserts the record) and
 // the asynchronous StartBackup (which updates a pre-inserted "running" row).
-func (m *Manager) executeBackup(ctx context.Context, stanza string, t Type, started time.Time) (store.BackupRecord, error) {
-	_, runErr := m.runner.Run(ctx, BackupCmd(stanza, t))
+func (m *Manager) executeBackup(ctx context.Context, spec exec.RunSpec, t Type, started time.Time) (store.BackupRecord, error) {
+	_, runErr := m.runner.Run(ctx, spec)
 	stopped := time.Now().UTC()
 
 	// Remember this outcome in memory FIRST, independent of the history-row write
@@ -508,6 +508,14 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 	safetyLabel, serr := m.takeSafetyBackup(ctx)
 	if serr != nil {
 		return core.Result{}, serr
+	}
+
+	// Check reachability again now that the safety backup exists, before the
+	// cluster is stopped. The safety backup skips auto-expire, but retention can
+	// still move under us (a concurrent expire from another tool), and stopping
+	// Postgres for a restore that cannot reach its target is the worst outcome.
+	if err := m.preflightTargetReachable(ctx, target); err != nil {
+		return core.Result{}, err
 	}
 
 	// Pin the backup set so the recovery target stays reachable even though the
@@ -845,7 +853,8 @@ func (m *Manager) acquireForWrite(ctx context.Context) error {
 // and goes through the same single-writer ownership discipline. The caller
 // (Restore) already holds backupMu.
 func (m *Manager) takeSafetyBackup(ctx context.Context) (string, error) {
-	res, err := m.backupLocked(ctx, m.config().Stanza, TypeFull)
+	stanza := m.config().Stanza
+	res, err := m.backupLocked(ctx, stanza, SafetyBackupCmd(stanza), TypeFull)
 	if err != nil {
 		m.log.Error("safety backup before restore failed; refusing to overwrite the live cluster", "error", err)
 		return "", core.NewSafetyError(

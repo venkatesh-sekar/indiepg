@@ -67,6 +67,23 @@ func TestBackupCmd(t *testing.T) {
 	}
 }
 
+// TestSafetyBackupCmd_DisablesAutoExpire proves the pre-restore safety backup
+// never runs pgBackRest's automatic expire, which could remove the older full
+// and WAL the restore target needs (P2-7), while normal backups keep it.
+func TestSafetyBackupCmd_DisablesAutoExpire(t *testing.T) {
+	spec := SafetyBackupCmd("main")
+	require.Equal(t, "pgbackrest", spec.Name)
+	require.Equal(t, "postgres", spec.AsUser)
+	require.Contains(t, spec.Args, "--stanza=main")
+	require.Contains(t, spec.Args, "--type=full")
+	require.Contains(t, spec.Args, "--expire-auto=n")
+	require.Equal(t, "backup", spec.Args[len(spec.Args)-1])
+
+	for _, tt := range []Type{TypeFull, TypeDiff, TypeIncr} {
+		require.NotContains(t, BackupCmd("main", tt).Args, "--expire-auto=n")
+	}
+}
+
 func TestRestoreCmd_Plain(t *testing.T) {
 	spec, err := RestoreCmd("main", nil, false)
 	require.NoError(t, err)
