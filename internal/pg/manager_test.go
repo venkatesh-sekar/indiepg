@@ -62,8 +62,7 @@ func TestProvision_HappyPath(t *testing.T) {
 	// real temp file so ensureSocketAuth can do its (idempotent) edit.
 	hbaFile := filepath.Join(t.TempDir(), "pg_hba.conf")
 	require.NoError(t, os.WriteFile(hbaFile, []byte("local   all   all   peer\n"), 0o640))
-	r.On("hba_file", exec.FakeResponse{Stdout: hbaFile})
-	r.On("pg_reload_conf", exec.FakeResponse{})
+	onSocketAuthFiles(t, r, hbaFile)
 
 	m := newManager(r)
 	pinTuningNoOp(m, r)
@@ -75,12 +74,13 @@ func TestProvision_HappyPath(t *testing.T) {
 	require.Equal(t, "already-applied", res.Data["tuning"])
 	require.Contains(t, strings.Join(res.Statements, "\n"), "host-sized tuning")
 
-	// The managed trust block must have been written ahead of the default rule.
+	// The managed peer-map block must have been written ahead of the default rule.
 	hbaContent, err := os.ReadFile(hbaFile)
 	require.NoError(t, err)
 	require.Contains(t, string(hbaContent), "indiepg managed")
-	require.Contains(t, string(hbaContent), ReadOnlyRole+"   trust")
-	require.Contains(t, string(hbaContent), AdminRole+"   trust")
+	require.Contains(t, string(hbaContent), ReadOnlyRole+"   peer map="+identMapName)
+	require.Contains(t, string(hbaContent), AdminRole+"   peer map="+identMapName)
+	require.NotContains(t, string(hbaContent), "trust\n")
 	require.True(t, strings.Index(string(hbaContent), "indiepg managed") <
 		strings.Index(string(hbaContent), "local   all   all   peer"),
 		"managed block must precede the default peer rule")
@@ -126,8 +126,7 @@ func TestProvision_SecondRunIsIdempotentNoOp(t *testing.T) {
 	// sees the managed block the first run wrote — the real idempotency check.
 	hbaFile := filepath.Join(t.TempDir(), "pg_hba.conf")
 	require.NoError(t, os.WriteFile(hbaFile, []byte("local   all   all   peer\n"), 0o640))
-	r.On("hba_file", exec.FakeResponse{Stdout: hbaFile})
-	r.On("pg_reload_conf", exec.FakeResponse{})
+	onSocketAuthFiles(t, r, hbaFile)
 
 	m := newManager(r)
 	// Tuning is already at the host-sized value on both runs, so it never restarts
@@ -163,6 +162,20 @@ func TestProvision_SecondRunIsIdempotentNoOp(t *testing.T) {
 	// No extra reload was issued on the no-op run.
 	require.Equal(t, reloadsAfterFirst, countReloads(r.Calls()),
 		"a no-op re-run must not reload Postgres config")
+}
+
+// onSocketAuthFiles programs the fake for EnsureSocketAuth: the given pg_hba.conf,
+// a sibling pg_ident.conf, a clean parse check, and a successful reload.
+func onSocketAuthFiles(t *testing.T, r *exec.FakeRunner, hbaFile string) {
+	t.Helper()
+	identFile := filepath.Join(filepath.Dir(hbaFile), "pg_ident.conf")
+	if _, err := os.Stat(identFile); os.IsNotExist(err) {
+		require.NoError(t, os.WriteFile(identFile, nil, 0o640))
+	}
+	r.On("SHOW hba_file", exec.FakeResponse{Stdout: hbaFile})
+	r.On("SHOW ident_file", exec.FakeResponse{Stdout: identFile})
+	r.On("pg_reload_conf", exec.FakeResponse{})
+	r.On("pg_ident_file_mappings", exec.FakeResponse{Stdout: "0"})
 }
 
 // countReloads counts pg_reload_conf invocations in the recorded calls.
@@ -211,8 +224,7 @@ func TestProvision_AppliesGivenProfileNotHardcodedMixed(t *testing.T) {
 	r := exec.NewFakeRunner()
 	hbaFile := filepath.Join(t.TempDir(), "pg_hba.conf")
 	require.NoError(t, os.WriteFile(hbaFile, []byte("local   all   all   peer\n"), 0o640))
-	r.On("hba_file", exec.FakeResponse{Stdout: hbaFile})
-	r.On("pg_reload_conf", exec.FakeResponse{})
+	onSocketAuthFiles(t, r, hbaFile)
 
 	m := newManager(r)
 	pinHostTuning(m, 4096, 4)

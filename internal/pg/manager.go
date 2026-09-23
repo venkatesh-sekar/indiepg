@@ -217,9 +217,9 @@ func (m *Manager) Provision(ctx context.Context, profile WorkloadProfile) (core.
 	}
 
 	// 5. Make the panel's dedicated roles connectable over the local socket.
-	// They have no OS user (peer fails) and no password by design, so add a
-	// tightly scoped trust rule for them to pg_hba.conf and reload. Without this
-	// the panel cannot connect to the Postgres it just provisioned.
+	// They have no OS user and no password by design, so map the root-run panel
+	// to them with peer auth (pg_ident.conf map + pg_hba.conf rule) and reload.
+	// Without this the panel cannot connect to the Postgres it just provisioned.
 	socketAuthChanged, err := m.EnsureSocketAuth(ctx)
 	if err != nil {
 		return core.Result{}, err

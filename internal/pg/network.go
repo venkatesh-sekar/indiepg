@@ -104,6 +104,17 @@ func remoteHBABlock(mode NetworkMode) string {
 // duplicate), while an unmatched/nested marker is ambiguous and therefore a
 // hard stop: guessing where it ends could delete operator-owned HBA rules.
 func findRemoteHBASpans(existing string) ([]remoteHBASpan, error) {
+	spans, reason := findMarkedSpans(existing, remoteHBABegin, remoteHBAEnd)
+	if reason != "" {
+		return nil, malformedRemoteHBAError(reason)
+	}
+	return spans, nil
+}
+
+// findMarkedSpans locates every complete begin/end marker block in a config
+// file by exact marker lines. A non-empty reason reports ambiguous marker
+// damage (unmatched or nested markers) that callers must refuse to rewrite.
+func findMarkedSpans(existing, begin, end string) ([]remoteHBASpan, string) {
 	var spans []remoteHBASpan
 	open := -1
 	for offset := 0; offset < len(existing); {
@@ -115,14 +126,14 @@ func findRemoteHBASpans(existing string) ([]remoteHBASpan, error) {
 		line := strings.TrimSuffix(existing[offset:next], "\n")
 		line = strings.TrimSuffix(line, "\r")
 		switch line {
-		case remoteHBABegin:
+		case begin:
 			if open >= 0 {
-				return nil, malformedRemoteHBAError("a second start marker appears before the first block ends")
+				return nil, "a second start marker appears before the first block ends"
 			}
 			open = offset
-		case remoteHBAEnd:
+		case end:
 			if open < 0 {
-				return nil, malformedRemoteHBAError("an end marker appears without a matching start marker")
+				return nil, "an end marker appears without a matching start marker"
 			}
 			removeEnd := next
 			for removeEnd < len(existing) && (existing[removeEnd] == '\n' || existing[removeEnd] == '\r') {
@@ -134,9 +145,9 @@ func findRemoteHBASpans(existing string) ([]remoteHBASpan, error) {
 		offset = next
 	}
 	if open >= 0 {
-		return nil, malformedRemoteHBAError("a start marker has no matching end marker")
+		return nil, "a start marker has no matching end marker"
 	}
-	return spans, nil
+	return spans, ""
 }
 
 func malformedRemoteHBAError(reason string) error {
@@ -221,23 +232,7 @@ func isLocalListen(listen string) bool {
 }
 
 func (m *Manager) readHBA(ctx context.Context) (string, os.FileInfo, string, error) {
-	out, err := m.runPsql(ctx, defaultConnectDatabase, "SHOW hba_file")
-	if err != nil {
-		return "", nil, "", err
-	}
-	path := strings.TrimSpace(out)
-	if path == "" {
-		return "", nil, "", core.InternalError("pg: could not determine pg_hba.conf path")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", nil, "", core.InternalError("pg: stat pg_hba.conf %q", path).Wrap(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", nil, "", core.InternalError("pg: read pg_hba.conf %q", path).Wrap(err)
-	}
-	return string(data), info, path, nil
+	return m.readServerFile(ctx, "hba_file", "pg_hba.conf")
 }
 
 func (m *Manager) NetworkStatus(ctx context.Context) (NetworkStatus, error) {
