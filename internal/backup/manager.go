@@ -452,7 +452,9 @@ func backupResult(t, stanza string, rec store.BackupRecord, id int64) core.Resul
 // safety backup fails, the restore is a HARD STOP: it returns the failure with
 // recovery instructions and never invokes pgBackRest restore. On success the
 // safety backup label is recorded on the Result ("safety_backup_label") so the
-// operator has an explicit recovery point.
+// operator has an explicit recovery point. If pgBackRest restore itself fails,
+// PostgreSQL is left stopped and a *core.SafetyError carries that label and the
+// exact rollback command.
 //
 // Restore does not write the repo (other than the safety backup), so it verifies
 // (not claims) ownership when an Owner is configured: restoring from a repo owned
@@ -548,9 +550,12 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 	// Safety ordering:
 	//   - A failed STOP is a HARD STOP before the restore: the data dir is untouched
 	//     and the cluster is still up, so we surface the error and restore nothing.
-	//   - After the restore (success OR failure) we ALWAYS attempt a START, on a
-	//     context detached from cancellation, so a cancelled request or a failed
-	//     restore can never leave the box with PostgreSQL down.
+	//   - A FAILED restore leaves PostgreSQL stopped: the data dir may be
+	//     half-written, and booting it could serve (and accept writes on)
+	//     inconsistent data. The operator gets a safety error with the exact
+	//     rollback to the safety backup instead.
+	//   - After a SUCCESSFUL restore we start the cluster on a context detached
+	//     from cancellation, so a cancelled request never leaves it down.
 	if m.cluster != nil {
 		if serr := m.cluster.StopCluster(ctx); serr != nil {
 			return core.Result{}, core.ExecError(
@@ -558,24 +563,18 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 		}
 	}
 
-	_, runErr := m.runner.Run(ctx, spec)
+	if _, runErr := m.runner.Run(ctx, spec); runErr != nil {
+		m.log.Error("restore failed; PostgreSQL left stopped for a manual rollback", "safety_backup_label", safetyLabel, "error", runErr)
+		return core.Result{}, restoreFailedError(stanza, safetyLabel, runErr)
+	}
 
 	if m.cluster != nil {
 		// Detached so a cancelled operation ctx never leaves PostgreSQL down.
 		startCtx := context.WithoutCancel(ctx)
 		if startErr := m.cluster.StartCluster(startCtx); startErr != nil {
-			if runErr != nil {
-				return core.Result{}, core.InternalError(
-					"restore failed AND restarting PostgreSQL afterwards also failed — manual recovery is required").
-					WithDetail("restore_error", runErr.Error()).
-					WithDetail("start_error", startErr.Error())
-			}
 			return core.Result{}, core.ExecError(
 				"restore completed but restarting PostgreSQL (to replay WAL and promote) failed; start the cluster manually").Wrap(startErr)
 		}
-	}
-	if runErr != nil {
-		return core.Result{}, runErr
 	}
 
 	result := core.Ok("restore completed").
@@ -588,6 +587,36 @@ func (m *Manager) Restore(ctx context.Context, target *RecoveryTarget, delta boo
 		result = result.WithData("pitr", true)
 	}
 	return result, nil
+}
+
+// restoreFailedError is the HARD-STOP error for a pgBackRest restore that failed
+// after the cluster was stopped. PostgreSQL is deliberately not started on the
+// possibly half-written data dir. The error carries the pre-restore safety
+// backup label and the exact command that rolls the data dir back to it (a delta
+// restore of that set, replaying WAL to the end of the archive, which is the
+// state just before this restore). The hint carries the command because the UI
+// renders hints.
+func restoreFailedError(stanza, safetyLabel string, runErr error) *core.SafetyError {
+	rollback := "sudo -u " + pgUser + " " + pgbackrestBin + " --stanza=" + stanza + " --delta"
+	point := "the newest backup set, which is the pre-restore safety backup"
+	if safetyLabel != "" {
+		rollback += " --set=" + safetyLabel
+		point = "the pre-restore safety backup " + safetyLabel
+	}
+	rollback += " restore"
+	se := core.NewSafetyError(
+		"restore stanza "+stanza,
+		[]string{"a manual rollback to the pre-restore safety backup"},
+		"restore failed; PostgreSQL was NOT started because its data directory may be half-written",
+	)
+	se.Err = se.Err.
+		WithHint("to roll back to "+point+", run `"+rollback+"`, then start PostgreSQL "+
+			"(`sudo pg_ctlcluster <version> main start`). Do not start PostgreSQL before the rollback succeeds.").
+		WithDetail("safety_backup_label", safetyLabel).
+		WithDetail("rollback_command", rollback).
+		WithDetail("restore_error", runErr.Error()).
+		Wrap(runErr)
+	return se
 }
 
 // errRestoreRunning is the single-flight conflict returned when a restore or
