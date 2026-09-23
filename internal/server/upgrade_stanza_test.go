@@ -12,6 +12,7 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
+	"github.com/venkatesh-sekar/indiepg/internal/pg"
 )
 
 // stanzaUpgradeServer builds a test server whose backup Manager uses the fake
@@ -78,7 +79,10 @@ func TestUpgradeBackupStanzaFailureSurfacesAndSkipsCheck(t *testing.T) {
 	ce, ok := core.AsError(err)
 	require.True(t, ok)
 	require.Contains(t, ce.Message, "stanza-upgrade")
-	require.Contains(t, ce.Hint, "roll the upgrade back")
+	// The same step re-points the repo during a rollback, so the hint must not
+	// suggest rolling back; the major-upgrade worker adds that context itself.
+	require.NotContains(t, ce.Hint, "roll the upgrade back")
+	require.Contains(t, ce.Hint, "stanza-upgrade")
 	require.Equal(t, []string{"stanza-upgrade"}, commandsRun(runner.Calls()),
 		"check must not run after a failed stanza-upgrade")
 }
@@ -146,4 +150,73 @@ func TestUpgradeBackupStanzaWaitsForBackupGuard(t *testing.T) {
 	_, err = srv.upgradeBackupStanza(context.Background(), "main", params)
 	require.NoError(t, err)
 	require.Equal(t, []string{"stanza-upgrade", "check"}, commandsRun(runner.Calls()))
+}
+
+// rollbackOpServer is stanzaUpgradeServer with the repo already moved to the
+// upgraded (PG17) cluster, as a successful stanza-upgrade leaves it, and a
+// running rollback operation recorded.
+func rollbackOpServer(t *testing.T, runner *exec.FakeRunner) (*Server, string) {
+	t.Helper()
+	srv, repo := stanzaUpgradeServer(t, runner, false)
+	_, err := srv.backups.EnsureConfig(context.Background(), localParams(repo, "/var/lib/postgresql/17/main"))
+	require.NoError(t, err)
+	require.NoError(t, srv.beginUpgradeOp(pg.OpRollback, 16, 17, "rolling back"))
+	return srv, repo
+}
+
+func upgradeOp(t *testing.T, srv *Server) *pg.OperationState {
+	t.Helper()
+	st, err := srv.upgrades.Load(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, st.Operation)
+	return st.Operation
+}
+
+// After stanza-upgrade the repo's current db is the NEW cluster, so a rollback
+// must re-point the config and stanza at the old cluster; otherwise its
+// archive-push is rejected and WAL piles up while the rollback reports success.
+func TestFinishRollbackRepointsBackupStanzaAtOldCluster(t *testing.T) {
+	runner := exec.NewFakeRunner()
+	srv, repo := rollbackOpServer(t, runner)
+
+	srv.finishRollback(context.Background(), 16, "main", fixedParams(localParams(repo, "/var/lib/postgresql/16/main")))
+
+	require.Equal(t, []string{"stanza-upgrade", "check"}, commandsRun(runner.Calls()))
+	data, err := os.ReadFile(srv.backups.ConfigPath())
+	require.NoError(t, err)
+	require.Contains(t, string(data), "pg1-path=/var/lib/postgresql/16/main")
+	op := upgradeOp(t, srv)
+	require.Equal(t, pg.OpStatusSuccess, op.Status)
+	require.Contains(t, op.Message, "rolled back to PostgreSQL 16")
+}
+
+// A failed re-point must not be reported as a clean rollback.
+func TestFinishRollbackStanzaFailureIsLoud(t *testing.T) {
+	runner := exec.NewFakeRunner().On("stanza-upgrade", exec.FakeResponse{
+		ExitCode: 1, Err: core.ExecError("exit 1").WithDetail("stderr", "ERROR: [028]: mismatch"),
+	})
+	srv, repo := rollbackOpServer(t, runner)
+
+	srv.finishRollback(context.Background(), 16, "main", fixedParams(localParams(repo, "/var/lib/postgresql/16/main")))
+
+	op := upgradeOp(t, srv)
+	require.Equal(t, pg.OpStatusFailed, op.Status)
+	require.Contains(t, op.Error, "rolled back to PostgreSQL 16")
+	require.Contains(t, op.Error, "WAL archiving and backups are failing")
+	require.Contains(t, op.Error, "pgbackrest --stanza=main stanza-upgrade")
+}
+
+// With backups never configured there is nothing to re-point.
+func TestFinishRollbackWithoutBackupsSucceeds(t *testing.T) {
+	runner := exec.NewFakeRunner()
+	srv, _ := stanzaUpgradeServer(t, runner, false)
+	require.NoError(t, srv.beginUpgradeOp(pg.OpRollback, 16, 17, "rolling back"))
+
+	srv.finishRollback(context.Background(), 16, "main", func(context.Context) (backup.ConfigParams, error) {
+		t.Fatal("no live-Postgres discovery when backups are not configured")
+		return backup.ConfigParams{}, nil
+	})
+
+	require.Zero(t, runner.CallCount())
+	require.Equal(t, pg.OpStatusSuccess, upgradeOp(t, srv).Status)
 }

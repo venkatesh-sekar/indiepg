@@ -277,7 +277,8 @@ func (m *Manager) stanzaCreate(ctx context.Context, stanza, configPath string) e
 }
 
 // StanzaUpgrade updates the repository's stanza metadata to the running cluster
-// after a PostgreSQL major upgrade (new version and system id). Without it every
+// after a PostgreSQL major upgrade (new version and system id), or back to the
+// old cluster after that upgrade is rolled back. Without it every
 // archive-push fails with a mismatch, WAL piles up in pg_wal and backups
 // silently stop. Like StanzaCreate it uses the managed config, whose pg1-path
 // must already point at the new cluster.
@@ -286,8 +287,8 @@ func (m *Manager) StanzaUpgrade(ctx context.Context, stanza string) error {
 		return core.InternalError("backup: StanzaUpgrade requires a Runner")
 	}
 	return m.runStanzaCommand(ctx, stanza, m.ConfigPath(), "stanza-upgrade", stanzaCreateTimeout, staticHint(
-		"verify the upgraded Postgres is running and the managed pgBackRest config points at its data directory, "+
-			"then run `pgbackrest --stanza="+stanza+" stanza-upgrade`; or roll the upgrade back"))
+		"verify Postgres is running and the managed pgBackRest config points at its data directory, "+
+			"then run `pgbackrest --stanza="+stanza+" stanza-upgrade`"))
 }
 
 // Check runs `pgbackrest check`, which confirms the stanza matches the running
@@ -298,7 +299,7 @@ func (m *Manager) Check(ctx context.Context, stanza string) error {
 	}
 	return m.runStanzaCommand(ctx, stanza, m.ConfigPath(), "check", stanzaCheckTimeout, staticHint(
 		"WAL archiving is not reaching the backup repo; check archive_command and the repo, "+
-			"then run `pgbackrest --stanza="+stanza+" check`; or roll the upgrade back"))
+			"then run `pgbackrest --stanza="+stanza+" check`"))
 }
 
 // runStanzaCommand runs `pgbackrest --config=<path> --stanza=<stanza> <command>`
