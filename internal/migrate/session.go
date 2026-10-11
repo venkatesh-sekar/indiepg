@@ -112,15 +112,31 @@ type MigrationSession struct {
 	DumpChecksum    string           `json:"dump_checksum,omitempty"`
 	SourceRowCounts map[string]int64 `json:"source_row_counts,omitempty"`
 	TargetRowCounts map[string]int64 `json:"target_row_counts,omitempty"`
-	Error           string           `json:"error,omitempty"`
+	// SourcePGVersion is the source server_version the dump was taken from, so the
+	// target can refuse a dump from a newer major before downloading it.
+	SourcePGVersion string `json:"source_pg_version,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
+
+// InProgressGrace is how long past ExpiresAt a session that is actively being
+// exported or imported still counts as live. The TTL bounds how long a session
+// may sit WAITING for someone to act; it must not cut off a dump or restore
+// that is already running (a large export can outlast it), which would show the
+// other panel "expired" while the work is still progressing. It matches the
+// server's per-job timeout, after which the worker itself gives up.
+const InProgressGrace = 6 * time.Hour
 
 // IsExpired reports whether the session has passed its expiry instant. A
 // session already in a terminal expired/failed/completed state is not
-// re-reported as expired by wall clock here — callers use Status for that; this
-// strictly answers "is now past ExpiresAt".
+// re-reported as expired by wall clock here — callers use Status for that.
+// A session that is mid-export or mid-import gets InProgressGrace on top of
+// ExpiresAt, so running work is never reported as expired.
 func (s MigrationSession) IsExpired(now time.Time) bool {
-	return !now.Before(s.ExpiresAt)
+	deadline := s.ExpiresAt
+	if s.Status == StatusExporting || s.Status == StatusImporting {
+		deadline = deadline.Add(InProgressGrace)
+	}
+	return !now.Before(deadline)
 }
 
 // TimeRemaining returns how long until the session expires. It is zero (never

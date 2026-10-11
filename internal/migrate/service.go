@@ -169,6 +169,14 @@ func (s *Service) Transition(ctx context.Context, sess *MigrationSession, to Sta
 			WithHint("the session is not in a state that allows this action")
 	}
 	sess.Status = to
+	// An exported dump gives the target a full TTL to import it, counted from the
+	// moment it became importable rather than from session creation (the export
+	// itself may have used most of the original window). Never shortened.
+	if to == StatusExported {
+		if fresh := s.now().UTC().Add(DefaultTTL); fresh.After(sess.ExpiresAt) {
+			sess.ExpiresAt = fresh
+		}
+	}
 	return s.UpdateSession(ctx, sess)
 }
 

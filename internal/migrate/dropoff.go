@@ -299,6 +299,7 @@ func errDropTooLarge(code string, size int64) error {
 // signature — depended on by the existing workers — is unchanged.
 func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spec DropImportSpec, rec Recorder) error {
 	defer o.cleanup()
+	o.bindJournal(rec)
 	if tr == nil {
 		return o.fail(ctx, rec, core.ValidationError("drop-off import requires S3 object storage"))
 	}
@@ -359,6 +360,19 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 			"drop-off %s dump size mismatch (metadata says %d, object is %d bytes)", spec.Code, meta.ByteSize, dumpSize).
 			WithHint("the upload is incomplete or the metadata is stale; re-run the push command"))
 	}
+	// Refuse a dump from a newer PostgreSQL major than this server BEFORE spending
+	// the download on it; the push script records the source server_version.
+	if err := o.checkVersions(ctx, meta.PGVersion, spec.Target); err != nil {
+		return o.fail(ctx, rec, err)
+	}
+	if err := o.checkDiskSpace(dumpSize, "downloaded dump"); err != nil {
+		return o.fail(ctx, rec, err)
+	}
+	// The source's database size is not known here, so the dump size (a lower
+	// bound) or, when replacing, the original's size is the estimate.
+	if err := o.checkSingleRestoreSpace(ctx, spec.Target, spec.TargetDatabase, spec.Overwrite, dumpSize, dumpSize); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 
 	// --- downloading (streamed to disk; bounded by the single-PUT ceiling) ---
 	// The download is hard-capped at MaxDropBytes, not merely pre-checked by the
@@ -369,12 +383,16 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	// GetObjectLimited already makes the meta guard authoritative.
 	o.stage(ctx, rec, StatusImporting, PhaseDownloading)
 	dumpPath := filepath.Join(o.workDir, "dropoff.dump")
+	// Pre-create the file owner-only: the download truncates and keeps the mode of
+	// an existing file, so the dump is never world-readable, even mid-download.
+	if err := createPrivateFile(dumpPath); err != nil {
+		return o.fail(ctx, rec, core.InternalError("cannot create the drop-off dump file").Wrap(err))
+	}
 	if err := tr.DownloadToFile(ctx, spec.DumpKey, dumpPath, MaxDropBytes); err != nil {
 		return o.fail(ctx, rec, core.InternalError("failed to download drop-off dump for %s", spec.Code).Wrap(err))
 	}
-	// DownloadToFile creates the file world-readable (umask default). A dump is the
-	// full plaintext database; hand it to the postgres restore user and lock it to
-	// owner-only so no other local account can read it during the import.
+	// A dump is the full plaintext database; hand it to the postgres restore user
+	// and keep it owner-only so no other local account can read it.
 	if err := restrictDumpToRestoreUser(dumpPath); err != nil {
 		return o.fail(ctx, rec, core.InternalError("cannot secure downloaded drop-off dump").Wrap(err))
 	}
@@ -410,76 +428,41 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if err := o.validateTargetOverwrite(ctx, job); err != nil {
 		return o.fail(ctx, rec, err)
 	}
-	createdTarget, err := o.prepareTarget(ctx, job)
-	if err != nil {
-		return o.fail(ctx, rec, err)
-	}
-	if createdTarget && spec.OnTargetCreated != nil {
+	// restoreSingle swaps an overwritten target aside (renamed, not dropped) and
+	// creates a fresh one; a restore failure puts everything back — a database this
+	// import created is dropped (so a "Retry import" from the kept-in-S3 dump starts
+	// clean) and an original that was moved aside is renamed back. A target that
+	// pre-existed without an overwrite is never dropped: it passed the emptiness
+	// gate by holding no tables, but may still carry the operator's extensions,
+	// schemas or functions, and they declined a destructive overwrite.
+	onCreated := func(cctx context.Context) {
+		if spec.OnTargetCreated == nil {
+			return
+		}
 		// Persist the created_target flag NOW, before the restore: if the worker crashes
 		// mid-restore, startup reconciliation can then drop this partially-restored target
-		// so a non-overwrite retry from the kept-in-S3 dump is not blocked by its leftover
-		// tables. Best-effort — a persist failure only logs (an interrupted retry may then
-		// need a manual drop), never failing the import that is otherwise proceeding.
-		if cerr := spec.OnTargetCreated(ctx); cerr != nil {
+		// (and rename a moved-aside original back). Best-effort — a persist failure only
+		// logs, never failing the import that is otherwise proceeding.
+		if cerr := spec.OnTargetCreated(cctx); cerr != nil {
 			o.log.Warn("could not persist drop-off created_target flag; an interrupted retry may need a manual drop",
 				"code", spec.Code, "error", cerr)
 		}
 	}
-	if err := o.engine.Restore(ctx, job.Target, dumpPath, job.TargetDatabase, RestoreOpts{
-		Clean:   job.Overwrite,
-		NoOwner: true,
-		NoACL:   true,
-	}); err != nil {
-		if job.Overwrite {
-			// The authoritative dump is in S3, so the local download is redundant for
-			// retry — let cleanup() remove it rather than stranding up to MaxDropBytes
-			// on disk until the next restart's sweep (each failed-overwrite retry would
-			// otherwise leak another dump-sized file). preserveWorkDir is deliberately
-			// NOT set here (unlike directSingle, whose local dump is the only copy).
-			o.log.Error("drop-off restore failed after dropping original database; dump kept in S3 for retry",
-				"database", job.TargetDatabase, "code", spec.Code)
-			return o.fail(ctx, rec, core.ExecError("restore of %q failed after the original was dropped; the dump is kept in S3 for retry", job.TargetDatabase).Wrap(err))
-		}
-		// Non-overwrite path. Drop the target ONLY when THIS import created it: a
-		// database we created holds nothing but this failed restore's partial output,
-		// so dropping it lets a "Retry import" from the kept-in-S3 dump start clean —
-		// otherwise the leftover tables read as non-empty and validateTargetOverwrite
-		// would refuse every retry forever (the dump can't be re-pushed from the
-		// hard-to-reach source).
-		//
-		// A target that PRE-EXISTED is never dropped. It passed validateTargetOverwrite
-		// by holding no user BASE TABLEs, but that gate does NOT prove it is otherwise
-		// empty: the operator may have created the database with extensions, custom
-		// schemas, functions, sequences, views, or a non-default owner/encoding (e.g.
-		// `CREATE DATABASE appdb; CREATE EXTENSION postgis;`). They explicitly declined
-		// a destructive overwrite, so wiping their database on a transient restore
-		// failure would violate the page's "never overwrites without typed
-		// confirmation" invariant. Leave it untouched (matching directSingle) and tell
-		// them how to retry. The dump stays in S3 either way.
-		if createdTarget {
-			o.dropCreatedTargetForCleanup(ctx, job, spec.Code, "restore failed")
-			return o.fail(ctx, rec, err)
-		}
-		return o.fail(ctx, rec, core.ExecError(
-			"restore of %q failed; the database existed before this import so it was left untouched — clear it (or enable Replace and re-type its name) before retrying from the kept-in-S3 dump", job.TargetDatabase).Wrap(err))
-	}
-	if err := o.engine.GrantPanelReadAccess(ctx, job.Target, job.TargetDatabase); err != nil {
-		return o.fail(ctx, rec, err)
+	sw, err := o.restoreSingle(ctx, job.Target, job.TargetDatabase, dumpPath, job.Overwrite, onCreated)
+	if err != nil {
+		o.log.Error("drop-off restore failed; the dump is kept in S3 for retry",
+			"database", job.TargetDatabase, "code", spec.Code)
+		return o.fail(ctx, rec, withSuffix(err, "; the dump is kept in S3 for retry"))
 	}
 	_ = rec.Progress(ctx, 1, 1, st.Size())
 
 	// --- verifying -------------------------------------------------------
-	// On a verification failure, drop the target ONLY when THIS import created it
-	// (createdTarget): a database we created holds nothing but this restore's output,
-	// so leaving it non-empty would make the NEXT non-overwrite retry fail its own
-	// emptiness gate forever (the dump can't be re-pushed from the unreachable
-	// source). This mirrors the restore-failure cleanup above. A PRE-EXISTING target
-	// is never dropped — the operator declined a destructive overwrite.
+	// A verification failure is undone exactly like a restore failure: a database
+	// this import created is dropped (else the next non-overwrite retry would fail
+	// its own emptiness gate forever — the dump can't be re-pushed from the
+	// unreachable source), and an overwritten original is put back.
 	verifyFail := func(cause error) error {
-		if createdTarget {
-			o.dropCreatedTargetForCleanup(ctx, job, spec.Code, "verification failed")
-		}
-		return o.fail(ctx, rec, cause)
+		return o.fail(ctx, rec, o.rollbackTarget(ctx, job.Target, sw, cause))
 	}
 
 	o.stage(ctx, rec, StatusImporting, PhaseVerifying)
@@ -496,6 +479,7 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if diffs := compareRowCountsByTable(srcByTable, tgtByTable); len(diffs) > 0 {
 		return verifyFail(rowMismatchError(diffs))
 	}
+	o.commitTarget(ctx, job.Target, sw)
 	// The verified counts are recorded in the flattened shape for History/display,
 	// where the (harmless on a verified match) collision is acceptable.
 	srcCounts := meta.SourceRowCounts()
@@ -519,24 +503,4 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 		o.log.Warn("could not delete drop-off metadata after import; the expiry sweep will reclaim it", "code", spec.Code, "error", derr)
 	}
 	return nil
-}
-
-// dropCleanupTimeout bounds the detached DROP DATABASE cleanup below.
-const dropCleanupTimeout = 30 * time.Second
-
-// dropCreatedTargetForCleanup removes the target database THIS import created, as
-// cleanup after a failed restore or verification. It runs on a context DETACHED from
-// the worker's cancellation/deadline (context.WithoutCancel, then re-bounded): the
-// failure that triggers cleanup is frequently the worker context EXPIRING on a slow
-// or stalled transfer, and the bare (already-cancelled) ctx would make the DROP a
-// guaranteed-failed no-op — leaving a non-empty database that blocks EVERY future
-// non-overwrite retry (the dump cannot be re-pushed from the unreachable source).
-// Best-effort + idempotent: a drop failure only logs and a retry can drop manually.
-func (o *Orchestrator) dropCreatedTargetForCleanup(ctx context.Context, job Job, code, reason string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropCleanupTimeout)
-	defer cancel()
-	if derr := o.engine.DropDatabase(ctx, job.Target, job.TargetDatabase); derr != nil {
-		o.log.Warn("could not drop drop-off target created by this job; a retry may need a manual drop",
-			"database", job.TargetDatabase, "code", code, "reason", reason, "error", derr)
-	}
 }

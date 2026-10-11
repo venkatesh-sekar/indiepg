@@ -545,18 +545,19 @@ func TestImportFromDrop_nonEmptyTargetWithoutOverwrite(t *testing.T) {
 	require.Empty(t, eng.restores)
 }
 
-func TestImportFromDrop_overwriteDropsAndRecreates(t *testing.T) {
+func TestImportFromDrop_overwriteSwapsAndRecreates(t *testing.T) {
 	tr := newFakeDrop()
 	stageDrop(t, tr, "ABCDEF", []byte("PGDMP"), map[string]int64{})
 
-	eng := &fakeEngine{nonEmpty: true} // ignored: Overwrite short-circuits the gate
+	eng := &fakeEngine{nonEmpty: true, existing: map[string]bool{"appdb": true}} // nonEmpty ignored: Overwrite short-circuits the gate
 	rec := &fakeRecorder{}
 	o := newOrch(t, eng, nil, nil)
 	spec := dropSpec("ABCDEF")
 	spec.Overwrite = true
 	require.NoError(t, o.ImportFromDrop(context.Background(), tr, spec, rec))
-	require.Equal(t, []string{"appdb"}, eng.dropped)
+	require.Equal(t, [][2]string{{"appdb", ReplacedName("appdb")}}, eng.renames, "the original is moved aside, not dropped first")
 	require.Equal(t, []string{"appdb"}, eng.created)
+	require.Equal(t, []string{ReplacedName("appdb")}, eng.dropped, "dropped only after verification")
 }
 
 func TestImportFromDrop_oversizeRefused(t *testing.T) {

@@ -10,9 +10,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
+	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
 )
 
 // commandTimeout-free by design: dump/restore can run for a long time, so the
@@ -40,14 +42,17 @@ type ConnInfo struct {
 }
 
 // Local reports whether the connection targets this host's local Postgres,
-// reachable over the unix socket with peer auth. It is true when Host is empty,
-// is an absolute path (a socket directory), or is a loopback hostname.
+// reachable over the unix socket with peer auth. It is true ONLY when Host is
+// empty or an absolute path (a socket directory).
+//
+// A loopback hostname (localhost, 127.0.0.1, ::1) is deliberately NOT local: it
+// is a TCP connection the operator typed, often to a different Postgres (another
+// port, an SSH tunnel, a container publishing 5432). Treating it as local would
+// run the tools as the postgres OS user over this panel's socket and silently
+// drop the -U user and PGPASSWORD the operator supplied, so the migration would
+// read the wrong server, or fail authentication with no hint why.
 func (c ConnInfo) Local() bool {
-	switch c.Host {
-	case "", "127.0.0.1", "localhost", "::1":
-		return true
-	}
-	return strings.HasPrefix(c.Host, "/")
+	return c.Host == "" || strings.HasPrefix(c.Host, "/")
 }
 
 // Redacted returns a safe "user@host:port/db" rendering of the connection with
@@ -130,6 +135,12 @@ func effectiveRemoteSSLMode(mode string) string {
 	}
 }
 
+// dbArg renders a database name for a libpq tool's -d flag (see
+// core.LibpqDBName: a name containing "=" must not be read as a conninfo).
+func dbArg(name string) string {
+	return core.LibpqDBName(name)
+}
+
 // defaultSocketDir is the conventional unix-socket directory for local peer-auth
 // connections when a local ConnInfo carries no explicit socket directory.
 const defaultSocketDir = "/var/run/postgresql"
@@ -163,6 +174,19 @@ type DumpOpts struct {
 	CompressionLevel int
 	// ExcludeTables are passed as --exclude-table for each entry.
 	ExcludeTables []string
+	// Snapshot, when set, is an exported snapshot id (pg_export_snapshot) the dump
+	// runs in (pg_dump --snapshot), so the dump and the row counts taken in the
+	// exporting transaction describe the exact same instant of the source.
+	Snapshot string
+}
+
+// GlobalsDump describes how a pg_dumpall -g ran.
+type GlobalsDump struct {
+	// NoRolePasswords is true when the source refused to show role passwords
+	// (a non-superuser connection cannot read pg_authid, the normal case on managed
+	// Postgres) and the globals were dumped with --no-role-passwords instead. The
+	// migrated LOGIN roles then have no password and must be given one.
+	NoRolePasswords bool
 }
 
 // RestoreOpts tunes a pg_restore invocation.
@@ -200,13 +224,41 @@ type PgEngine interface {
 	DatabaseNonEmpty(ctx context.Context, conn ConnInfo, name string) (bool, error)
 	// CreateDatabase creates a fresh database, optionally owned by owner.
 	CreateDatabase(ctx context.Context, conn ConnInfo, name, owner string) error
-	// DropDatabase force-terminates connections then drops the database if it
-	// exists.
+	// DropDatabase drops the database if it exists, terminating its sessions
+	// (DROP DATABASE ... WITH (FORCE)).
 	DropDatabase(ctx context.Context, conn ConnInfo, name string) error
 	// Dump runs pg_dump -Fc into outPath and returns its size and checksum.
 	Dump(ctx context.Context, conn ConnInfo, database, outPath string, opts DumpOpts) (DumpInfo, error)
-	// DumpGlobals runs pg_dumpall -g (roles and tablespaces) into outPath.
-	DumpGlobals(ctx context.Context, conn ConnInfo, outPath string) error
+	// DumpGlobals runs pg_dumpall -g (roles and tablespaces) into outPath. When the
+	// source refuses to expose role passwords it retries with --no-role-passwords
+	// and reports that in the result.
+	DumpGlobals(ctx context.Context, conn ConnInfo, outPath string) (GlobalsDump, error)
+	// DatabaseSize returns pg_database_size of a database (the disk-headroom
+	// estimate when the dump size is not known yet).
+	DatabaseSize(ctx context.Context, conn ConnInfo, name string) (int64, error)
+	// DataDirectory returns the server's data directory (SHOW data_directory),
+	// whose filesystem a restore writes to.
+	DataDirectory(ctx context.Context, conn ConnInfo) (string, error)
+	// DatabaseOwner returns the role that owns a database.
+	DatabaseOwner(ctx context.Context, conn ConnInfo, name string) (string, error)
+	// RenameDatabase renames from to to, refusing new connections and
+	// terminating existing ones for the duration (see the implementation).
+	RenameDatabase(ctx context.Context, conn ConnInfo, from, to string) error
+	// AllowConnections sets ALLOW_CONNECTIONS true on a database, undoing a
+	// rename that was interrupted while connections were refused.
+	AllowConnections(ctx context.Context, conn ConnInfo, name string) error
+	// DatabaseIdentity reports whether a database exists, its pg_database OID
+	// (which survives a rename, so it identifies one physical database), and
+	// whether it is valid (an interrupted DROP DATABASE marks it invalid).
+	DatabaseIdentity(ctx context.Context, conn ConnInfo, name string) (DBIdentity, error)
+	// ReassignRestoredObjects hands every user object in database that is owned
+	// by the connecting superuser (what a --no-owner restore leaves behind) to
+	// owner. Extension member objects are left alone.
+	ReassignRestoredObjects(ctx context.Context, conn ConnInfo, database, owner string) error
+	// ExportSnapshot opens a repeatable-read transaction on the source and exports
+	// its snapshot so pg_dump and the row counts can share it. It returns an error
+	// when the source cannot export one (callers fall back to unfrozen counts).
+	ExportSnapshot(ctx context.Context, conn ConnInfo, database string) (Snapshot, error)
 	// RestoreGlobals replays a pg_dumpall -g SQL file (roles/grants/tablespaces)
 	// into the target by piping it through psql against the maintenance database.
 	// Globals that already exist on the target (e.g. the bootstrap "postgres" role)
@@ -277,7 +329,7 @@ func (e *engine) psql(ctx context.Context, conn ConnInfo, database, sql string) 
 	}
 	connArgs, asUser, env, sensitive := conn.connArgs()
 	args := append([]string{}, connArgs...)
-	args = append(args, "-v", "ON_ERROR_STOP=1", "-tAqX", "-d", database, "-c", sql)
+	args = append(args, "-v", "ON_ERROR_STOP=1", "-tAqX", "-d", dbArg(database), "-c", sql)
 	res, err := e.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    asUser,
@@ -363,7 +415,7 @@ func (e *engine) ListDatabases(ctx context.Context, conn ConnInfo) ([]DatabaseSi
 
 // DatabaseExists reports whether the named database exists.
 func (e *engine) DatabaseExists(ctx context.Context, conn ConnInfo, name string) (bool, error) {
-	if err := core.ValidateIdentifier(name, "database"); err != nil {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
 		return false, err
 	}
 	out, err := e.psqlScalar(ctx, conn, "postgres",
@@ -413,12 +465,12 @@ func (e *engine) DatabaseNonEmpty(ctx context.Context, conn ConnInfo, name strin
 
 // CreateDatabase creates a fresh database, optionally with an owner.
 func (e *engine) CreateDatabase(ctx context.Context, conn ConnInfo, name, owner string) error {
-	if err := core.ValidateIdentifier(name, "database"); err != nil {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
 		return err
 	}
 	sql := "CREATE DATABASE " + core.QuoteIdent(name)
 	if owner != "" {
-		if err := core.ValidateIdentifier(owner, "role"); err != nil {
+		if err := core.ValidateCatalogName(owner, "role"); err != nil {
 			return err
 		}
 		sql += " OWNER " + core.QuoteIdent(owner)
@@ -427,27 +479,201 @@ func (e *engine) CreateDatabase(ctx context.Context, conn ConnInfo, name, owner 
 	return err
 }
 
-// DropDatabase force-terminates connections to the database then drops it if it
-// exists. The two statements are issued separately so the terminate runs even
-// when no connections are present.
+// DropDatabase drops the database if it exists with DROP DATABASE ... WITH
+// (FORCE) (PostgreSQL 13+; every supported target is 15+), which terminates the
+// sessions connected to it and drops it as one step while holding the
+// database's lock, so a client that reconnects in between (an app pool, the
+// panel's own background grants or Data page) cannot make it fail with "being
+// accessed by other users".
 func (e *engine) DropDatabase(ctx context.Context, conn ConnInfo, name string) error {
-	if err := core.ValidateIdentifier(name, "database"); err != nil {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
 		return err
 	}
+	_, err := e.psql(ctx, conn, "postgres", "DROP DATABASE IF EXISTS "+core.QuoteIdent(name)+" WITH (FORCE)")
+	return err
+}
+
+// DatabaseSize returns pg_database_size(name) in bytes.
+func (e *engine) DatabaseSize(ctx context.Context, conn ConnInfo, name string) (int64, error) {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
+		return 0, err
+	}
+	out, err := e.psqlScalar(ctx, conn, "postgres", "SELECT pg_database_size("+core.QuoteLiteral(name)+")")
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(out, 10, 64)
+	if err != nil {
+		return 0, core.InternalError("malformed database size %q", out).Wrap(err)
+	}
+	return n, nil
+}
+
+// DataDirectory returns SHOW data_directory (a superuser-only setting; the
+// local target connects as the postgres superuser).
+func (e *engine) DataDirectory(ctx context.Context, conn ConnInfo) (string, error) {
+	return e.psqlScalar(ctx, conn, "postgres", "SHOW data_directory")
+}
+
+// DatabaseOwner returns the name of the role that owns database name. The name is
+// returned as JSON so any legal role name round-trips exactly.
+func (e *engine) DatabaseOwner(ctx context.Context, conn ConnInfo, name string) (string, error) {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
+		return "", err
+	}
+	out, err := e.psqlScalar(ctx, conn, "postgres",
+		"SELECT to_json(pg_get_userbyid(datdba)) FROM pg_database WHERE datname = "+core.QuoteLiteral(name))
+	if err != nil {
+		return "", err
+	}
+	if out == "" {
+		return "", core.NotFoundError("database %s does not exist", core.QuoteIdent(name))
+	}
+	var owner string
+	if err := json.Unmarshal([]byte(out), &owner); err != nil {
+		return "", core.InternalError("malformed database owner for %s", core.QuoteIdent(name)).Wrap(err)
+	}
+	return owner, nil
+}
+
+// allowConnectionsTimeout bounds re-enabling connections after a rename, on a
+// context detached from the caller's (which may be the expired job deadline).
+const allowConnectionsTimeout = 30 * time.Second
+
+// RenameDatabase renames from to to. A database cannot be renamed while anyone
+// is connected to it, and terminating its sessions alone is not enough — a
+// client that reconnects before the rename (an app pool, the panel's own
+// background grants or Data page) makes it fail with "being accessed by other
+// users". So new connections are refused first (ALLOW_CONNECTIONS false), then
+// the sessions are terminated, then the database is renamed, and connections
+// are allowed again on whichever name it ends up with — also when the rename
+// fails. A database whose connections were already disallowed is left that way.
+func (e *engine) RenameDatabase(ctx context.Context, conn ConnInfo, from, to string) error {
+	if err := core.ValidateCatalogName(from, "database"); err != nil {
+		return err
+	}
+	if err := core.ValidateCatalogName(to, "database"); err != nil {
+		return err
+	}
+	allowed, err := e.psqlScalar(ctx, conn, "postgres",
+		"SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = "+core.QuoteLiteral(from))
+	if err != nil {
+		return err
+	}
+	if allowed == "" {
+		return core.NotFoundError("database %s does not exist", core.QuoteIdent(from))
+	}
+	current := from
+	if allowed == "t" {
+		if _, err := e.psql(ctx, conn, "postgres", "ALTER DATABASE "+core.QuoteIdent(from)+" ALLOW_CONNECTIONS false"); err != nil {
+			return err
+		}
+		defer func() {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), allowConnectionsTimeout)
+			defer cancel()
+			if aerr := e.AllowConnections(rctx, conn, current); aerr != nil {
+				e.log.Error("could not allow connections to a database again after renaming it",
+					"database", current, "error", aerr)
+			}
+		}()
+	}
 	terminate := "SELECT pg_terminate_backend(pid) FROM pg_stat_activity " +
-		"WHERE datname = " + core.QuoteLiteral(name) + " AND pid <> pg_backend_pid()"
+		"WHERE datname = " + core.QuoteLiteral(from) + " AND pid <> pg_backend_pid()"
 	if _, err := e.psql(ctx, conn, "postgres", terminate); err != nil {
 		return err
 	}
-	_, err := e.psql(ctx, conn, "postgres", "DROP DATABASE IF EXISTS "+core.QuoteIdent(name))
+	if _, err := e.psql(ctx, conn, "postgres",
+		"ALTER DATABASE "+core.QuoteIdent(from)+" RENAME TO "+core.QuoteIdent(to)); err != nil {
+		return err
+	}
+	current = to
+	return nil
+}
+
+// AllowConnections sets ALLOW_CONNECTIONS true on a database (a no-op when it
+// already allows them).
+func (e *engine) AllowConnections(ctx context.Context, conn ConnInfo, name string) error {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
+		return err
+	}
+	_, err := e.psql(ctx, conn, "postgres", "ALTER DATABASE "+core.QuoteIdent(name)+" ALLOW_CONNECTIONS true")
 	return err
+}
+
+// DBIdentity identifies one physical database (see PgEngine.DatabaseIdentity).
+type DBIdentity struct {
+	Exists bool
+	OID    uint32
+	// Valid is false when PostgreSQL marked the database invalid (datconnlimit
+	// -2, set when a DROP DATABASE was interrupted part-way): it cannot be
+	// connected to and must only be dropped.
+	Valid bool
+}
+
+// DatabaseIdentity looks a database up in pg_database. The answer is one JSON
+// object (or nothing when the database does not exist), so the name never has
+// to be parsed back out of psql output.
+func (e *engine) DatabaseIdentity(ctx context.Context, conn ConnInfo, name string) (DBIdentity, error) {
+	if err := core.ValidateCatalogName(name, "database"); err != nil {
+		return DBIdentity{}, err
+	}
+	out, err := e.psqlScalar(ctx, conn, "postgres",
+		"SELECT json_build_object('oid', oid::bigint, 'valid', datconnlimit <> -2) FROM pg_catalog.pg_database WHERE datname = "+
+			core.QuoteLiteral(name))
+	if err != nil {
+		return DBIdentity{}, err
+	}
+	if out == "" {
+		return DBIdentity{}, nil
+	}
+	var row struct {
+		OID   uint32 `json:"oid"`
+		Valid bool   `json:"valid"`
+	}
+	if err := json.Unmarshal([]byte(out), &row); err != nil || row.OID == 0 {
+		return DBIdentity{}, core.InternalError("malformed identity of database %s", core.QuoteIdent(name)).Wrap(err)
+	}
+	return DBIdentity{Exists: true, OID: row.OID, Valid: row.Valid}, nil
+}
+
+// ReassignRestoredObjects hands the objects a --no-owner restore left owned by
+// the connecting superuser (postgres) to owner, so the database's owner — the app
+// role — can read, alter and drop its own tables in every schema, not just in
+// public. It runs admin.ReassignObjects: one server-side DO block (shared with
+// the panel's owner-level grant) that reads the catalog and runs every ALTER ...
+// OWNER TO inside the server, as a single transaction — either every object
+// changes hands or none does. The statements never travel through psql's
+// argv, so a database with thousands of objects is no different from one with
+// ten (an argv carrying them all would exceed the kernel's per-argument limit).
+//
+// REASSIGN OWNED BY postgres cannot be used: PostgreSQL refuses it for the
+// bootstrap superuser, whose objects include the system catalogs.
+func (e *engine) ReassignRestoredObjects(ctx context.Context, conn ConnInfo, database, owner string) error {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
+		return err
+	}
+	// The connecting role: a local connection is the postgres OS user's peer
+	// role, a remote one is conn.User.
+	from := conn.User
+	if from == "" {
+		from = "postgres"
+	}
+	block, err := admin.ReassignObjects(from, owner)
+	if err != nil {
+		return err
+	}
+	if _, err := e.psql(ctx, conn, database, block); err != nil {
+		return core.ExecError("handing restored objects in %s to %s failed",
+			core.QuoteIdent(database), core.QuoteIdent(owner)).Wrap(err)
+	}
+	return nil
 }
 
 // Dump runs pg_dump -Fc -Z<level> -f outPath against database, then stats and
 // checksums the resulting file. The dump is in PostgreSQL custom format so it
 // can be restored in parallel with pg_restore -j.
 func (e *engine) Dump(ctx context.Context, conn ConnInfo, database, outPath string, opts DumpOpts) (DumpInfo, error) {
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return DumpInfo{}, err
 	}
 	level := opts.CompressionLevel
@@ -457,19 +683,34 @@ func (e *engine) Dump(ctx context.Context, conn ConnInfo, database, outPath stri
 	connArgs, asUser, env, sensitive := conn.connArgs()
 	args := append([]string{}, connArgs...)
 	args = append(args, "-Fc", "-Z", strconv.Itoa(level))
+	if opts.Snapshot != "" {
+		args = append(args, "--snapshot="+opts.Snapshot)
+	}
 	for _, t := range opts.ExcludeTables {
 		args = append(args, "--exclude-table", t)
 	}
-	args = append(args, "-d", database, "-f", outPath)
+	args = append(args, "-d", dbArg(database), "-f", outPath)
 
-	if _, err := e.runner.Run(ctx, exec.RunSpec{
+	// Create the output file owner-only BEFORE pg_dump opens it: pg_dump keeps the
+	// mode of an existing file, so the dump is never readable by other local
+	// accounts, not even for the moment between pg_dump creating it and the
+	// restrictDumpToRestoreUser below.
+	if err := createPrivateFile(outPath); err != nil {
+		return DumpInfo{}, core.InternalError("cannot create dump file %s", outPath).Wrap(err)
+	}
+	if res, err := e.runner.Run(ctx, exec.RunSpec{
 		Name:      "pg_dump",
 		AsUser:    asUser,
 		Args:      args,
 		Env:       env,
 		Sensitive: sensitive,
 	}); err != nil {
-		return DumpInfo{}, core.ExecError("pg_dump of %s failed", conn.Redacted()).Wrap(err)
+		// The run is Sensitive (PGPASSWORD in env), so the runner drops stderr from
+		// its own message; attach it here, password-scrubbed, so the operator sees
+		// WHY ("server version mismatch", "permission denied for table x") rather
+		// than a bare "exit status 1".
+		return DumpInfo{}, core.ExecError("pg_dump of %s failed", conn.Redacted()).
+			WithDetail("stderr", e.scrubText(conn, strings.TrimSpace(res.Stderr))).Wrap(err)
 	}
 
 	info := DumpInfo{Database: database, Path: outPath, Format: "custom"}
@@ -495,20 +736,48 @@ func (e *engine) Dump(ctx context.Context, conn ConnInfo, database, outPath stri
 
 // DumpGlobals runs pg_dumpall -g (roles, grants, tablespaces) into outPath. It is
 // the cluster-mode prelude that recreates globals before per-database restores.
-func (e *engine) DumpGlobals(ctx context.Context, conn ConnInfo, outPath string) error {
-	connArgs, asUser, env, sensitive := conn.connArgs()
-	args := append([]string{}, connArgs...)
-	args = append(args, "-g", "-f", outPath)
-	if _, err := e.runner.Run(ctx, exec.RunSpec{
-		Name:      "pg_dumpall",
-		AsUser:    asUser,
-		Args:      args,
-		Env:       env,
-		Sensitive: sensitive,
-	}); err != nil {
-		return core.ExecError("pg_dumpall -g of %s failed", conn.Redacted()).Wrap(err)
+//
+// Reading role passwords needs pg_authid, which only a superuser can read. On a
+// managed Postgres (RDS, Cloud SQL, Supabase, ...) the migration user is never a
+// true superuser, so plain -g fails with "permission denied for table
+// pg_authid". In that one case the dump is retried with --no-role-passwords: the
+// roles, attributes, memberships and grants still migrate, only the password
+// hashes do not, and the result says so (the caller warns the operator that those
+// roles need a new password). Any other failure is returned with its stderr.
+func (e *engine) DumpGlobals(ctx context.Context, conn ConnInfo, outPath string) (GlobalsDump, error) {
+	run := func(extra ...string) (string, error) {
+		if err := createPrivateFile(outPath); err != nil {
+			return "", core.InternalError("cannot create globals file %s", outPath).Wrap(err)
+		}
+		connArgs, asUser, env, sensitive := conn.connArgs()
+		args := append([]string{}, connArgs...)
+		args = append(args, "-g")
+		args = append(args, extra...)
+		args = append(args, "-f", outPath)
+		res, err := e.runner.Run(ctx, exec.RunSpec{
+			Name:      "pg_dumpall",
+			AsUser:    asUser,
+			Args:      args,
+			Env:       env,
+			Sensitive: sensitive,
+		})
+		return e.scrubText(conn, strings.TrimSpace(res.Stderr)), err
 	}
-	return nil
+	stderr, err := run()
+	if err == nil {
+		return GlobalsDump{}, nil
+	}
+	if !strings.Contains(stderr, "pg_authid") {
+		return GlobalsDump{}, core.ExecError("pg_dumpall -g of %s failed", conn.Redacted()).
+			WithDetail("stderr", stderr).Wrap(err)
+	}
+	e.log.Warn("source refused to expose role passwords; dumping globals without them", "source", conn.Redacted())
+	stderr, err = run("--no-role-passwords")
+	if err != nil {
+		return GlobalsDump{}, core.ExecError("pg_dumpall -g --no-role-passwords of %s failed", conn.Redacted()).
+			WithDetail("stderr", stderr).Wrap(err)
+	}
+	return GlobalsDump{NoRolePasswords: true}, nil
 }
 
 // RestoreGlobals replays a pg_dumpall -g SQL file into the target by piping it to
@@ -569,7 +838,7 @@ func (e *engine) RestoreGlobals(ctx context.Context, conn ConnInfo, path string)
 // contains an "error:" or "fatal:" line; otherwise it is logged as a warning and
 // the restore is considered successful.
 func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDatabase string, opts RestoreOpts) error {
-	if err := core.ValidateIdentifier(targetDatabase, "database"); err != nil {
+	if err := core.ValidateCatalogName(targetDatabase, "database"); err != nil {
 		return err
 	}
 	jobs := opts.Jobs
@@ -586,7 +855,7 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 	// stripped from anything we persist or log via SanitizeRestoreStderr below.
 	connArgs, asUser, env, _ := conn.connArgs()
 	args := append([]string{}, connArgs...)
-	args = append(args, "-j", strconv.Itoa(jobs), "-d", targetDatabase)
+	args = append(args, "-j", strconv.Itoa(jobs), "-d", dbArg(targetDatabase))
 	if opts.Clean {
 		args = append(args, "--clean", "--if-exists")
 	}
@@ -631,37 +900,24 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 const panelReadOnlyRole = "indiepg_readonly"
 
 // GrantPanelReadAccess makes an imported database browseable by the panel's
-// read-only role. It grants only CONNECT/USAGE/SELECT across non-system schemas;
-// no write, ownership, or role membership is granted.
+// read-only role, using the same builder as every other database-creating path
+// (admin.PanelReadAccess): CONNECT/USAGE/SELECT across non-system schemas plus
+// database-wide creator defaults; no write, ownership, or role membership.
+//
+// The default privileges are what keep the grant true over time. PostgreSQL
+// attaches them to the role that creates an object, so granting on ALL TABLES
+// alone is a point-in-time snapshot. A --no-owner restore leaves every object
+// owned by postgres (always a known creator); the rest of the creator set is
+// read from the catalog, because a cluster restore keeps the source's schema
+// CREATE grants. The app role a migrated database is later handed to becomes a
+// creator when the operator grants it create/owner access (Manager.AdminGrant).
 func (e *engine) GrantPanelReadAccess(ctx context.Context, conn ConnInfo, database string) error {
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	stmts, err := admin.PanelReadAccess(database, panelReadOnlyRole)
+	if err != nil {
 		return err
 	}
-	if err := core.ValidateIdentifier(panelReadOnlyRole, "role"); err != nil {
-		return err
-	}
-
-	db := core.QuoteIdent(database)
-	role := core.QuoteIdent(panelReadOnlyRole)
-	sql := fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s;
-DO $$
-DECLARE
-  s name;
-BEGIN
-  FOR s IN
-    SELECT nspname
-    FROM pg_catalog.pg_namespace
-    WHERE nspname <> 'information_schema'
-      AND nspname NOT LIKE 'pg_%%'
-      AND nspname NOT LIKE 'pg_toast%%'
-  LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %%I TO %s', s);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %%I TO %s', s);
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %%I TO %s', s);
-  END LOOP;
-END $$;`, db, role, role, role, role)
-	if _, err := e.psql(ctx, conn, database, sql); err != nil {
-		return core.ExecError("granting panel read access on %s failed", db).Wrap(err)
+	if _, err := e.psql(ctx, conn, database, strings.Join(stmts, "\n")); err != nil {
+		return core.ExecError("granting panel read access on %s failed", core.QuoteIdent(database)).Wrap(err)
 	}
 	return nil
 }
@@ -756,7 +1012,7 @@ func (e *engine) RowCounts(ctx context.Context, conn ConnInfo, database string) 
 // the structured TableKey rather than a flattened "schema.name" string is what makes
 // the comparison collision-proof for names that contain dots.
 func (e *engine) RowCountsByTable(ctx context.Context, conn ConnInfo, database string) (map[TableKey]int64, error) {
-	if err := core.ValidateIdentifier(database, "database"); err != nil {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return nil, err
 	}
 	// Return the table listing as JSON, NOT pipe-delimited/whitespace-trimmed text:
@@ -767,12 +1023,7 @@ func (e *engine) RowCountsByTable(ctx context.Context, conn ConnInfo, database s
 	// flattened text parse here would corrupt those identifiers and break parity. coalesce
 	// guarantees a "[]" for an empty database; json_agg honours the ORDER BY for stable
 	// counting order.
-	const listSQL = "SELECT coalesce(json_agg(json_build_object('schema', table_schema, 'name', table_name) " +
-		"ORDER BY table_schema, table_name), '[]'::json) " +
-		"FROM information_schema.tables " +
-		"WHERE table_type = 'BASE TABLE' " +
-		"AND table_schema NOT IN ('pg_catalog','information_schema')"
-	out, err := e.psqlScalar(ctx, conn, database, listSQL)
+	out, err := e.psqlScalar(ctx, conn, database, rowCountListSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -798,6 +1049,14 @@ func (e *engine) RowCountsByTable(ctx context.Context, conn ConnInfo, database s
 	}
 	return counts, nil
 }
+
+// rowCountListSQL lists every user BASE TABLE as a JSON array of
+// {"schema","name"} objects; shared by RowCountsByTable and the snapshot counts.
+const rowCountListSQL = "SELECT coalesce(json_agg(json_build_object('schema', table_schema, 'name', table_name) " +
+	"ORDER BY table_schema, table_name), '[]'::json) " +
+	"FROM information_schema.tables " +
+	"WHERE table_type = 'BASE TABLE' " +
+	"AND table_schema NOT IN ('pg_catalog','information_schema')"
 
 // countRows returns the row count of a single schema-qualified table.
 func (e *engine) countRows(ctx context.Context, conn ConnInfo, database, schema, table string) (int64, error) {

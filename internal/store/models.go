@@ -127,24 +127,43 @@ type AlertHistoryRecord struct {
 // are NEVER stored here; SourceSummary holds only a redacted "user@host:port/db".
 // RowCountsSrc/RowCountsTgt are JSON objects mapping "schema.table" -> count.
 type MigrationRecord struct {
-	ID             int64      `json:"id"`
-	Mode           string     `json:"mode"`
-	Role           string     `json:"role"`
-	Status         string     `json:"status"`
-	Phase          string     `json:"phase"`
-	SourceSummary  string     `json:"source_summary"`
-	TargetDatabase string     `json:"target_database"`
-	Overwrite      bool       `json:"overwrite"`
-	Code           string     `json:"code"`
-	ProgressDone   int64      `json:"progress_done"`
-	ProgressTotal  int64      `json:"progress_total"`
-	BytesTotal     int64      `json:"bytes_total"`
-	Error          string     `json:"error"`
-	RowCountsSrc   string     `json:"row_counts_src"`
-	RowCountsTgt   string     `json:"row_counts_tgt"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	ID             int64  `json:"id"`
+	Mode           string `json:"mode"`
+	Role           string `json:"role"`
+	Status         string `json:"status"`
+	Phase          string `json:"phase"`
+	SourceSummary  string `json:"source_summary"`
+	TargetDatabase string `json:"target_database"`
+	Overwrite      bool   `json:"overwrite"`
+	Code           string `json:"code"`
+	ProgressDone   int64  `json:"progress_done"`
+	ProgressTotal  int64  `json:"progress_total"`
+	BytesTotal     int64  `json:"bytes_total"`
+	Error          string `json:"error"`
+	// Notes is a JSON array of operator remarks the job produced (who owns the
+	// imported data, what was removed from migrated roles, ...), kept whether
+	// the job completed or failed. "" means none.
+	Notes        string     `json:"notes"`
+	RowCountsSrc string     `json:"row_counts_src"`
+	RowCountsTgt string     `json:"row_counts_tgt"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+// MigrationSwap is one journaled overwrite swap (see the migration_swaps table):
+// the target database TargetDatabase of migration MigrationID whose original was
+// (or is about to be) renamed to ReplacedDatabase. OriginalOID is the original's
+// pg_database OID; CreatedOID is the OID of the database the import created under
+// TargetDatabase, or 0 while that is not known.
+type MigrationSwap struct {
+	ID               int64     `json:"id"`
+	MigrationID      int64     `json:"migration_id"`
+	TargetDatabase   string    `json:"target_database"`
+	ReplacedDatabase string    `json:"replaced_database"`
+	OriginalOID      int64     `json:"original_oid"`
+	CreatedOID       int64     `json:"created_oid"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // DropoffRecord is the local-store source of truth for one "drop-off link"

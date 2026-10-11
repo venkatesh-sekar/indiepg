@@ -33,11 +33,11 @@ func (s *Store) InsertMigration(ctx context.Context, m MigrationRecord) (int64, 
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO migrations
 			(mode, role, status, phase, source_summary, target_database, overwrite,
-			 code, progress_done, progress_total, bytes_total, error,
+			 code, progress_done, progress_total, bytes_total, error, notes,
 			 row_counts_src, row_counts_tgt, created_at, updated_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.Mode, m.Role, m.Status, m.Phase, m.SourceSummary, m.TargetDatabase, boolToInt(m.Overwrite),
-		m.Code, m.ProgressDone, m.ProgressTotal, m.BytesTotal, m.Error,
+		m.Code, m.ProgressDone, m.ProgressTotal, m.BytesTotal, m.Error, m.Notes,
 		m.RowCountsSrc, m.RowCountsTgt, created, updated, nullTimeStr(m.FinishedAt))
 	if err != nil {
 		return 0, core.InternalError("insert migration").Wrap(err)
@@ -50,7 +50,7 @@ func (s *Store) InsertMigration(ctx context.Context, m MigrationRecord) (int64, 
 }
 
 const migrationColumns = `id, mode, role, status, phase, source_summary, target_database,
-	overwrite, code, progress_done, progress_total, bytes_total, error,
+	overwrite, code, progress_done, progress_total, bytes_total, error, notes,
 	row_counts_src, row_counts_tgt, created_at, updated_at, finished_at`
 
 // GetMigration returns the migration with the given id, or a CodeNotFound error
@@ -142,12 +142,12 @@ func (s *Store) UpdateMigration(ctx context.Context, m MigrationRecord) error {
 		UPDATE migrations SET
 			mode = ?, role = ?, status = ?, phase = ?, source_summary = ?,
 			target_database = ?, overwrite = ?, code = ?, progress_done = ?,
-			progress_total = ?, bytes_total = ?, error = ?, row_counts_src = ?,
+			progress_total = ?, bytes_total = ?, error = ?, notes = ?, row_counts_src = ?,
 			row_counts_tgt = ?, updated_at = ?, finished_at = ?
 		WHERE id = ?`,
 		m.Mode, m.Role, m.Status, m.Phase, m.SourceSummary,
 		m.TargetDatabase, boolToInt(m.Overwrite), m.Code, m.ProgressDone,
-		m.ProgressTotal, m.BytesTotal, m.Error, m.RowCountsSrc,
+		m.ProgressTotal, m.BytesTotal, m.Error, m.Notes, m.RowCountsSrc,
 		m.RowCountsTgt, nowRFC3339(), nullTimeStr(m.FinishedAt),
 		m.ID)
 	if err != nil {
@@ -193,7 +193,7 @@ func scanMigration(rows rowScanner) (MigrationRecord, error) {
 	var finished sql.NullString
 	if err := rows.Scan(&m.ID, &m.Mode, &m.Role, &m.Status, &m.Phase, &m.SourceSummary,
 		&m.TargetDatabase, &overwrite, &m.Code, &m.ProgressDone, &m.ProgressTotal,
-		&m.BytesTotal, &m.Error, &m.RowCountsSrc, &m.RowCountsTgt,
+		&m.BytesTotal, &m.Error, &m.Notes, &m.RowCountsSrc, &m.RowCountsTgt,
 		&created, &updated, &finished); err != nil {
 		return m, core.InternalError("scan migration").Wrap(err)
 	}

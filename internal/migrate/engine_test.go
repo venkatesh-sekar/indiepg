@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
+	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
 )
 
 // localConn is a peer-auth local connection over the default socket dir.
@@ -38,6 +39,41 @@ func newEngine() (*engine, *exec.FakeRunner) {
 	return NewEngine(r, core.Discard()).(*engine), r
 }
 
+// writingRunner wraps the FakeRunner and runs onRun before each command, so a
+// test can play pg_dump's part of writing the output file.
+type writingRunner struct {
+	*exec.FakeRunner
+	onRun func(exec.RunSpec)
+}
+
+func (w writingRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	if w.onRun != nil {
+		w.onRun(spec)
+	}
+	return w.FakeRunner.Run(ctx, spec)
+}
+
+// newDumpingEngine is newEngine whose pg_dump "writes" payload to its -f path.
+func newDumpingEngine(t *testing.T, payload []byte) (*engine, *exec.FakeRunner) {
+	r := exec.NewFakeRunner()
+	w := writingRunner{FakeRunner: r, onRun: func(spec exec.RunSpec) {
+		if spec.Name != "pg_dump" {
+			return
+		}
+		for i, a := range spec.Args {
+			if a == "-f" {
+				// Like pg_dump: open the existing file and write into it.
+				f, err := os.OpenFile(spec.Args[i+1], os.O_WRONLY|os.O_TRUNC, 0)
+				require.NoError(t, err)
+				_, err = f.Write(payload)
+				require.NoError(t, err)
+				require.NoError(t, f.Close())
+			}
+		}
+	}}
+	return NewEngine(w, core.Discard()).(*engine), r
+}
+
 // ---- ConnInfo unit tests -------------------------------------------------
 
 func TestConnInfo_Local(t *testing.T) {
@@ -47,9 +83,11 @@ func TestConnInfo_Local(t *testing.T) {
 	}{
 		{"", true},
 		{"/var/run/postgresql", true},
-		{"127.0.0.1", true},
-		{"localhost", true},
-		{"::1", true},
+		// Loopback is a TCP connection the operator typed (another port, a tunnel,
+		// a container): it must keep its -U and PGPASSWORD, so it is NOT local.
+		{"127.0.0.1", false},
+		{"localhost", false},
+		{"::1", false},
 		{"db.example.com", false},
 		{"10.0.0.9", false},
 	}
@@ -274,9 +312,33 @@ func TestDatabaseExists(t *testing.T) {
 
 func TestDatabaseExists_invalidName(t *testing.T) {
 	e, _ := newEngine()
-	_, err := e.DatabaseExists(context.Background(), localConn(), "bad name!")
+	_, err := e.DatabaseExists(context.Background(), localConn(), "bad\nname")
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+}
+
+// Existing source names are catalog names: "my-app", "user", "order" are legal
+// and must work (quoted), not be rejected by the create-name identifier rule.
+func TestEngine_acceptsCatalogNames(t *testing.T) {
+	for _, name := range []string{"my-app", "user", "order", "Mixed Case"} {
+		e, r := newEngine()
+		r.On("FROM pg_database WHERE datname", exec.FakeResponse{Stdout: "1\n"})
+		ok, err := e.DatabaseExists(context.Background(), localConn(), name)
+		require.NoError(t, err, name)
+		require.True(t, ok)
+		require.NoError(t, e.DropDatabase(context.Background(), localConn(), name), name)
+		require.Contains(t, cArg(r.Calls()[1]), core.QuoteIdent(name))
+	}
+}
+
+// libpq parses a -d value containing "=" as a connection string; such a name
+// must be passed as dbname='...' so it names the database instead.
+func TestDbArg_connStringLookalikes(t *testing.T) {
+	require.Equal(t, "appdb", dbArg("appdb"))
+	require.Equal(t, "my-app", dbArg("my-app"))
+	require.Equal(t, `dbname='host=evil sslmode=disable'`, dbArg("host=evil sslmode=disable"))
+	require.Equal(t, `dbname='postgres://x'`, dbArg("postgres://x"))
+	require.Equal(t, `dbname='a=\'b\\'`, dbArg(`a='b\`))
 }
 
 func TestDatabaseNonEmpty_true(t *testing.T) {
@@ -323,29 +385,25 @@ func TestCreateDatabase_noOwner(t *testing.T) {
 
 func TestCreateDatabase_invalidName(t *testing.T) {
 	e, _ := newEngine()
-	err := e.CreateDatabase(context.Background(), localConn(), "1bad", "")
+	err := e.CreateDatabase(context.Background(), localConn(), "bad\x00name", "")
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
 }
 
-func TestDropDatabase_terminatesThenDrops(t *testing.T) {
+func TestDropDatabase_forceDropsInOneStatement(t *testing.T) {
 	e, r := newEngine()
 	require.NoError(t, e.DropDatabase(context.Background(), localConn(), "appdb"))
-	require.Equal(t, 2, r.CallCount())
-	require.Contains(t, cArg(r.Calls()[0]), "pg_terminate_backend")
-	require.Equal(t, `DROP DATABASE IF EXISTS "appdb"`, cArg(r.Calls()[1]))
+	require.Equal(t, 1, r.CallCount(), "terminate and drop are one step, so a reconnecting client cannot slip in")
+	require.Equal(t, `DROP DATABASE IF EXISTS "appdb" WITH (FORCE)`, cArg(r.Calls()[0]))
 }
 
 // ---- Dump ---------------------------------------------------------------
 
 func TestDump_argvAndChecksum(t *testing.T) {
-	e, r := newEngine()
+	payload := []byte("PGDMP fake custom dump bytes")
+	e, r := newDumpingEngine(t, payload)
 	dir := t.TempDir()
 	out := filepath.Join(dir, "dump.bin")
-	payload := []byte("PGDMP fake custom dump bytes")
-	// FakeRunner does not actually write the file, so write it as a side effect
-	// the way pg_dump would: we pre-create it then assert the engine stats it.
-	require.NoError(t, os.WriteFile(out, payload, 0o600))
 
 	info, err := e.Dump(context.Background(), remoteConn(), "appdb", out, DumpOpts{CompressionLevel: 9, ExcludeTables: []string{"audit_log"}})
 	require.NoError(t, err)
@@ -369,22 +427,55 @@ func TestDump_argvAndChecksum(t *testing.T) {
 }
 
 func TestDump_defaultCompression(t *testing.T) {
-	e, r := newEngine()
-	dir := t.TempDir()
-	out := filepath.Join(dir, "dump.bin")
-	require.NoError(t, os.WriteFile(out, []byte("x"), 0o600))
+	e, r := newDumpingEngine(t, []byte("x"))
+	out := filepath.Join(t.TempDir(), "dump.bin")
 
 	_, err := e.Dump(context.Background(), localConn(), "appdb", out, DumpOpts{})
 	require.NoError(t, err)
 	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "-Z 6")
 }
 
-func TestDump_missingOutputFile(t *testing.T) {
-	e, _ := newEngine()
-	out := filepath.Join(t.TempDir(), "never-created.bin")
-	_, err := e.Dump(context.Background(), localConn(), "appdb", out, DumpOpts{})
+// The dump file exists, owner-only, BEFORE pg_dump runs: pg_dump keeps an
+// existing file's mode, so the plaintext dump is never world-readable.
+func TestDump_outputFileIsPrivateBeforeDumpRuns(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "dump.bin")
+	r := exec.NewFakeRunner()
+	var modeAtRun os.FileMode
+	w := writingRunner{FakeRunner: r, onRun: func(spec exec.RunSpec) {
+		st, err := os.Stat(out)
+		require.NoError(t, err, "the output file must exist before pg_dump starts")
+		modeAtRun = st.Mode().Perm()
+	}}
+	e := NewEngine(w, core.Discard()).(*engine)
+	_, err := e.Dump(context.Background(), remoteConn(), "appdb", out, DumpOpts{})
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), modeAtRun)
+}
+
+func TestDump_snapshotArg(t *testing.T) {
+	e, r := newDumpingEngine(t, []byte("x"))
+	out := filepath.Join(t.TempDir(), "dump.bin")
+	_, err := e.Dump(context.Background(), remoteConn(), "appdb", out, DumpOpts{Snapshot: "00000003-0000001B-1"})
+	require.NoError(t, err)
+	require.Contains(t, r.Calls()[0].Args, "--snapshot=00000003-0000001B-1")
+}
+
+// pg_dump runs Sensitive (PGPASSWORD), so the runner drops its stderr; the
+// engine must attach it, password-scrubbed, so a failure says WHY.
+func TestDump_failureCarriesScrubbedStderr(t *testing.T) {
+	e, r := newEngine()
+	r.On("pg_dump", exec.FakeResponse{
+		Stderr:   "pg_dump: error: server version: 17.2; pg_dump version: 16.4\npg_dump: detail: password s3cr3t-pass",
+		ExitCode: 1, Err: core.ExecError("exit status 1"),
+	})
+	_, err := e.Dump(context.Background(), remoteConn(), "appdb", filepath.Join(t.TempDir(), "d.bin"), DumpOpts{})
 	require.Error(t, err)
-	require.Equal(t, core.CodeInternal, core.CodeOf(err))
+	pe, ok := core.AsError(err)
+	require.True(t, ok)
+	stderr, _ := pe.Details["stderr"].(string)
+	require.Contains(t, stderr, "server version: 17.2")
+	require.NotContains(t, stderr, "s3cr3t-pass")
+	require.Contains(t, stderr, "[redacted]")
 }
 
 func TestDump_runnerFailureScrubs(t *testing.T) {
@@ -401,11 +492,149 @@ func TestDump_runnerFailureScrubs(t *testing.T) {
 func TestDumpGlobals_argv(t *testing.T) {
 	e, r := newEngine()
 	out := filepath.Join(t.TempDir(), "globals.sql")
-	require.NoError(t, e.DumpGlobals(context.Background(), localConn(), out))
+	_, err := e.DumpGlobals(context.Background(), localConn(), out)
+	require.NoError(t, err)
 	call := r.Calls()[0]
 	require.Equal(t, "pg_dumpall", call.Name)
 	require.Equal(t, "postgres", call.AsUser)
 	require.Equal(t, []string{"-h", "/var/run/postgresql", "-p", "5432", "-g", "-f", out}, call.Args)
+}
+
+// A non-superuser source (managed Postgres) cannot read pg_authid: the dump is
+// retried with --no-role-passwords and the result says so.
+func TestDumpGlobals_fallsBackWithoutRolePasswords(t *testing.T) {
+	e, r := newEngine()
+	r.On("pg_dumpall -h db.example.com -p 5433 -U migrator -g -f", exec.FakeResponse{
+		Stderr:   "pg_dumpall: error: query failed: ERROR:  permission denied for table pg_authid",
+		ExitCode: 1, Err: core.ExecError("exit status 1"),
+	})
+	out := filepath.Join(t.TempDir(), "globals.sql")
+	gd, err := e.DumpGlobals(context.Background(), remoteConn(), out)
+	require.NoError(t, err)
+	require.True(t, gd.NoRolePasswords)
+	require.Equal(t, 2, r.CallCount())
+	require.Contains(t, r.Calls()[1].Args, "--no-role-passwords")
+	st, err := os.Stat(out)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), st.Mode().Perm(), "role password hashes stay owner-only")
+}
+
+func TestDumpGlobals_otherFailureCarriesStderr(t *testing.T) {
+	e, r := newEngine()
+	r.On("pg_dumpall", exec.FakeResponse{
+		Stderr: "pg_dumpall: error: connection refused", ExitCode: 1, Err: core.ExecError("exit status 1"),
+	})
+	_, err := e.DumpGlobals(context.Background(), remoteConn(), filepath.Join(t.TempDir(), "g.sql"))
+	require.Error(t, err)
+	require.Equal(t, 1, r.CallCount(), "only the pg_authid refusal is retried")
+	pe, _ := core.AsError(err)
+	require.Contains(t, pe.Details["stderr"], "connection refused")
+}
+
+// ---- ownership / rename ---------------------------------------------------
+
+func TestReassignRestoredObjects_runsOneServerSideBlock(t *testing.T) {
+	e, r := newEngine()
+	require.NoError(t, e.ReassignRestoredObjects(context.Background(), localConn(), "my-app", "o'wner"))
+	require.Equal(t, 1, r.CallCount(), "the catalog is read and every ALTER runs inside one DO block")
+	block := cArg(r.Calls()[0])
+	require.True(t, strings.HasPrefix(block, "DO $indiepg_reassign$"))
+	require.Contains(t, block, "'pg_catalog', true", "search_path is pinned inside the block")
+	require.Contains(t, block, "'o''wner'", "the owner reaches SQL only as an escaped literal fed to format(%I)")
+	require.Contains(t, block, "'postgres'", "a local connection's objects belong to the postgres peer role")
+	require.Contains(t, block, "deptype = 'e'", "extension members keep their owner")
+	require.Contains(t, r.Calls()[0].Args, "my-app")
+}
+
+func TestReassignRestoredObjects_remoteUsesTheConnectingRole(t *testing.T) {
+	e, r := newEngine()
+	conn := remoteConn()
+	conn.User = "migrator"
+	require.NoError(t, e.ReassignRestoredObjects(context.Background(), conn, "appdb", "app"))
+	require.Contains(t, cArg(r.Calls()[0]), "'migrator'")
+}
+
+func TestReassignRestoredObjects_failureIsReported(t *testing.T) {
+	e, r := newEngine()
+	r.On("$indiepg_reassign$", exec.FakeResponse{ExitCode: 1, Err: core.ExecError("exit status 1"), Stderr: "ERROR: boom"})
+	err := e.ReassignRestoredObjects(context.Background(), localConn(), "appdb", "app")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "handing restored objects")
+}
+
+func TestDatabaseIdentity(t *testing.T) {
+	e, r := newEngine()
+	r.On("datconnlimit <> -2", exec.FakeResponse{Stdout: `{"oid" : 16402, "valid" : false}` + "\n"})
+	id, err := e.DatabaseIdentity(context.Background(), localConn(), "my-app")
+	require.NoError(t, err)
+	require.Equal(t, DBIdentity{Exists: true, OID: 16402, Valid: false}, id)
+	require.Contains(t, cArg(r.Calls()[0]), "datname = 'my-app'")
+	require.Contains(t, cArg(r.Calls()[0]), "oid::bigint", "json renders a bare oid as a string")
+
+	e, r = newEngine()
+	r.On("datconnlimit <> -2", exec.FakeResponse{Stdout: "\n"})
+	id, err = e.DatabaseIdentity(context.Background(), localConn(), "gone")
+	require.NoError(t, err)
+	require.False(t, id.Exists)
+
+	e, r = newEngine()
+	r.On("datconnlimit <> -2", exec.FakeResponse{Stdout: "garbage\n"})
+	_, err = e.DatabaseIdentity(context.Background(), localConn(), "x")
+	require.Error(t, err)
+
+	_, err = e.DatabaseIdentity(context.Background(), localConn(), "bad\x00name")
+	require.Error(t, err)
+}
+
+func TestRenameDatabase_refusesConnectionsForTheRename(t *testing.T) {
+	e, r := newEngine()
+	r.On("SELECT datallowconn", exec.FakeResponse{Stdout: "t\n"})
+	require.NoError(t, e.RenameDatabase(context.Background(), localConn(), "my-app", "indiepg_replaced_x"))
+	var got []string
+	for _, c := range r.Calls() {
+		got = append(got, cArg(c))
+	}
+	require.Equal(t, []string{
+		`SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'my-app'`,
+		`ALTER DATABASE "my-app" ALLOW_CONNECTIONS false`,
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'my-app' AND pid <> pg_backend_pid()`,
+		`ALTER DATABASE "my-app" RENAME TO "indiepg_replaced_x"`,
+		`ALTER DATABASE "indiepg_replaced_x" ALLOW_CONNECTIONS true`,
+	}, got)
+}
+
+func TestRenameDatabase_failedRenameAllowsConnectionsAgain(t *testing.T) {
+	e, r := newEngine()
+	r.On("SELECT datallowconn", exec.FakeResponse{Stdout: "t\n"})
+	r.On("RENAME TO", exec.FakeResponse{ExitCode: 1, Err: core.ExecError("exit status 1"), Stderr: "ERROR: being accessed by other users"})
+	require.Error(t, e.RenameDatabase(context.Background(), localConn(), "my-app", "indiepg_replaced_x"))
+	last := r.Calls()[r.CallCount()-1]
+	require.Equal(t, `ALTER DATABASE "my-app" ALLOW_CONNECTIONS true`, cArg(last), "the original accepts connections again")
+}
+
+func TestRenameDatabase_keepsDisallowedConnectionsDisallowed(t *testing.T) {
+	e, r := newEngine()
+	r.On("SELECT datallowconn", exec.FakeResponse{Stdout: "f\n"})
+	require.NoError(t, e.RenameDatabase(context.Background(), localConn(), "a", "b"))
+	for _, c := range r.Calls() {
+		require.NotContains(t, cArg(c), "ALLOW_CONNECTIONS")
+	}
+}
+
+func TestRenameDatabase_missingDatabase(t *testing.T) {
+	e, r := newEngine()
+	r.On("SELECT datallowconn", exec.FakeResponse{Stdout: "\n"})
+	err := e.RenameDatabase(context.Background(), localConn(), "gone", "b")
+	require.Equal(t, core.CodeNotFound, core.CodeOf(err))
+	require.Equal(t, 1, r.CallCount())
+}
+
+func TestDatabaseOwner_decodesJSON(t *testing.T) {
+	e, r := newEngine()
+	r.On("pg_get_userbyid(datdba)", exec.FakeResponse{Stdout: `"App Role"` + "\n"})
+	owner, err := e.DatabaseOwner(context.Background(), localConn(), "appdb")
+	require.NoError(t, err)
+	require.Equal(t, "App Role", owner)
 }
 
 // ---- RestoreGlobals -----------------------------------------------------
@@ -608,22 +837,39 @@ func TestGrantPanelReadAccess_grantsOnlyReadPrivileges(t *testing.T) {
 	require.Contains(t, call.Args, "appdb")
 
 	sql := cArg(call)
-	require.Contains(t, sql, `GRANT CONNECT ON DATABASE "appdb" TO "indiepg_readonly";`)
+	require.Contains(t, sql, "GRANT CONNECT ON DATABASE")
 	require.Contains(t, sql, "GRANT USAGE ON SCHEMA")
-	require.Contains(t, sql, "GRANT SELECT ON ALL TABLES")
-	require.Contains(t, sql, "GRANT SELECT ON ALL SEQUENCES")
-	require.Contains(t, sql, "pg_catalog.pg_namespace")
+	require.Contains(t, sql, "GRANT SELECT ON")
 	require.NotContains(t, sql, "INSERT")
 	require.NotContains(t, sql, "UPDATE")
 	require.NotContains(t, sql, "DELETE")
 	require.NotContains(t, sql, "OWNER")
 }
 
+// A restored database keeps creating tables after the import. Granting on the
+// existing tables only covers the objects that exist at that instant, so the
+// engine must run the panel's one shared builder (admin.PanelReadAccess), which
+// also sets creator default privileges.
+func TestGrantPanelReadAccess_coversFutureObjects(t *testing.T) {
+	e, r := newEngine()
+	require.NoError(t, e.GrantPanelReadAccess(context.Background(), localConn(), "appdb"))
+
+	sql := cArg(r.Calls()[0])
+	// Same builder as the panel's own database-creating paths: one definition.
+	want, err := admin.PanelReadAccess("appdb", "indiepg_readonly")
+	require.NoError(t, err)
+	require.Equal(t, strings.Join(want, "\n"), sql)
+	require.Contains(t, sql, "ALTER DEFAULT PRIVILEGES FOR ROLE")
+	// A --no-owner restore leaves everything owned by postgres: always a creator.
+	require.Contains(t, sql, "ARRAY['postgres']")
+}
+
 func TestGrantPanelReadAccess_rejectsBadDatabaseName(t *testing.T) {
-	e, _ := newEngine()
-	err := e.GrantPanelReadAccess(context.Background(), localConn(), "bad-name")
+	e, r := newEngine()
+	err := e.GrantPanelReadAccess(context.Background(), localConn(), "bad\nname")
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	require.Empty(t, r.Calls())
 }
 
 // ---- RowCounts ----------------------------------------------------------

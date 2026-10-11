@@ -142,6 +142,7 @@ var schemaStatements = []string{
 		progress_total  INTEGER NOT NULL DEFAULT 0,
 		bytes_total     INTEGER NOT NULL DEFAULT 0,
 		error           TEXT    NOT NULL DEFAULT '',
+		notes           TEXT    NOT NULL DEFAULT '',
 		row_counts_src  TEXT    NOT NULL DEFAULT '{}',
 		row_counts_tgt  TEXT    NOT NULL DEFAULT '{}',
 		created_at      TEXT    NOT NULL,
@@ -174,6 +175,26 @@ var schemaStatements = []string{
 		updated_at      TEXT    NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_dropoff_expires ON dropoff_sessions (expires_at)`,
+
+	// migration_swaps — the journal of in-flight overwrite swaps. An overwrite
+	// renames the original target database aside (replaced_database) and builds the
+	// import under the real name, dropping the original only after verification.
+	// A row exists from just before that rename until the swap is committed or
+	// rolled back, so a panel crash in between leaves enough on record for startup
+	// recovery to put the original back. original_oid and created_oid are the
+	// pg_database OIDs of the original and of the database the import created
+	// (0 until known): recovery only drops a database whose OID proves it is the
+	// import's own copy.
+	`CREATE TABLE IF NOT EXISTS migration_swaps (
+		id                INTEGER PRIMARY KEY AUTOINCREMENT,
+		migration_id      INTEGER NOT NULL,
+		target_database   TEXT    NOT NULL,
+		replaced_database TEXT    NOT NULL,
+		original_oid      INTEGER NOT NULL DEFAULT 0,
+		created_oid       INTEGER NOT NULL DEFAULT 0,
+		created_at        TEXT    NOT NULL,
+		UNIQUE (migration_id, target_database)
+	)`,
 }
 
 // additiveColumn describes a column added to a table AFTER its initial CREATE in a
@@ -201,6 +222,14 @@ var additiveColumns = []additiveColumn{
 		table:  "dropoff_sessions",
 		column: "created_target",
 		ddl:    `ALTER TABLE dropoff_sessions ADD COLUMN created_target INTEGER NOT NULL DEFAULT 0`,
+	},
+	{
+		// notes holds a migration's operator remarks as a JSON array, for failed
+		// jobs as well as completed ones. (Completed jobs written before it
+		// existed kept their notes in error; the API still reads those.)
+		table:  "migrations",
+		column: "notes",
+		ddl:    `ALTER TABLE migrations ADD COLUMN notes TEXT NOT NULL DEFAULT ''`,
 	},
 }
 
