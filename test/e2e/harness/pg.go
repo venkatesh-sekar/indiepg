@@ -91,7 +91,7 @@ func (pg *PG) ServerVersion() (int, error) {
 
 // execPsql is the Env seam that runs psql inside the panel container as postgres.
 func (e *Env) execPsql(db, sql string) (stdout, stderr string, err error) {
-	ctx, cancel := shortCtx()
+	ctx, cancel := psqlCtx()
 	defer cancel()
 	return dockerExec(ctx, e.panelContainer, "postgres",
 		"psql", "-v", "ON_ERROR_STOP=1", "-tAqX", "-d", db, "-c", sql)

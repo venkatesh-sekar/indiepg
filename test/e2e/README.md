@@ -57,7 +57,7 @@ make e2e-clean
 ```
 
 `make e2e` builds the images (`e2e-images` → `e2e-preinstalled` → `e2e-base` → `build`)
-then runs `go test -tags e2e ./test/e2e/... -count=1 -timeout 30m -v`, forcing
+then runs `go test -tags e2e ./test/e2e/... -count=1 -timeout 150m -parallel 1 -v`, forcing
 `DOCKER_CONTEXT=default`. `SCENARIO=TestName` becomes `-run TestName`.
 
 ### Direct `go test` (one scenario, custom timeout)
@@ -80,11 +80,11 @@ load. On a slow/contended box, run the suite **serialized** with `-parallel 1`:
 
 ```sh
 make e2e-images
-DOCKER_CONTEXT=default go test -tags e2e ./test/e2e/... -count=1 -parallel 1 -v -timeout 90m
+DOCKER_CONTEXT=default go test -tags e2e ./test/e2e/... -count=1 -parallel 1 -v -timeout 150m
 ```
 
-(The `make e2e` target itself runs at Go's default parallelism — use the direct form
-above to serialize.)
+(`make e2e` already runs serialized with a 150m timeout — the version-upgrade scenario
+alone takes ~17 minutes.)
 
 ## 3. Environment requirements & gotchas
 
@@ -144,7 +144,7 @@ Frozen harness API surface authors consume (see `AUTHORS.md` for the exact signa
 
 - **`harness.Up(t, harness.Options{Image: …})` → `*Env`** — isolated compose project
   (`Close`, `Exec`/`ExecAsUser`/`ExecCapture`, `SystemctlIsActive`, `Install`,
-  `AwaitReady`, `PanelContainer`, `DumpLogs`). `ImagePreinstalled` (default) or
+  `AwaitReady`, `AwaitBackupSelfHeal` (after a fresh install: the panel's first start restarts Postgres once to enable archiving), `PanelContainer`, `DumpLogs`). `ImagePreinstalled` (default) or
   `ImageBase` (+ `SkipReadyWait`).
 - **`Env.Panel`** — HTTP client (`Login`, `Token`, generic `Do/GET/POST/PUT/DELETE`,
   typed `ConfigureS3`/`RunBackup`/`ListBackups`/`AwaitBackup`/…; `Response.DecodeData`,

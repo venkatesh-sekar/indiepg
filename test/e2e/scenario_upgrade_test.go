@@ -219,6 +219,7 @@ func installPanelOnMajor(t *testing.T, major int) *harness.Env {
 	require.NoError(t, err, "install should print a one-time admin password")
 
 	env.AwaitReady(120 * time.Second)
+	env.AwaitBackupSelfHeal() // the first start restarts Postgres once to enable archiving
 	require.NoError(t, env.Panel.Login(password), "login with the generated password")
 
 	live, err := env.PG.ServerVersion()

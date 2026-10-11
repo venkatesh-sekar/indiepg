@@ -142,7 +142,7 @@ func StartSourcePG(t *testing.T, env *Env) *SourcePG {
 	_ = out
 
 	// Wait until the source accepts TCP connections (pg_isready exits 0).
-	Await(t, 90*time.Second, time.Second, "source Postgres ready", func() (bool, error) {
+	Await(t, 5*time.Minute, time.Second, "source Postgres ready", func() (bool, error) {
 		_, err := s.Exec("pg_isready", "-h", "127.0.0.1", "-p", sourcePGPort)
 		return err == nil, err
 	})
@@ -152,7 +152,9 @@ func StartSourcePG(t *testing.T, env *Env) *SourcePG {
 // Exec runs a command inside the source container as root and returns combined
 // stdout (stderr folded into the error on failure).
 func (s *SourcePG) Exec(argv ...string) (string, error) {
-	ctx, cancel := shortCtx()
+	// psqlCtx, not shortCtx: the main callers run in-source SQL (CREATE DATABASE,
+	// bulk seeds), which can outlast 90s on the I/O-slow box.
+	ctx, cancel := psqlCtx()
 	defer cancel()
 	out, _, err := dockerExec(ctx, s.container, "", argv...)
 	return out, err
@@ -259,7 +261,8 @@ printf 'PUSH_OK sha=%s size=%s\n' "$SHA" "$SIZE"`
 // returns the dump's hex SHA-256 and byte size (parsed from the script's PUSH_OK
 // line) so the scenario can cross-check the panel's own verification.
 func (s *SourcePG) PushDropoff(db, dumpURL, metaURL string) (sha string, size int64, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	// pg_dump + two uploads: bounded like an in-container psql statement.
+	ctx, cancel := psqlCtx()
 	defer cancel()
 	out, stderr, err := dockerExec(ctx, s.container, "",
 		"env", "DB="+db, "DUMP_URL="+dumpURL, "META_URL="+metaURL,

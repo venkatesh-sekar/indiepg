@@ -124,11 +124,12 @@ func TestRestoreAfterLoss(t *testing.T) {
 	// finished promoting and answers — right after the restart it transiently
 	// refuses with "the database system is starting up" while it replays WAL from
 	// the repo (each segment fetched via the restore_command) and promotes, which
-	// can take a few minutes on a busy host. The generous window absorbs that
-	// recovery time; a genuinely-unrecoverable restore still fails (it never
-	// returns 1000) once the deadline trips.
+	// can take a few minutes on a busy host (well over 6 on the slow shared disk).
+	// The generous window (matching TestPITR's) absorbs that recovery time; a
+	// genuinely-unrecoverable restore still fails (it never returns 1000) once
+	// the deadline trips.
 	var restored int
-	harness.Await(t, 6*time.Minute, 2*time.Second, "restored probe row count", func() (bool, error) {
+	harness.Await(t, 15*time.Minute, 2*time.Second, "restored probe row count", func() (bool, error) {
 		n, err := env.PG.CountRows("probe")
 		if err != nil {
 			return false, err // transient "starting up"/"in recovery" — keep polling

@@ -18,12 +18,15 @@ FROM debian:bookworm-slim@sha256:60eac759739651111db372c07be67863818726f754804b8
 
 # Pinned PGDG package versions (bookworm). Two adjacent majors are cached so the
 # major-upgrade scenario has its target already local. Bump these when PGDG moves
-# and rebuild; LIVE_APT=1 ignores them.
+# and rebuild; LIVE_APT=1 ignores them. PGDG's index keeps only the newest ~3
+# versions of each package, so a pin that falls out of that window makes a fresh
+# (uncached) build fail with "Version ... was not found": bump to the newest then.
+# The server version also pins its postgresql-client-<major> package (step 3).
 ARG PG_MAJOR_DEFAULT=17
 ARG PG_MAJOR_PREV=16
-ARG PG17_VERSION=17.10-1.pgdg12+1
-ARG PG16_VERSION=16.14-1.pgdg12+1
-ARG PGBACKREST_VERSION=2.58.0-1.pgdg12+1
+ARG PG17_VERSION=17.11-1.pgdg12+2
+ARG PG16_VERSION=16.15-1.pgdg12+2
+ARG PGBACKREST_VERSION=2.59.3-1.pgdg12+1
 ARG LIVE_APT=0
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -61,11 +64,15 @@ RUN if [ "$LIVE_APT" != "1" ]; then \
       printf '%s\n' \
         "# indiepg-e2e: pin exact PGDG versions for deterministic provisioning." \
         "# (contrib ships bundled inside postgresql-<major>; there is no -contrib pkg)" \
-        "Package: postgresql-${PG_MAJOR_DEFAULT}" \
+        "# The server and its client package MUST pin the same version: postgresql-<N>" \
+        "# depends on postgresql-client-<N> unversioned, so an unpinned client floats" \
+        "# to the newest PGDG minor and pg_upgrade then refuses the mismatched" \
+        "# pg_dump/psql binaries (incorrect version: found X, expected Y)." \
+        "Package: postgresql-${PG_MAJOR_DEFAULT} postgresql-client-${PG_MAJOR_DEFAULT}" \
         "Pin: version ${PG17_VERSION}" \
         "Pin-Priority: 1001" \
         "" \
-        "Package: postgresql-${PG_MAJOR_PREV}" \
+        "Package: postgresql-${PG_MAJOR_PREV} postgresql-client-${PG_MAJOR_PREV}" \
         "Pin: version ${PG16_VERSION}" \
         "Pin-Priority: 1001" \
         "" \
@@ -81,13 +88,15 @@ RUN if [ "$LIVE_APT" != "1" ]; then \
 RUN apt-get update \
  && if [ "$LIVE_APT" = "1" ]; then \
       apt-get install -y --download-only \
-        postgresql-${PG_MAJOR_DEFAULT} \
-        postgresql-${PG_MAJOR_PREV} \
+        postgresql-${PG_MAJOR_DEFAULT} postgresql-client-${PG_MAJOR_DEFAULT} \
+        postgresql-${PG_MAJOR_PREV} postgresql-client-${PG_MAJOR_PREV} \
         pgbackrest ; \
     else \
       apt-get install -y --download-only \
         postgresql-${PG_MAJOR_DEFAULT}=${PG17_VERSION} \
+        postgresql-client-${PG_MAJOR_DEFAULT}=${PG17_VERSION} \
         postgresql-${PG_MAJOR_PREV}=${PG16_VERSION} \
+        postgresql-client-${PG_MAJOR_PREV}=${PG16_VERSION} \
         pgbackrest=${PGBACKREST_VERSION} ; \
     fi \
  && rm -rf /var/lib/apt/lists/*

@@ -17,7 +17,7 @@ env := harness.Up(t, harness.Options{Image: harness.ImagePreinstalled})
 
 **`*Env`** (`Project`, `Panel`, `PG`, `S3`): `Close()`, `Exec(argv...)`,
 `ExecAsUser(user, argv...)`, `ExecCapture(argv...) (out,errout,err)`,
-`SystemctlIsActive(unit)`, `Install(extraArgs...)`, `AwaitReady(timeout)`,
+`SystemctlIsActive(unit)`, `Install(extraArgs...)`, `AwaitReady(timeout)`, `AwaitBackupSelfHeal()`,
 `PanelContainer()`, `DumpLogs()`. Isolation: unique project `e2e-<test>-<rand8>`,
 ephemeral loopback ports → fully parallel-safe with `t.Parallel()`.
 

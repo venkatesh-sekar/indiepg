@@ -56,6 +56,32 @@ if [ "$ready" != "1" ]; then
   exit 1
 fi
 
+# The panel's startup pgBackRest self-heal runs in the BACKGROUND after /readyz:
+# it writes the (local-repo) pgBackRest config, enables WAL archiving — which
+# RESTARTS Postgres — then runs stanza-create. Stopping the panel mid-restart
+# kills the restart, the self-heal rolls archiving back, and the image is
+# committed without it, so EVERY scenario's container then restarts Postgres at
+# boot (racing the test: "the database system is shutting down", "backup
+# single-flight guard is held"). Wait for the self-heal to finish first:
+# archiving live (no pending restart) and the stanza created.
+echo ">> waiting for the panel's startup backup self-heal (archiving + stanza)..."
+healed=0
+for _ in $(seq 1 300); do
+  if docker exec -u postgres "$BUILDER" psql -tAqX -d postgres -c \
+       "SELECT current_setting('archive_mode') = 'on' AND NOT EXISTS (SELECT 1 FROM pg_settings WHERE pending_restart)" \
+       2>/dev/null | grep -qx t &&
+     docker exec -u postgres "$BUILDER" pgbackrest --stanza=main info 2>/dev/null | grep -q '^stanza: main' &&
+     ! docker exec -u postgres "$BUILDER" pgbackrest --stanza=main info 2>/dev/null | grep -q 'missing stanza'; then
+    healed=1; break
+  fi
+  sleep 1
+done
+if [ "$healed" != "1" ]; then
+  echo "!! the startup backup self-heal did not finish (archiving/stanza); dumping status" >&2
+  docker exec "$BUILDER" journalctl -u indiepg --no-pager -n 40 >&2 || true
+  exit 1
+fi
+
 # Stop the panel + Postgres CLEANLY before commit. This is critical: a committed
 # data dir from a still-running cluster makes every boot do a ~100s crash-recovery
 # fsync ("database system was interrupted"). The Debian `postgresql.service` is a

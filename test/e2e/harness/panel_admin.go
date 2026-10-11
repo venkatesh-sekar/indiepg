@@ -32,11 +32,30 @@ import (
 // request fails the test rather than hanging the suite.
 const adminWriteTimeout = 5 * time.Minute
 
+// restartWriteTimeout bounds a request the panel holds open across a Postgres
+// RESTART (a Tier 3 extension install, an S3 config save that enables WAL
+// archiving): apt + config edit + restart, and on failure a rollback restart.
+// A restart alone can exceed 60s on this disk, and dropping the client mid-way
+// cancels the request context while the restart is in flight.
+const restartWriteTimeout = 15 * time.Minute
+
 // doLong issues a request exactly like Panel.Do but through a client whose
 // timeout is adminWriteTimeout rather than the frozen 60s, so a slow CREATE
 // DATABASE under parallel load does not trip the client deadline.
 func (p *Panel) doLong(method, path string, body any) (*Response, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), adminWriteTimeout)
+	return p.doTimeout(method, path, body, adminWriteTimeout)
+}
+
+// doRestart is doLong for a request that may restart Postgres
+// (restartWriteTimeout).
+func (p *Panel) doRestart(method, path string, body any) (*Response, error) {
+	return p.doTimeout(method, path, body, restartWriteTimeout)
+}
+
+// doTimeout issues a request exactly like Panel.Do but bounded by timeout
+// instead of the frozen 60s client.
+func (p *Panel) doTimeout(method, path string, body any, timeout time.Duration) (*Response, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	var rdr io.Reader
@@ -62,7 +81,7 @@ func (p *Panel) doLong(method, path string, body any) (*Response, error) {
 		req.Header.Set("X-Indiepg-Csrf", "1")
 	}
 
-	client := &http.Client{Timeout: adminWriteTimeout}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

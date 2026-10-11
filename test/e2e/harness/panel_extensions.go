@@ -110,12 +110,18 @@ type installExtensionBody struct {
 // non-2xx (e.g. the Tier 3 confirmation gate comes back as a *PanelError with
 // Code "safety").
 func (p *Panel) InstallExtension(database, name, confirm string) (ExtensionInstallResult, error) {
-	var out ExtensionInstallResult
-	err := p.POST("/api/extensions", installExtensionBody{
+	// A Tier 3 install holds the request open across a full Postgres restart
+	// (plus apt for Tier 2), which outlasts the frozen 60s client on this disk.
+	resp, err := p.doRestart(http.MethodPost, "/api/extensions", installExtensionBody{
 		Database: database,
 		Name:     name,
 		Confirm:  confirm,
-	}, &out)
+	})
+	if err != nil {
+		return ExtensionInstallResult{}, err
+	}
+	var out ExtensionInstallResult
+	err = resp.DecodeData(&out)
 	return out, err
 }
 
@@ -123,7 +129,7 @@ func (p *Panel) InstallExtension(database, name, confirm string) (ExtensionInsta
 // without decoding, so a scenario can assert on the HTTP status of the Tier 3
 // confirmation gate directly.
 func (p *Panel) InstallExtensionResp(database, name, confirm string) (*Response, error) {
-	return p.Do(http.MethodPost, "/api/extensions", installExtensionBody{
+	return p.doRestart(http.MethodPost, "/api/extensions", installExtensionBody{
 		Database: database,
 		Name:     name,
 		Confirm:  confirm,

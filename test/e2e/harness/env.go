@@ -131,6 +131,7 @@ func Up(t *testing.T, opts Options) *Env {
 	// install scenario calls AwaitReady itself after running install).
 	if e.image == ImagePreinstalled || !opts.SkipReadyWait {
 		e.AwaitReady(90 * time.Second)
+		e.AwaitBackupSelfHeal()
 	}
 
 	return e
@@ -174,11 +175,17 @@ func (e *Env) ExecAsUser(user string, argv ...string) (string, error) {
 	return out, err
 }
 
+// execCaptureTimeout bounds ExecCapture, whose main caller is a full
+// `indiepg install` (apt install of Postgres + pgBackRest, initdb, panel unit).
+// That takes ~3 minutes on an idle box but well over 6 under a loaded suite, so
+// the bound is generous: it exists to catch a wedged install, not a slow one.
+const execCaptureTimeout = 15 * time.Minute
+
 // ExecCapture runs a command in the panel container as root and returns stdout
 // and stderr SEPARATELY (no error folding), for callers that must scrape stdout —
 // e.g. parsing the one-time admin password from `indiepg install`.
 func (e *Env) ExecCapture(argv ...string) (stdout, stderr string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), execCaptureTimeout)
 	defer cancel()
 	return dockerExec(ctx, e.panelContainer, "", argv...)
 }

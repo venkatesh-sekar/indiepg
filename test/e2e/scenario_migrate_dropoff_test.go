@@ -53,6 +53,11 @@ func TestMigrateDropoff(t *testing.T) {
 	requireSourceCount(t, src, srcDB, "invoices", 29)
 	requireSourceCount(t, src, srcDB, "billing.ledger", 13)
 
+	// The operator prepares the target as an empty database owned by the app's
+	// login role, so the import hands every restored object to that role.
+	const appRole = "e2e_drop_app"
+	appPass := createAppOwnedDB(t, env, appRole, targetDB)
+
 	// Mint the drop-off link: two presigned PUT URLs + a paste-able push command.
 	drop, err := env.Panel.CreateDropoff(targetDB)
 	require.NoError(t, err, "POST /api/migrate/drops should mint a drop-off session")
@@ -109,4 +114,17 @@ func TestMigrateDropoff(t *testing.T) {
 	require.Equal(t, int64(13), rec.RowCountsTgt["billing.ledger"])
 	require.Equal(t, rec.RowCountsSrc["public.customers"], rec.RowCountsTgt["public.customers"],
 		"source (meta.json) and target verified counts must match")
+
+	// (c) The panel's Data page reads the imported rows in every schema.
+	requirePanelReads(t, env, targetDB, "public", "customers", 64)
+	requirePanelReads(t, env, targetDB, "billing", "ledger", 13)
+
+	// (d) The target database's owner (the app role) owns the imported objects —
+	// including the non-public schema — so it reads and writes them over a real
+	// connection, and a table it creates afterwards is readable by the panel.
+	requireAppReadWrite(t, env, appRole, appPass, targetDB, "public.customers", 64,
+		"INSERT INTO public.customers VALUES (100000, 'app')")
+	requireAppReadWrite(t, env, appRole, appPass, targetDB, "billing.ledger", 13,
+		"INSERT INTO billing.ledger VALUES (100000)")
+	requireAppCreatesPanelReadable(t, env, appRole, appPass, targetDB, "app_after_drop")
 }

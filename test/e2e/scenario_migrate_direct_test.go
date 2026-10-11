@@ -37,9 +37,15 @@ func TestMigrateDirectPull(t *testing.T) {
 	src.MustExec("e2e_src_single", "CREATE TABLE items(id int PRIMARY KEY)")
 	src.MustExec("e2e_src_single", "INSERT INTO items SELECT generate_series(1,45)")
 
+	// The cluster database belongs to an app LOGIN role on the source (database and
+	// table), so the cluster move must carry the role (with its password hash) and
+	// preserve that ownership.
 	require.NoError(t, src.CreateDatabase("e2e_cluster_a"))
+	src.MustExec("postgres", "CREATE ROLE "+clusterAppRole+" LOGIN PASSWORD '"+clusterAppPass+"'")
+	src.MustExec("postgres", "ALTER DATABASE e2e_cluster_a OWNER TO "+clusterAppRole)
 	src.MustExec("e2e_cluster_a", "CREATE TABLE widgets(id int PRIMARY KEY, kind text)")
 	src.MustExec("e2e_cluster_a", "INSERT INTO widgets SELECT g, 'w-'||g FROM generate_series(1,33) g")
+	src.MustExec("e2e_cluster_a", "ALTER TABLE widgets OWNER TO "+clusterAppRole)
 
 	// Sanity: the source counts are what we seeded.
 	requireSourceCount(t, src, "e2e_src_single", "orders", 120)
@@ -48,6 +54,11 @@ func TestMigrateDirectPull(t *testing.T) {
 
 	// ---- single-database direct pull -------------------------------------
 	t.Run("single-db", func(t *testing.T) {
+		// The operator prepares the target as an empty database owned by the app's
+		// login role, so the import hands every restored object to that role.
+		const appRole = "e2e_single_app"
+		appPass := createAppOwnedDB(t, env, appRole, "e2e_tgt_single")
+
 		id, err := env.Panel.MigrateSingleDB(src.Conn("e2e_src_single"), "e2e_tgt_single")
 		require.NoError(t, err, "POST /api/migrate/single-db should be accepted")
 		require.NotZero(t, id)
@@ -65,6 +76,20 @@ func TestMigrateDirectPull(t *testing.T) {
 		require.Equal(t, int64(120), rec.RowCountsTgt["public.orders"], "recorded target count for orders")
 		require.Equal(t, rec.RowCountsSrc["public.orders"], rec.RowCountsTgt["public.orders"],
 			"verified source and target counts must match")
+
+		// The panel's Data page reads the migrated rows (its read-only role was
+		// granted on the restored database).
+		requirePanelReads(t, env, "e2e_tgt_single", "public", "orders", 120)
+		requirePanelReads(t, env, "e2e_tgt_single", "public", "items", 45)
+
+		// The target database's owner (the app role) owns the restored tables, so it
+		// can read and write them over a real connection, and a table it creates
+		// afterwards is readable by the panel.
+		requireAppReadWrite(t, env, appRole, appPass, "e2e_tgt_single", "public.orders", 120,
+			"INSERT INTO public.orders VALUES (100000, 'app')")
+		requireAppReadWrite(t, env, appRole, appPass, "e2e_tgt_single", "public.items", 45,
+			"INSERT INTO public.items VALUES (100000)")
+		requireAppCreatesPanelReadable(t, env, appRole, appPass, "e2e_tgt_single", "app_after_single")
 	})
 
 	// ---- whole-cluster direct pull (pg_dumpall globals + per-db) ---------
@@ -88,8 +113,33 @@ func TestMigrateDirectPull(t *testing.T) {
 		// key; the extra database proves the cluster moved more than one DB.
 		require.Equal(t, int64(33), rec.RowCountsTgt["e2e_cluster_a.public.widgets"],
 			"recorded target count for the second database's table")
+
+		// Ownership is preserved: the app role (recreated from the source globals)
+		// still owns its database and table on the target.
+		owner, err := env.PG.ScalarDB("e2e_cluster_a",
+			"SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'widgets'")
+		require.NoError(t, err)
+		require.Equal(t, clusterAppRole, owner, "the cluster move must preserve table ownership")
+		dbOwner, err := env.PG.Scalar("SELECT r.rolname FROM pg_database d JOIN pg_roles r ON d.datdba = r.oid WHERE d.datname = 'e2e_cluster_a'")
+		require.NoError(t, err)
+		require.Equal(t, clusterAppRole, dbOwner, "the cluster move must preserve database ownership")
+
+		// The panel reads the migrated rows; the app role logs in with its migrated
+		// password and reads/writes its tables; a table it creates afterwards is
+		// readable by the panel.
+		requirePanelReads(t, env, "e2e_cluster_a", "public", "widgets", 33)
+		requirePanelReads(t, env, "e2e_src_single", "public", "orders", 120)
+		requireAppReadWrite(t, env, clusterAppRole, clusterAppPass, "e2e_cluster_a", "public.widgets", 33,
+			"INSERT INTO public.widgets VALUES (100000, 'app')")
+		requireAppCreatesPanelReadable(t, env, clusterAppRole, clusterAppPass, "e2e_cluster_a", "app_after_cluster")
 	})
 }
+
+// The source-side app role that owns the cluster scenario's database.
+const (
+	clusterAppRole = "e2e_cluster_app"
+	clusterAppPass = "E2eClusterAppPw-1"
+)
 
 // requireSourceCount asserts a row count on the source database (ground truth in).
 func requireSourceCount(t *testing.T, src *harness.SourcePG, db, table string, want int) {

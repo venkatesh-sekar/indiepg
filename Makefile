@@ -29,7 +29,7 @@ SCENARIO                ?=
 E2E_RUN                 := $(if $(SCENARIO),-run $(SCENARIO),)
 
 .PHONY: build test vet tidy web run reset clean fmt fmt-check verify verify-web \
-        e2e e2e-images e2e-base e2e-preinstalled e2e-clean
+        test-integration e2e e2e-images e2e-base e2e-preinstalled e2e-clean
 
 ## build: compile the static binary (CGO disabled, pure-Go deps only)
 build:
@@ -42,6 +42,14 @@ web:
 ## test: run the full test suite
 test:
 	$(GO) test ./... -count=1
+
+## test-integration: run the live-Postgres tests (-tags integration) against
+##      throwaway Docker containers, removed after: internal/pg on each supported
+##      major (15, 16, 17), internal/migrate (PG16 -> PG17), and the internal/backup
+##      deep restore-test (inside the e2e preinstalled image; skipped if absent).
+##      Narrow with STAGES="pg migrate backup", PG_MAJORS="17" and/or RUN=TestName.
+test-integration:
+	DOCKER_CONTEXT=$(E2E_DOCKER_CONTEXT) GO=$(GO) bash scripts/test-integration.sh
 
 ## vet: run go vet across all packages
 vet:
@@ -87,7 +95,7 @@ e2e-images: e2e-preinstalled
 ##      `make e2e SCENARIO=TestBackupFull`. The build tag keeps these out of
 ##      `go test ./...`, so the per-push gate is unaffected.
 e2e: e2e-images
-	DOCKER_CONTEXT=$(E2E_DOCKER_CONTEXT) $(GO) test -tags e2e ./$(E2E_DIR)/... -count=1 -timeout 30m -v $(E2E_RUN)
+	DOCKER_CONTEXT=$(E2E_DOCKER_CONTEXT) $(GO) test -tags e2e ./$(E2E_DIR)/... -count=1 -timeout 150m -parallel 1 -v $(E2E_RUN)
 
 ## e2e-clean: remove the e2e images and the staged binary
 e2e-clean:

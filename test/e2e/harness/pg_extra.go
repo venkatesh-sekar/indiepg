@@ -29,7 +29,7 @@ func (pg *PG) PsqlAsRole(role, password, db, sql string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve cluster TCP port: %w", err)
 	}
-	ctx, cancel := shortCtx()
+	ctx, cancel := psqlCtx()
 	defer cancel()
 	out, stderr, err := dockerExec(ctx, pg.env.panelContainer, "",
 		"env", "PGPASSWORD="+password,

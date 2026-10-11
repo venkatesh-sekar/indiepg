@@ -148,7 +148,7 @@ func TestPITR(t *testing.T) {
 	// alone can take minutes, so the bound is generous; the assertion — not the
 	// deadline — proves correctness.
 	var got int
-	harness.Await(t, 12*time.Minute, 2*time.Second, "promoted row count after PITR", func() (bool, error) {
+	harness.Await(t, 15*time.Minute, 2*time.Second, "promoted row count after PITR", func() (bool, error) {
 		inRecovery, err := env.PG.Scalar("SELECT pg_is_in_recovery()")
 		if err != nil {
 			return false, err // "starting up" / socket not up yet — keep polling

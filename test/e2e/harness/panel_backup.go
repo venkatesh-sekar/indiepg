@@ -4,6 +4,7 @@ package harness
 
 import (
 	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -90,8 +91,14 @@ func (p *Panel) ConfigureS3(cfg S3Config) (ConfigResponse, error) {
 	if cfg.CipherPass != "" {
 		body.Backup.CipherPass = strptr(cfg.CipherPass)
 	}
+	// The save may enable WAL archiving and restart Postgres before replying, so
+	// it runs on the restart-length client, not the frozen 60s one.
+	resp, err := p.doRestart(http.MethodPut, "/api/config", body)
+	if err != nil {
+		return ConfigResponse{}, err
+	}
 	var out ConfigResponse
-	err := p.PUT("/api/config", body, &out)
+	err = resp.DecodeData(&out)
 	return out, err
 }
 

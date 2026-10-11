@@ -23,6 +23,7 @@ Prefer the `make` targets — they encode the right flags.
 make run      # build + serve against ./indiepg-dev.db; prints a one-time admin password
 make reset    # wipe local dev state (the SQLite db + WAL) for a clean slate
 make test     # go test ./... -count=1
+make test-integration  # -tags integration tests on throwaway Docker Postgres 15/16/17 (needs Docker)
 make vet      # go vet ./...
 make fmt      # go fmt ./...
 make build    # CGO_ENABLED=0 static binary -> ./indiepg

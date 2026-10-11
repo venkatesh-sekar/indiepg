@@ -68,7 +68,14 @@ func TestRestoreTestDeep_Integration(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// The whole test shares one budget. It takes ~3 minutes on an idle box (every
+	// step is fsync-bound: initdb, stanza-create/check, the full backup and its
+	// stop-WAL archive, the scratch restore + WAL-replay boot), so a 5-minute
+	// budget expired mid-`pgbackrest backup` whenever the disk was shared with an
+	// e2e run — the runner then SIGTERMs the group and pgBackRest exits 63
+	// (TermError), which reads like a hang but is the test's own deadline. The
+	// budget covers the product's own 10-minute deep-boot bound plus setup.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	base := t.TempDir()
@@ -138,7 +145,11 @@ wal_level=replica
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	run(iexec.RunSpec{Name: bin("pg_ctl"), Args: []string{"-D", dataDir, "-w", "-t", "60", "start"}, Timeout: 90 * time.Second})
+	// -l is required, not cosmetic: without it the postmaster inherits the
+	// runner's stdout/stderr pipe and holds it open after pg_ctl exits, so the
+	// runner's Wait blocks until the cluster stops (the same reason production's
+	// pgCtlStartCmd passes -l for the scratch cluster).
+	run(iexec.RunSpec{Name: bin("pg_ctl"), Args: []string{"-D", dataDir, "-l", filepath.Join(base, "live.log"), "-w", "-t", "60", "start"}, Timeout: 90 * time.Second})
 	defer func() {
 		// Best-effort teardown of the live cluster (the scratch one is torn down by
 		// RestoreTestDeep itself).

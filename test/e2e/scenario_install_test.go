@@ -39,6 +39,9 @@ func TestInstallFromScratch(t *testing.T) {
 	// The panel must come up and report ready.
 	env.AwaitReady(90 * time.Second)
 	require.NoError(t, env.Panel.Readyz(), "/readyz must report ok")
+	// The panel's first start enables WAL archiving in the background, which
+	// restarts Postgres once; let that settle before the ground-truth queries.
+	env.AwaitBackupSelfHeal()
 	require.NoError(t, env.Panel.Healthz(), "/healthz must report ok")
 
 	// Log in over HTTP with the captured one-time password.

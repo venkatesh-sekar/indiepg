@@ -112,7 +112,9 @@ func (p *Panel) GetUpgradeStatus() (UpgradeStatusDoc, error) {
 // it returns the 202 status document to poll via AwaitUpgradeOp.
 func (p *Panel) MinorUpgrade(backup bool) (UpgradeStatusDoc, error) {
 	var out UpgradeStatusDoc
-	err := p.POST("/api/pg/upgrade/minor", map[string]bool{"backup": backup}, &out)
+	// The synchronous gates query apt for an available update, which can outlast
+	// the frozen 60s client on the slow box.
+	err := p.longPOST("/api/pg/upgrade/minor", map[string]bool{"backup": backup}, &out, adminWriteTimeout)
 	return out, err
 }
 
@@ -181,7 +183,7 @@ func (p *Panel) MajorPreflight(target int, timeout time.Duration) (PreflightResu
 // AwaitUpgradeOp(kind="major").
 func (p *Panel) MajorStart(target int, confirm bool) (UpgradeStatusDoc, error) {
 	var out UpgradeStatusDoc
-	err := p.POST("/api/pg/upgrade/major/start", map[string]any{"target_major": target, "confirm": confirm}, &out)
+	err := p.longPOST("/api/pg/upgrade/major/start", map[string]any{"target_major": target, "confirm": confirm}, &out, adminWriteTimeout)
 	return out, err
 }
 

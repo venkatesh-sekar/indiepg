@@ -69,3 +69,15 @@ func dockerExec(ctx context.Context, container, user string, argv ...string) (st
 func shortCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 90*time.Second)
 }
+
+// psqlExecTimeout bounds one in-container psql statement. It is longer than
+// shortCtx because a single statement can legitimately be slow on the I/O-bound
+// box: CREATE DATABASE copies template1 through WAL, and a statement issued just
+// after a restart waits on the checkpoint/recovery. It is still finite, so a
+// wedged server fails the test instead of hanging the suite.
+const psqlExecTimeout = 5 * time.Minute
+
+// psqlCtx bounds an in-container psql exec (see psqlExecTimeout).
+func psqlCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), psqlExecTimeout)
+}

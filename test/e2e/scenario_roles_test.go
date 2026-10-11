@@ -37,6 +37,9 @@ type credentialEnvelope struct {
 //     users (with their generated secrets returned once).
 //   - POST /api/roles creates a login role (secret returned) and a NOLOGIN group
 //     role (no secret).
+//   - Tables the app's own login role creates afterwards (in the new-app database
+//     and in a panel-created database it owns) are readable by the panel's Data
+//     page, i.e. by the panel's read-only role, with no manual repair.
 func TestRolesAndDatabases(t *testing.T) {
 	t.Parallel()
 
@@ -94,6 +97,31 @@ func TestRolesAndDatabases(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "t", roLogin, "the read-only user must be a login role")
 
+	// The app's own login user runs its migrations: since PostgreSQL 15 public no
+	// longer grants CREATE to PUBLIC, so this proves new-app granted it. The table
+	// it makes must then be readable by the app's read-only user (default
+	// privileges on the creator) AND by the panel's Data page (the panel's
+	// read-only role's creator defaults) — over real connections, not the API.
+	rwPass, roPass := appRes.Secrets[rwUser], appRes.Secrets[roUser]
+	_, err = env.PG.PsqlAsRole(rwUser, rwPass, app, "CREATE TABLE public.e2e_app_items(id int PRIMARY KEY, name text)")
+	require.NoError(t, err, "the new-app read-write user must be able to CREATE TABLE in public")
+	_, err = env.PG.PsqlAsRole(rwUser, rwPass, app,
+		"INSERT INTO public.e2e_app_items SELECT g, 'i-'||g FROM generate_series(1,5) g")
+	require.NoError(t, err, "the new-app read-write user must be able to INSERT into its table")
+	roCount, err := env.PG.PsqlAsRole(roUser, roPass, app, "SELECT count(*) FROM public.e2e_app_items")
+	require.NoError(t, err, "the new-app read-only user must read tables the app creates later")
+	require.Equal(t, "5", roCount)
+	requirePanelReads(t, env, app, "public", "e2e_app_items", 5)
+
+	// --- a database created via the panel with an app role as its owner ---
+	// The owner creates and seeds a table; the panel must read it without any
+	// manual repair (POST /api/databases grants the panel's creator defaults).
+	const ownedDB, ownedRole = "e2e_solo_owned", "e2e_solo_app"
+	ownedPass := createAppOwnedDB(t, env, ownedRole, ownedDB)
+	requireAppCreatesPanelReadable(t, env, ownedRole, ownedPass, ownedDB, "e2e_solo_items")
+	requireAppReadWrite(t, env, ownedRole, ownedPass, ownedDB, "public.e2e_solo_items", 3,
+		"INSERT INTO public.e2e_solo_items VALUES (100, 'more')")
+
 	// --- POST /api/roles: a standalone login role (secret returned) ---
 	const loginRole = "e2e_role_u1"
 	var roleRes credentialEnvelope
@@ -140,13 +168,11 @@ func TestReadOnlyEnforcement(t *testing.T) {
 	require.NoError(t, env.Panel.Login(harness.AdminPassword))
 
 	// Create the target database via the panel, then mint the read-only user on it
-	// BEFORE creating any table. The panel grants the read-only role via its
-	// non-superuser admin role, which can only GRANT on objects it owns — so the
-	// read-only user must be created while the schema is still empty. The probe
-	// table is created afterwards (as the postgres superuser) purely as a write
-	// target; the read-only role having no SELECT on a postgres-owned table is
-	// irrelevant here — its INSERT is denied by the table-level privilege check,
-	// which is exactly what we assert.
+	// BEFORE creating any table, naming postgres as the "creator" whose future
+	// tables it may read (the API requires one: default privileges are per
+	// creating role). The probe table is created afterwards as the postgres
+	// superuser, so the read-only user can read it through those defaults while
+	// every write is denied by the database's own privilege checks.
 	const db = "e2e_roenf_db"
 	var dbRes resultEnvelope
 	require.NoError(t,
@@ -161,6 +187,7 @@ func TestReadOnlyEnforcement(t *testing.T) {
 		"username": roUser,
 		"database": db,
 		"schema":   "public",
+		"creator":  "postgres",
 	}, &roRes), "POST /api/roles/readonly should succeed")
 	roPass := roRes.Secrets[roUser]
 	require.NotEmpty(t, roPass, "the read-only user's password must be returned once")
@@ -177,10 +204,15 @@ func TestReadOnlyEnforcement(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "f", roSuper, "a read-only user must never be a superuser")
 
-	// (1) The connection is REAL and authenticated: a read succeeds as the role.
+	// (1) The connection is REAL and authenticated: a read succeeds as the role,
+	// including the table postgres created after the user was minted (the
+	// creator default privileges granted SELECT on it).
 	one, err := env.PG.PsqlAsRole(roUser, roPass, db, "SELECT 1")
 	require.NoError(t, err, "the read-only role must be able to connect and read")
 	require.Equal(t, "1", one)
+	n, err := env.PG.PsqlAsRole(roUser, roPass, db, "SELECT count(*) FROM public.widgets")
+	require.NoError(t, err, "the read-only role must read a table its creator made later")
+	require.Equal(t, "3", n)
 
 	// (2) A write is REJECTED BY THE DATABASE — not the panel. The role holds no
 	// INSERT grant, so Postgres' own privilege check denies it.
@@ -189,6 +221,14 @@ func TestReadOnlyEnforcement(t *testing.T) {
 	require.Error(t, err, "INSERT as the read-only role must be rejected at the DB level")
 	require.Contains(t, strings.ToLower(err.Error()), "permission denied",
 		"the rejection must be a database privilege denial")
+
+	// UPDATE and DELETE are rejected the same way.
+	_, err = env.PG.PsqlAsRole(roUser, roPass, db, "UPDATE public.widgets SET name = 'x'")
+	require.Error(t, err, "UPDATE as the read-only role must be rejected at the DB level")
+	require.Contains(t, strings.ToLower(err.Error()), "permission denied")
+	_, err = env.PG.PsqlAsRole(roUser, roPass, db, "DELETE FROM public.widgets")
+	require.Error(t, err, "DELETE as the read-only role must be rejected at the DB level")
+	require.Contains(t, strings.ToLower(err.Error()), "permission denied")
 
 	// (3) DDL is likewise rejected at the DB level: the role has no CREATE on the
 	// schema.
