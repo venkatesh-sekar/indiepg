@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Explorer } from "./Explorer";
-import { api } from "@/api/client";
+import { ApiError, api } from "@/api/client";
 import type { DatabaseInfo, TableInfo, TableRowsResult } from "@/api/types";
 
 const DBS: DatabaseInfo[] = [
@@ -221,6 +221,40 @@ describe("Explorer", () => {
 
     expect(await screen.findByText(/no tables in this database yet/i)).toBeInTheDocument();
     expect(api.tableRows).not.toHaveBeenCalled();
+  });
+
+  it("offers to grant panel read access when the read role is denied, then reloads", async () => {
+    const denied = new ApiError(500, {
+      code: "exec",
+      message: "fetching rows failed: ERROR: permission denied for table users (SQLSTATE 42501)",
+      hint: "the panel's read-only role has no read access to this table",
+      details: { repair: "panel_read" },
+    });
+    const rows = vi.spyOn(api, "tableRows").mockRejectedValueOnce(denied).mockResolvedValue(rowsResult());
+    const grant = vi.spyOn(api, "grantPanelRead").mockResolvedValue({ ok: true });
+    renderExplorer();
+
+    const button = await screen.findByRole("button", { name: /grant panel read access/i });
+    // Says what it does before it does it: read-only, every table, no writes.
+    expect(screen.getByText(/SELECT on every table in appdb/)).toBeInTheDocument();
+    expect(screen.getByText(/grants no write access/i)).toBeInTheDocument();
+    expect(grant).not.toHaveBeenCalled();
+
+    fireEvent.click(button);
+    await waitFor(() => expect(grant).toHaveBeenCalledWith("appdb"));
+    expect(await screen.findByText("alice@example.com")).toBeInTheDocument();
+    expect(rows).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: /grant panel read access/i })).not.toBeInTheDocument();
+  });
+
+  it("does not offer the panel read repair for other row errors", async () => {
+    vi.spyOn(api, "tableRows").mockRejectedValue(
+      new ApiError(500, { code: "exec", message: "fetching rows failed: canceling statement due to statement timeout" }),
+    );
+    renderExplorer();
+
+    expect(await screen.findByText(/statement timeout/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /grant panel read access/i })).not.toBeInTheDocument();
   });
 
   it("filters the table rail by search", async () => {

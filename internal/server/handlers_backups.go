@@ -194,6 +194,15 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A restore replaces the whole data directory: refuse while a migration is
+	// importing, and block new imports until it ends.
+	releaseRestore, ok := s.claimRestoreExclusive()
+	if !ok {
+		writeError(w, s.gateBusyError())
+		return
+	}
+	defer releaseRestore()
+
 	restoreCtx := context.WithoutCancel(ctx)
 	res, err := s.backups.Restore(restoreCtx, target, req.Delta, req.Confirm)
 	if err != nil {
@@ -203,6 +212,12 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(ctx, "restore", "stanza", "success", "restore completed", "")
+	// A restore brings back each database's ACLs as they were at backup time,
+	// which for a backup taken before the panel granted itself read access means
+	// none. Re-apply them (best-effort, logged) so the Data page keeps working —
+	// in the background, so the restore's response is not held while every
+	// database is walked.
+	s.goHealPanelRead("restore")
 	writeData(w, http.StatusOK, res)
 }
 

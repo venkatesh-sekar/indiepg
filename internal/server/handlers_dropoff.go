@@ -386,9 +386,9 @@ func (s *Server) handleStartDropoff(w http.ResponseWriter, r *http.Request) {
 	// below only guards THIS code; this guards the target across codes and modes.
 	// Claimed before that flip (so a busy-target refusal leaves the session
 	// re-startable), released by the worker when it exits.
-	if !s.claimImportTarget(rec.TargetDatabase) {
-		s.audit(ctx, "migrate_dropoff_start", code, "failure", "target busy", core.CodeOf(errImportTargetBusy(rec.TargetDatabase)))
-		writeError(w, errImportTargetBusy(rec.TargetDatabase))
+	if err := s.claimImport(ctx, rec.TargetDatabase, rec.TargetDatabase); err != nil {
+		s.audit(ctx, "migrate_dropoff_start", code, "failure", "target busy", core.CodeOf(err))
+		writeError(w, err)
 		return
 	}
 	targetClaimHeld := true

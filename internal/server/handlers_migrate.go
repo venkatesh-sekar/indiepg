@@ -227,8 +227,8 @@ func importTargetKey(job migrate.Job) string {
 // the restore; the spawned worker releases the claim when it exits.
 func (s *Server) startDirectJob(ctx context.Context, job migrate.Job) (int64, error) {
 	target := importTargetKey(job)
-	if !s.claimImportTarget(target) {
-		return 0, errImportTargetBusy(directTargetLabel(job))
+	if err := s.claimImport(ctx, target, directTargetLabel(job)); err != nil {
+		return 0, err
 	}
 	rec := storeMigrationRecord(job)
 	id, err := s.store.InsertMigration(ctx, rec)
@@ -318,9 +318,9 @@ func (s *Server) handleCreateMigrationSession(w http.ResponseWriter, r *http.Req
 	// restoring into must reject this one rather than race the restore — and rejecting
 	// before the S3 write means a busy-target refusal cannot orphan a session. The
 	// worker releases the claim when it exits (after import or TTL).
-	if !s.claimImportTarget(req.Database) {
-		s.audit(ctx, "migrate_session_create", req.Database, "failure", "target busy", core.CodeOf(errImportTargetBusy(req.Database)))
-		writeError(w, errImportTargetBusy(req.Database))
+	if err := s.claimImport(ctx, req.Database, req.Database); err != nil {
+		s.audit(ctx, "migrate_session_create", req.Database, "failure", "target busy", core.CodeOf(err))
+		writeError(w, err)
 		return
 	}
 	targetClaimHeld := true
@@ -403,16 +403,6 @@ func (s *Server) handleExportMigrationSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	source := req.Source.toConnInfo()
-	if req.Database != "" {
-		source.Database = req.Database
-	}
-	if err := validateDirectSource(source, true); err != nil {
-		s.audit(ctx, "migrate_session_export", code, "failure", "invalid source connection", core.CodeOf(err))
-		writeError(w, err)
-		return
-	}
-
 	sess, err := svc.GetSession(ctx, code)
 	if err != nil {
 		s.audit(ctx, "migrate_session_export", code, "failure", "session not found", core.CodeOf(err))
@@ -420,6 +410,21 @@ func (s *Server) handleExportMigrationSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// The database to EXPORT is the source database chosen on this panel; the
+	// session's Database is the name the receiving panel restores INTO, which may
+	// differ. It is only the default when this side names no database.
+	source := req.Source.toConnInfo()
+	if req.Database != "" {
+		source.Database = req.Database
+	}
+	if source.Database == "" {
+		source.Database = sess.Database
+	}
+	if err := validateDirectSource(source, true); err != nil {
+		s.audit(ctx, "migrate_session_export", code, "failure", "invalid source connection", core.CodeOf(err))
+		writeError(w, err)
+		return
+	}
 	rec := sessionMigrationRecord(sess.Code, source.Database)
 	rec.Role = "source"
 	rec.SourceSummary = source.Redacted()
@@ -437,9 +442,14 @@ func (s *Server) handleExportMigrationSession(w http.ResponseWriter, r *http.Req
 	writeData(w, http.StatusAccepted, migrateStartedResponse{ID: id, Status: string(migrate.StatusExporting)})
 }
 
-// handleCancelMigrationSession cancels an ssh-less session: it deletes the shared
-// session document and dump and marks the local record failed. Requires S3.
-// DELETE /migrate/sessions/{code}.
+// handleCancelMigrationSession cancels an ssh-less session that is NOT running:
+// it deletes the shared session document and dump and marks the local record
+// failed. Requires S3. DELETE /migrate/sessions/{code}.
+//
+// A session that is being exported or imported is refused, like a running
+// drop-off import. Deleting its documents would not stop the worker: an import
+// would keep restoring into this server's database, and an export would simply
+// re-create session.json on its next update — so "cancelled" would be a lie.
 func (s *Server) handleCancelMigrationSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	svc := s.migrateService()
@@ -448,6 +458,12 @@ func (s *Server) handleCancelMigrationSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 	code := chi.URLParam(r, "code")
+
+	if err := s.sessionCancellable(ctx, svc, code); err != nil {
+		s.audit(ctx, "migrate_session_cancel", code, "failure", "session is running", core.CodeOf(err))
+		writeError(w, err)
+		return
+	}
 
 	if err := svc.CleanupSession(ctx, code); err != nil {
 		s.audit(ctx, "migrate_session_cancel", code, "failure", "cleanup failed", core.CodeOf(err))
@@ -474,6 +490,157 @@ func (s *Server) handleCancelMigrationSession(w http.ResponseWriter, r *http.Req
 	writeData(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// sessionCancellable refuses a cancel while either side is actively working on
+// the session: the shared document says exporting/importing, or this panel's own
+// record for the code is mid-export/import. A missing session document is fine
+// (nothing left to stop).
+func (s *Server) sessionCancellable(ctx context.Context, svc *migrate.Service, code string) error {
+	running := func(st string) bool {
+		return st == string(migrate.StatusExporting) || st == string(migrate.StatusImporting)
+	}
+	sess, err := svc.GetSession(ctx, code)
+	if err != nil && core.CodeOf(err) != core.CodeNotFound {
+		return err
+	}
+	busy := err == nil && running(string(sess.Status))
+	if rec, rerr := s.store.GetMigrationByCode(ctx, code); rerr == nil && rec.FinishedAt == nil && running(rec.Status) {
+		busy = true
+	}
+	if busy {
+		return core.ConflictError("migration session %s is being exported or imported right now and cannot be cancelled", code).
+			WithHint("wait for it to finish or fail; a failed import removes any database it created")
+	}
+	return nil
+}
+
+// restoreInFlightTarget is the admission-gate key a backup restore holds (with
+// clusterImportTarget) for its whole run; like clusterImportTarget, the NUL byte
+// keeps it from colliding with a real database name.
+const restoreInFlightTarget = "\x00backup-restore"
+
+// backupConfigInFlightTarget is the admission-gate key the pgBackRest self-heal
+// (at startup, and before each scheduled backup) holds with clusterImportTarget:
+// it may enable WAL archiving, which restarts PostgreSQL, so no import may run
+// meanwhile.
+const backupConfigInFlightTarget = "\x00backup-config"
+
+// claimExclusive reserves the whole server under key: it succeeds only when
+// nothing holds the admission gate, and while held it blocks every new import
+// (the cluster sentinel it also holds conflicts with any per-database or
+// cluster claim) and every other exclusive claim. release must be called when
+// the work ends.
+func (s *Server) claimExclusive(key string) (release func(), ok bool) {
+	s.importTargetsMu.Lock()
+	defer s.importTargetsMu.Unlock()
+	if s.inFlightImportTargets == nil {
+		s.inFlightImportTargets = make(map[string]struct{})
+	}
+	if len(s.inFlightImportTargets) > 0 {
+		return nil, false
+	}
+	s.inFlightImportTargets[clusterImportTarget] = struct{}{}
+	s.inFlightImportTargets[key] = struct{}{}
+	return func() {
+		s.importTargetsMu.Lock()
+		defer s.importTargetsMu.Unlock()
+		delete(s.inFlightImportTargets, clusterImportTarget)
+		delete(s.inFlightImportTargets, key)
+	}, true
+}
+
+// claimRestoreExclusive reserves the server for a backup restore, which replaces
+// the whole data directory (see claimExclusive).
+func (s *Server) claimRestoreExclusive() (release func(), ok bool) {
+	return s.claimExclusive(restoreInFlightTarget)
+}
+
+// gateHeld reports whether key holds the admission gate.
+func (s *Server) gateHeld(key string) bool {
+	s.importTargetsMu.Lock()
+	defer s.importTargetsMu.Unlock()
+	_, ok := s.inFlightImportTargets[key]
+	return ok
+}
+
+// restoreInFlight reports whether a backup restore holds the admission gate.
+func (s *Server) restoreInFlight() bool {
+	return s.gateHeld(restoreInFlightTarget)
+}
+
+// backupConfigInFlight reports whether the backup self-heal (startup or
+// scheduled) holds the admission gate.
+func (s *Server) backupConfigInFlight() bool {
+	return s.gateHeld(backupConfigInFlightTarget)
+}
+
+// migrationImportInFlight reports whether anything other than a backup restore
+// — a migration import, or the startup backup self-heal that may restart
+// PostgreSQL — currently holds the admission gate. The version-upgrade handlers
+// call it while holding upgradeMu; claimImport claims under the same lock, so an
+// import and an upgrade can never both start.
+func (s *Server) migrationImportInFlight() bool {
+	s.importTargetsMu.Lock()
+	defer s.importTargetsMu.Unlock()
+	n := len(s.inFlightImportTargets)
+	if _, ok := s.inFlightImportTargets[restoreInFlightTarget]; ok {
+		n -= 2 // the restore's own two keys
+	}
+	return n > 0
+}
+
+// errBackupConfigInFlight is the refusal an import, restore or upgrade gets
+// while the backup self-heal (startup or scheduled) runs.
+func errBackupConfigInFlight() error {
+	return core.ConflictError("the panel is re-applying the stored backup settings (this can restart PostgreSQL)").
+		WithHint("retry in a minute or two")
+}
+
+// gateBusyError is the refusal for work that needs the server to itself while
+// the admission gate is held: it names the startup backup self-heal when that is
+// the holder, and a migration import otherwise.
+func (s *Server) gateBusyError() error {
+	if s.backupConfigInFlight() {
+		return errBackupConfigInFlight()
+	}
+	return errMigrationInFlight()
+}
+
+// errMigrationInFlight is the refusal a backup restore or version upgrade gets
+// while a migration is importing into this server.
+func errMigrationInFlight() error {
+	return core.ConflictError("a migration is importing into this server right now").
+		WithHint("wait for the migration to finish or fail (see Migrate), then retry")
+}
+
+// claimImport claims a local import target like claimImportTarget, but first
+// refuses while a PostgreSQL version upgrade is running or awaits finalize /
+// rollback, and reports a running backup restore distinctly. Holding upgradeMu
+// for the claim makes it atomic with the upgrade handlers' in-flight check.
+func (s *Server) claimImport(ctx context.Context, target, label string) error {
+	if !s.upgradeMu.TryLock() {
+		return core.ConflictError("a PostgreSQL version upgrade is running on this server").
+			WithHint("wait for the upgrade to finish before starting a migration")
+	}
+	defer s.upgradeMu.Unlock()
+	if s.upgrades != nil {
+		if st, err := s.upgrades.Load(ctx); err == nil && st.Pending != nil {
+			return core.ConflictError("a PostgreSQL major upgrade is waiting to be finalized or rolled back").
+				WithHint("finalize or roll back the upgrade first; a rollback would discard anything imported meanwhile")
+		}
+	}
+	if !s.claimImportTarget(target) {
+		if s.restoreInFlight() {
+			return core.ConflictError("a backup restore is running on this server").
+				WithHint("wait for the restore to finish before starting a migration")
+		}
+		if s.backupConfigInFlight() {
+			return errBackupConfigInFlight()
+		}
+		return errImportTargetBusy(label)
+	}
+	return nil
+}
+
 // errSSHLessRequiresS3 is the single, honest "S3 required" error. It is returned
 // ONLY by the ssh-less handshake endpoints when no S3 target is configured; the
 // direct pull endpoints never produce it. The hint points the operator at the
@@ -497,7 +664,10 @@ func validateDirectSource(c migrate.ConnInfo, requireDatabase bool) error {
 		if c.Database == "" {
 			return core.ValidationError("source database is required")
 		}
-		if err := core.ValidateIdentifier(c.Database, "database"); err != nil {
+		// An EXISTING source database name: catalog rules (my-app, user and order
+		// are legal), always quoted downstream. The strict identifier rule applies
+		// only to names this panel creates.
+		if err := core.ValidateCatalogName(c.Database, "source database"); err != nil {
 			return err
 		}
 	}

@@ -53,7 +53,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import type { ConnectionInfo, CredentialResult, DatabaseInfo, RoleInfo } from "@/api/types";
+import type { ConnectionInfo, CredentialResult, DatabaseInfo, Result, RoleInfo } from "@/api/types";
 import type { AccessLevel } from "@/api/types";
 
 type CreateFlow =
@@ -142,7 +142,8 @@ export function RolesDatabases() {
       <Callout tone="info" title="What is a “role”?">
         In Postgres, a <strong>role</strong> is a login user or a group. Use{" "}
         <strong>New app</strong> below to create everything an application needs in one step:
-        a database, a read/write user, and a read-only user, each with a strong password.
+        a database, an app user that can read, write and create tables, and a read-only user, each
+        with a strong password.
       </Callout>
 
       <ConnectionURLCard
@@ -412,7 +413,7 @@ const accessLevels: Array<{ value: AccessLevel; label: string; help: string }> =
   {
     value: "owner",
     label: "Owner",
-    help: "Transfers database and schema ownership to this role, giving it full control. Transfer ownership to another role to undo it.",
+    help: "Transfers database and schema ownership to this role, plus every table, view, sequence, function and type in the database still owned by postgres (in any schema), giving it full control. Objects owned by other roles are not changed. Transfer ownership to another role to undo the database and schema part.",
   },
 ];
 
@@ -648,7 +649,7 @@ function ConfigureAccessModal({
         creator: level === "owner" ? "" : creator,
       };
       if (action === "grant") {
-        await api.grant(req);
+        warnIfPanelReadMissing(await api.grant(req));
       } else {
         await api.revoke(req);
       }
@@ -805,6 +806,7 @@ function ConfigureAccessModal({
         message={
           <>
             <p><strong>{role.name}</strong> will become owner of database <strong>{database}</strong> and schema <strong>{schema === "" ? "public" : schema}</strong>.</p>
+            <p>Every schema, table, view, sequence, function and type in <strong>{database}</strong> that is still owned by postgres (for example data imported or restored into it) will also be handed to <strong>{role.name}</strong>. Objects owned by other roles and extension objects keep their owner.</p>
             <p>That role receives full control, including the ability to alter and drop objects. To undo this later, transfer ownership to a different role.</p>
           </>
         }
@@ -816,6 +818,16 @@ function ConfigureAccessModal({
       />
     </Modal>
   );
+}
+
+/**
+ * The panel grants itself read access to every database it creates. If that
+ * grant fails the database still exists, so the create succeeds and the server
+ * returns a warning naming the repair; surface it rather than dropping it.
+ */
+function warnIfPanelReadMissing(res: Result) {
+  const warning = res.data?.warning;
+  if (typeof warning === "string" && warning) toast.warning(warning);
 }
 
 function useCreateError() {
@@ -1034,8 +1046,9 @@ function CreateDatabaseModal({
     setBusy(true);
     clear();
     try {
-      await api.createDatabase({ name: name.trim(), owner });
+      const res = await api.createDatabase({ name: name.trim(), owner });
       toast.success(`Created database ${name.trim()}.`);
+      warnIfPanelReadMissing(res);
       onCreated();
     } catch (err) {
       capture(err);
@@ -1112,7 +1125,8 @@ function CreateSchemaModal({
     setBusy(true);
     clear();
     try {
-      await api.createSchema(database, { name: name.trim(), owner });
+      const res = await api.createSchema(database, { name: name.trim(), owner });
+      warnIfPanelReadMissing(res);
       onCreated();
     } catch (err) {
       capture(err);
@@ -1184,6 +1198,7 @@ function NewAppModal({
     clear();
     try {
       const creds = await api.createNewApp({ database: database.trim() });
+      warnIfPanelReadMissing(creds.result);
       onCreated(creds);
     } catch (err) {
       capture(err);
@@ -1204,8 +1219,12 @@ function NewAppModal({
       <p className="text-muted-foreground">This creates everything a new application needs:</p>
       <ul className="mt-1 list-disc pl-5 text-muted-foreground">
         <li>A database</li>
-        <li>A read/write user (for your app to use)</li>
-        <li>A read-only user (for dashboards, reporting, debugging)</li>
+        <li>
+          An app user for your app to connect as: it can read and write data and create tables,
+          indexes and sequences in the <code>public</code> schema, so your app can run its own
+          migrations. It does not own the database.
+        </li>
+        <li>A read-only user that can only read, including tables the app creates later (for dashboards, reporting, debugging)</li>
       </ul>
       <p className="mt-3 text-muted-foreground">
         You&apos;ll get connection strings (DSNs) at the end — copy them now, the passwords are

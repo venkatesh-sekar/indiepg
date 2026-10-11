@@ -160,6 +160,14 @@ func (s *Server) handleMinorUpgrade(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errUpgradeInProgress())
 		return
 	}
+	// A version upgrade restarts (minor) or replaces (major) the cluster under a
+	// running migration import; refuse while one is in flight. claimImport takes
+	// upgradeMu while claiming, so this check cannot race a starting import.
+	if s.migrationImportInFlight() {
+		s.upgradeMu.Unlock()
+		writeError(w, s.gateBusyError())
+		return
+	}
 	release := true
 	defer func() {
 		if release {
@@ -330,6 +338,14 @@ func (s *Server) handleMajorUpgradeStart(w http.ResponseWriter, r *http.Request)
 
 	if !s.upgradeMu.TryLock() {
 		writeError(w, errUpgradeInProgress())
+		return
+	}
+	// A version upgrade restarts (minor) or replaces (major) the cluster under a
+	// running migration import; refuse while one is in flight. claimImport takes
+	// upgradeMu while claiming, so this check cannot race a starting import.
+	if s.migrationImportInFlight() {
+		s.upgradeMu.Unlock()
+		writeError(w, s.gateBusyError())
 		return
 	}
 	release := true
@@ -584,7 +600,11 @@ func (s *Server) runMajorUpgrade(fromMajor, toMajor int) {
 		// Continuing while the rollback coordinates are not durable would strand
 		// the operator after a panel restart. Revert immediately, before any
 		// post-upgrade app writes can accumulate.
-		_, rollbackErr := s.pg.RollbackUpgrade(ctx, fromMajor, toMajor, up.OldPort)
+		// A fresh context: the rollback must complete even if the worker's
+		// budget is what ran out.
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), upgradeRollbackTimeout)
+		_, rollbackErr := s.pg.RollbackUpgrade(rctx, fromMajor, toMajor, up.OldPort)
+		rcancel()
 		if rollbackErr != nil {
 			s.failUpgradeOp(core.InternalError("could not persist upgrade recovery state and automatic rollback failed").
 				WithDetail("state_error", err.Error()).WithDetail("rollback_error", rollbackErr.Error()))
@@ -823,6 +843,10 @@ var (
 )
 
 const upgradeJobTimeout = 24 * time.Hour
+
+// upgradeRollbackTimeout bounds an automatic rollback (stop the new cluster,
+// restore configs, start the old one) run on its own fresh context.
+const upgradeRollbackTimeout = time.Hour
 
 func upgradeWorkerContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), upgradeJobTimeout)

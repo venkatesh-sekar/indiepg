@@ -32,6 +32,7 @@ import {
   DropoffProgress,
   SessionProgress,
   SingleDBForm,
+  ClusterForm,
   Migrate,
 } from "./Migrate";
 
@@ -197,18 +198,108 @@ describe("Migrate — a failed job is honest about whether the target survived",
     expect(screen.queryByText(/may already have been dropped/i)).not.toBeInTheDocument();
   });
 
-  // An overwrite job drops the existing database BEFORE restoring (verified in the
-  // orchestrator), so a mid-restore failure can leave the old data gone. The copy
-  // must NOT claim the data is intact — it must point the user at their backup.
-  it("DirectJobProgress: a failed OVERWRITE pull warns the old database may be gone", () => {
+  // An overwrite job keeps the original under a temporary name until the copy is
+  // verified and puts it back on failure, so the copy must say that — not claim
+  // the old data may be gone, and not claim nothing was touched either.
+  it("DirectJobProgress: a failed OVERWRITE pull says the original is put back", () => {
     pollState.current = state<MigrationRecord>({
       data: { ...JOB, status: "failed", overwrite: true, error: "pg_restore exited 1" },
     });
     render(<DirectJobProgress id={7} onReset={() => {}} />);
 
-    expect(screen.getByText(/may already have been dropped/i)).toBeInTheDocument();
-    expect(screen.getByText(/restore from a backup/i)).toBeInTheDocument();
+    expect(screen.getByText(/only dropped after its copy is verified/i)).toBeInTheDocument();
+    expect(screen.getByText(/put back/i)).toBeInTheDocument();
+    expect(screen.queryByText(/may already have been dropped/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/your existing data is intact/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("Migrate — the result says who owns the data", () => {
+  beforeEach(() => {
+    pollState.current = state({});
+  });
+
+  it("CompletedView lists the migration's notes", () => {
+    pollState.current = state<MigrationRecord>({
+      data: {
+        ...JOB,
+        status: "completed",
+        phase: "",
+        notes: ['The imported objects in "shop" are owned by "shop_app", the database owner.'],
+      },
+    });
+    render(<DirectJobProgress id={7} onReset={() => {}} />);
+    expect(screen.getByText("Notes from this migration")).toBeInTheDocument();
+    expect(screen.getByText(/owned by "shop_app", the database owner/)).toBeInTheDocument();
+  });
+
+  it("a failed job still lists its notes next to the error", () => {
+    pollState.current = state<MigrationRecord>({
+      data: {
+        ...JOB,
+        status: "failed",
+        phase: "",
+        error: "pg_restore exited 1",
+        notes: ['Removed cluster-wide powers from migrated roles — "app": SUPERUSER'],
+      },
+    });
+    render(<DirectJobProgress id={7} onReset={() => {}} />);
+    expect(screen.getByText("Migration failed")).toBeInTheDocument();
+    expect(screen.getByText("Notes from this migration")).toBeInTheDocument();
+    expect(screen.getByText(/"app": SUPERUSER/)).toBeInTheDocument();
+  });
+
+  it("the cluster form says which powers migrated roles lose", () => {
+    render(<ClusterForm />);
+    expect(screen.getByText("CREATEROLE")).toBeInTheDocument();
+    expect(screen.getByText("pg_read_server_files")).toBeInTheDocument();
+    expect(screen.getByText(/lists exactly what was removed from each role/)).toBeInTheDocument();
+  });
+
+  it("no notes → no notes callout", () => {
+    pollState.current = state<MigrationRecord>({ data: { ...JOB, status: "completed", phase: "" } });
+    render(<DirectJobProgress id={7} onReset={() => {}} />);
+    expect(screen.queryByText("Notes from this migration")).not.toBeInTheDocument();
+  });
+
+  it("the single-db form says the target database's owner gets the data", () => {
+    render(<SingleDBForm />);
+    expect(screen.getByText("Who will own the imported data")).toBeInTheDocument();
+    expect(screen.getByText(/handed to the owner of/i)).toBeInTheDocument();
+    expect(screen.getByText(/keep it idle during the copy/i)).toBeInTheDocument();
+  });
+
+  it("the overwrite confirmation says the original is kept until the copy is verified", () => {
+    render(<SingleDBForm />);
+    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "db.example" } });
+    fireEvent.change(screen.getByLabelText("Database to copy"), { target: { value: "shop" } });
+    fireEvent.click(screen.getByLabelText(/Replace/));
+    fireEvent.click(screen.getByRole("button", { name: "Continue…" }));
+    expect(screen.getByText("This will replace the existing database")).toBeInTheDocument();
+    expect(screen.getByText(/put back if anything fails/i)).toBeInTheDocument();
+  });
+});
+
+describe("Migrate — a running cross-panel session cannot be cancelled", () => {
+  beforeEach(() => {
+    pollState.current = state({});
+  });
+
+  it("hides Cancel while the session is exporting or importing", () => {
+    for (const status of ["exporting", "importing"] as const) {
+      pollState.current = state<MigrationSession>({ data: { ...SESSION, status } });
+      const { unmount } = render(<SessionProgress code="XK7M2P" onReset={() => {}} />);
+      expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it("offers Cancel while waiting, and the dialog says nothing here is touched", () => {
+    pollState.current = state<MigrationSession>({ data: { ...SESSION, status: "waiting_for_export" } });
+    render(<SessionProgress code="XK7M2P" onReset={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText(/no database here is touched/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing on this server changes/)).not.toBeInTheDocument();
   });
 });
 

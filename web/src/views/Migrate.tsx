@@ -310,6 +310,8 @@ export function SingleDBForm() {
         This server connects to the source Postgres directly and copies one database in. No S3 and
         no second panel needed — just network access to the source.
       </p>
+      <OwnershipNote target={effectiveTarget} />
+      <SourceIdleNote />
       <form className="mt-3 max-w-xl" onSubmit={submit}>
         <FieldGroup className="gap-5">
         {error ? <ErrorNotice error={error} /> : null}
@@ -382,9 +384,11 @@ export function SingleDBForm() {
           </>
         }
       >
-        <Callout tone="danger" title="This will drop the existing database">
-          <strong>{effectiveTarget}</strong> on this server will be dropped and recreated from the
-          source. This cannot be undone.
+        <Callout tone="danger" title="This will replace the existing database">
+          <strong>{effectiveTarget}</strong> on this server will be replaced by the source&apos;s copy.
+          While the copy is restored and verified the original is kept under a temporary name and
+          put back if anything fails; once the migration succeeds the original is dropped and its
+          contents cannot be recovered.
         </Callout>
         <Field className="mt-4" data-invalid={confirm.length > 0 && !overwriteMatches}>
           <FieldLabel htmlFor="single-confirm">
@@ -416,7 +420,7 @@ export function SingleDBForm() {
 // Mode 2: Direct pull — whole cluster
 // ---------------------------------------------------------------------------
 
-function ClusterForm() {
+export function ClusterForm() {
   const [conn, setConn] = useState<ConnState>(emptyConn);
   const [exclude, setExclude] = useState("");
   const [overwrite, setOverwrite] = useState(false);
@@ -487,11 +491,23 @@ function ClusterForm() {
         (globals) from the source. Use this when you&apos;re replacing a whole server.
       </p>
       <Callout tone="warn">
-        This is a big operation. With overwrite on, it can drop every matching database on this
+        This is a big operation. With overwrite on, it replaces every matching database on this
         server. Make sure this is the right target. A source role that already exists here stops the
         migration unless overwrite is on, because copying it resets that role&apos;s password. This
         server&apos;s <code>postgres</code> and panel roles are never changed.
       </Callout>
+      <Callout tone="info" title="What the migrated roles and data look like here">
+        Tables, schemas and databases keep the owners they had on the source, so your app roles can
+        keep using their data. Migrated roles lose <code>SUPERUSER</code>, <code>REPLICATION</code>,{" "}
+        <code>BYPASSRLS</code> and <code>CREATEROLE</code>, any membership in a built-in{" "}
+        <code>pg_</code> role (such as <code>pg_read_server_files</code>) and any privilege on a
+        server setting — on this server they are ordinary roles that stay inside their own
+        databases. The result lists exactly what was removed from each role. If the source user
+        can&apos;t read role passwords (normal on managed Postgres), the roles arrive without a
+        password and you set new ones in Roles &amp; Databases. An empty database that already exists
+        here is filled in place.
+      </Callout>
+      <SourceIdleNote />
       <form className="mt-3 max-w-xl" onSubmit={submit}>
         <FieldGroup className="gap-5">
         {error ? <ErrorNotice error={error} /> : null}
@@ -563,7 +579,8 @@ function ClusterForm() {
         }
       >
         <Callout tone="danger" title="This replaces databases on this server">
-          Every matching database on this server will be dropped and recreated from the source.
+          Every matching database on this server will be replaced by the source&apos;s copy. Each
+          original is kept under a temporary name until its copy is verified, then dropped for good.
           Every role that exists on both servers gets the source&apos;s passwords, attributes, and
           memberships, so apps on this server that log in as those roles may stop working.
         </Callout>
@@ -660,23 +677,26 @@ export function DirectJobProgress({
         // First poll: the error above OR a spinner, never both.
         error ? null : <Spinner label="Starting…" />
       ) : job.status === "failed" ? (
-        <Callout tone="danger" title="Migration failed">
-          {job.error || "The migration could not complete."}
-          <div className="text-muted-foreground">
-            {job.overwrite ? (
-              <>
-                Because you chose to replace{" "}
-                {job.mode === "cluster"
-                  ? "existing databases"
-                  : `the existing ${job.target_database || "database"}`}
-                , it may already have been dropped before the failure — restore from a backup if
-                you need the old data back.
-              </>
-            ) : (
-              "Your existing data is intact — the import only writes a freshly created database."
-            )}
-          </div>
-        </Callout>
+        <>
+          <Callout tone="danger" title="Migration failed">
+            {job.error || "The migration could not complete."}
+            <div className="text-muted-foreground">
+              {job.overwrite ? (
+                <>
+                  You chose to replace{" "}
+                  {job.mode === "cluster"
+                    ? "existing databases"
+                    : `the existing ${job.target_database || "database"}`}
+                  . An original is only dropped after its copy is verified; when a step fails it is
+                  put back, and the message above says what state it was left in.
+                </>
+              ) : (
+                "Your existing data is intact — a database this import created was removed again, and a database that already existed was left as it was."
+              )}
+            </div>
+          </Callout>
+          <MigrationNotes notes={job.notes} />
+        </>
       ) : job.status === "completed" ? (
         <CompletedView job={job} verification={verification} />
       ) : (
@@ -718,8 +738,51 @@ function CompletedView({
         {job.mode === "cluster" ? "Cluster" : `Database ${job.target_database}`} imported
         successfully.
       </Callout>
+      <MigrationNotes notes={job.notes} />
       {verification ? <VerificationView v={verification} /> : null}
     </>
+  );
+}
+
+// MigrationNotes lists what a migration did that the operator should know —
+// who owns the data, what was removed from migrated roles — whether the job
+// completed or failed part-way (a failed cluster run may already have changed
+// roles and databases).
+function MigrationNotes({ notes }: { notes?: string[] }) {
+  if (!notes || notes.length === 0) return null;
+  return (
+    <Callout tone="info" title="Notes from this migration">
+      <ul className="list-disc pl-5">
+        {notes.map((n) => (
+          <li key={n}>{n}</li>
+        ))}
+      </ul>
+    </Callout>
+  );
+}
+
+// OwnershipNote tells the operator, before an import, who will own the imported
+// tables: they are restored without the source's owners (its roles don't exist
+// here) and then handed to the owner of the target database.
+export function OwnershipNote({ target }: { target: string }) {
+  const name = target ? <code>{target}</code> : "the target database";
+  return (
+    <Callout tone="info" title="Who will own the imported data">
+      Tables, views, sequences, functions and types are handed to the owner of {name} on this
+      server. If it doesn&apos;t exist yet it is created owned by <code>postgres</code> — to give your
+      app role ownership, first create the database in Roles &amp; Databases with that role as owner.
+    </Callout>
+  );
+}
+
+// SourceIdleNote explains how the verification copes with a live source.
+function SourceIdleNote() {
+  return (
+    <p className="text-sm text-muted-foreground">
+      The source is copied from one consistent snapshot, so it can stay online. If it can&apos;t
+      provide one (some connection poolers), keep it idle during the copy or the row-count check
+      will report a mismatch.
+    </p>
   );
 }
 
@@ -830,6 +893,7 @@ function SessionReceive() {
         />
         <FieldDescription>The name this database will have on this server.</FieldDescription>
       </Field>
+      <OwnershipNote target={database.trim()} />
       <Button type="submit" className="self-start" disabled={creating || !database.trim()}>
         {creating ? (
           <>
@@ -856,6 +920,9 @@ export function SessionProgress({ code, onReset }: { code: string; onReset: () =
   const status = session?.status ?? "waiting_for_export";
   const currentStep = Math.max(0, PROGRESS_STEPS.indexOf(status));
   const terminal = isTerminal(status);
+  // A running export/import cannot be stopped by deleting the session (the
+  // server refuses), so Cancel is only offered while nothing is running.
+  const running = status === "exporting" || status === "importing";
   const verification = useVerification(session?.source_row_counts, session?.target_row_counts);
 
   const cancel = async () => {
@@ -881,7 +948,7 @@ export function SessionProgress({ code, onReset }: { code: string; onReset: () =
             <Button type="button" variant="outline" size="sm" onClick={onReset}>
               Start another
             </Button>
-          ) : (
+          ) : running ? null : (
             <Button
               type="button"
               variant="ghost"
@@ -1004,7 +1071,10 @@ export function SessionProgress({ code, onReset }: { code: string; onReset: () =
           </>
         }
       >
-        <p>The session and its temporary files will be removed. Nothing on this server changes.</p>
+        <p>
+          The session code stops working and its files in the shared bucket are deleted. Nothing has
+          been imported into this server yet, so no database here is touched.
+        </p>
       </Modal>
       </CardContent>
     </Card>
@@ -1070,6 +1140,11 @@ function SessionSend() {
         <FieldDescription>The code shown on the receiving server.</FieldDescription>
       </Field>
       <SourceFields conn={conn} set={setConn} />
+      <p className="text-sm text-muted-foreground">
+        The database above is the one read from the source; the receiving server restores it under
+        the name it chose when it generated the code.
+      </p>
+      <SourceIdleNote />
       <Button type="submit" className="self-start" disabled={!ready || busy}>
         {busy ? (
           <>
@@ -1306,6 +1381,7 @@ function DropoffForm({ onCreated }: { onCreated: (r: CreateDropoffResult) => voi
         />
         <FieldDescription>The name the imported database will have on this server.</FieldDescription>
       </Field>
+      <OwnershipNote target={targetName} />
       <Field orientation="horizontal">
         <Checkbox
           id="drop-overwrite"
@@ -1359,9 +1435,11 @@ function DropoffForm({ onCreated }: { onCreated: (r: CreateDropoffResult) => voi
           </>
         }
       >
-        <Callout tone="danger" title="This will drop the existing database">
+        <Callout tone="danger" title="This will replace the existing database">
           When you click Start after the upload, <strong>{targetName}</strong> on this server will be
-          dropped and recreated from the source. This cannot be undone.
+          replaced by the source&apos;s copy. The original is kept under a temporary name until the
+          copy is verified and put back if anything fails; after a successful import it is dropped
+          and cannot be recovered.
         </Callout>
         <Field className="mt-4" data-invalid={confirm.length > 0 && !overwriteMatches}>
           <FieldLabel htmlFor="drop-confirm">

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -77,28 +78,48 @@ func workerContext() (context.Context, context.CancelFunc) {
 // Creating it here (not in the Orchestrator) keeps the base dir constant and lets
 // the startup sweep clear the whole tree.
 //
-// The directory chain is made 0711 (traverse, NOT list). A LOCAL restore runs
-// pg_restore as the "postgres" OS user, which must descend INTO this dir to read
-// the staged dump. Its ancestors default to 0700 — in particular the state dir
-// /var/lib/indiepg is created 0700 to protect the 0600 SQLite file beside it —
-// which blocks postgres entirely ("Permission denied"). 0711 lets postgres
-// traverse to a known dump path without being able to enumerate the directory,
-// and the 0600 state DB stays unreadable (the file mode, not the dir mode, guards
-// it). The dump files themselves are written world-readable (0644) where pg_dump
-// emits them (see engine.Dump) / where a downloaded dump is staged. MkdirAll does
-// NOT relax dirs that already exist, so chmod every component of the chain
-// explicitly.
+// The job dir is PRIVATE: 0700 and owned by the postgres OS user, the one account
+// besides root (the panel) that must touch the dumps — a LOCAL restore runs
+// pg_restore as postgres, and a dump of a local source runs pg_dump as postgres.
+// No other local account can enter it, so the dumps (full plaintext databases)
+// and globals.sql (role password hashes) inside are unreachable to them whatever
+// the file modes, and the predictable job-id path gives nothing away.
+//
+// Its two ancestors are made 0711 (traverse, NOT list) so postgres can reach its
+// own job dir: the state dir /var/lib/indiepg is otherwise 0700 to protect the
+// 0600 SQLite file beside it (the file mode still guards that file). MkdirAll does
+// NOT relax dirs that already exist, so every component is chmod'ed explicitly.
+//
+// An unprivileged panel (no postgres user, or no right to chown) cannot hand the
+// dir over; it then falls back to a traversable 0711 job dir so a restore run as
+// postgres still works, which is the only case where the per-file modes matter.
 func jobWorkDir(id int64) (string, error) {
 	dir := filepath.Join(migrateWorkBaseDir, strconv.FormatInt(id, 10))
-	if err := os.MkdirAll(dir, 0o711); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", core.InternalError("cannot create migration work dir %s", dir).Wrap(err)
 	}
-	for _, d := range []string{filepath.Dir(migrateWorkBaseDir), migrateWorkBaseDir, dir} {
+	for _, d := range []string{filepath.Dir(migrateWorkBaseDir), migrateWorkBaseDir} {
 		if err := os.Chmod(d, 0o711); err != nil {
 			return "", core.InternalError("cannot make migration work dir %s traversable for the postgres restore user", d).Wrap(err)
 		}
 	}
+	if err := secureJobDir(dir); err != nil {
+		return "", core.InternalError("cannot secure migration work dir %s", dir).Wrap(err)
+	}
 	return dir, nil
+}
+
+// secureJobDir makes dir 0700 and owned by the postgres OS user, falling back to
+// 0711 (traverse-only) when it cannot be handed over. Split out for tests.
+func secureJobDir(dir string) error {
+	if u, err := user.Lookup("postgres"); err == nil {
+		uid, uerr := strconv.Atoi(u.Uid)
+		gid, gerr := strconv.Atoi(u.Gid)
+		if uerr == nil && gerr == nil && os.Chown(dir, uid, gid) == nil {
+			return os.Chmod(dir, 0o700)
+		}
+	}
+	return os.Chmod(dir, 0o711)
 }
 
 // localTargetConn builds the ConnInfo for this panel's own Postgres, reached over
@@ -168,6 +189,16 @@ func (r *storeRecorder) Progress(ctx context.Context, done, total, bytesTotal in
 // cancelled context would otherwise make the store write a no-op — leaving the
 // job wedged in "importing" forever, the exact bug the worker timeout fixes.
 func (r *storeRecorder) Fail(ctx context.Context, cause error) error {
+	return r.FailWithNotes(ctx, cause, nil)
+}
+
+var _ migrate.FailNotesRecorder = (*storeRecorder)(nil)
+
+// FailWithNotes is Fail plus the orchestrator's operator notes, so a failed
+// job's record still says what the run did before it failed (e.g. which
+// attributes it removed from migrated roles). Notes from an earlier write are
+// kept when notes is empty.
+func (r *storeRecorder) FailWithNotes(ctx context.Context, cause error, notes []string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	rec, err := r.store.GetMigration(ctx, r.id)
@@ -178,6 +209,9 @@ func (r *storeRecorder) Fail(ctx context.Context, cause error) error {
 	rec.Phase = ""
 	if cause != nil {
 		rec.Error = failErrorText(cause)
+	}
+	if len(notes) > 0 {
+		rec.Notes = encodeNotes(notes)
 	}
 	now := time.Now().UTC()
 	rec.FinishedAt = &now
@@ -233,6 +267,15 @@ func boundDiagnostic(s string) string {
 // context and re-bounded so a shutdown racing the final write cannot leave a
 // genuinely-completed migration stuck displaying "importing".
 func (r *storeRecorder) Succeed(ctx context.Context, src, tgt map[string]int64) error {
+	return r.SucceedWithNotes(ctx, src, tgt, nil)
+}
+
+var _ migrate.NotesRecorder = (*storeRecorder)(nil)
+
+// SucceedWithNotes is Succeed plus the orchestrator's operator notes (who owns
+// the imported data, roles that lost SUPERUSER, a failed panel grant, ...),
+// stored as a JSON array in the record's notes column (see encodeNotes).
+func (r *storeRecorder) SucceedWithNotes(ctx context.Context, src, tgt map[string]int64, notes []string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	rec, err := r.store.GetMigration(ctx, r.id)
@@ -242,11 +285,64 @@ func (r *storeRecorder) Succeed(ctx context.Context, src, tgt map[string]int64) 
 	rec.Status = string(migrate.StatusCompleted)
 	rec.Phase = ""
 	rec.Error = ""
+	rec.Notes = encodeNotes(notes)
 	rec.RowCountsSrc = marshalCounts(src)
 	rec.RowCountsTgt = marshalCounts(tgt)
 	now := time.Now().UTC()
 	rec.FinishedAt = &now
 	return r.store.UpdateMigration(ctx, *rec)
+}
+
+var _ migrate.SwapJournal = (*storeRecorder)(nil)
+
+// SwapBegun journals an overwrite about to move its original aside (see
+// migrate.SwapJournal), keyed by this migration so startup recovery can find
+// and annotate the job.
+func (r *storeRecorder) SwapBegun(ctx context.Context, name, backup string, originalOID uint32) error {
+	return r.store.BeginMigrationSwap(ctx, store.MigrationSwap{
+		MigrationID: r.id, TargetDatabase: name, ReplacedDatabase: backup, OriginalOID: int64(originalOID),
+	})
+}
+
+// SwapCreated records the OID of the database the import created under name.
+func (r *storeRecorder) SwapCreated(ctx context.Context, name string, oid uint32) error {
+	return r.store.SetMigrationSwapCreated(ctx, r.id, name, int64(oid))
+}
+
+// SwapEnded forgets a committed or rolled-back swap. It runs on a detached,
+// re-bounded context like Fail: it is often reached on the cleanup path of a
+// job whose context already expired.
+func (r *storeRecorder) SwapEnded(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return r.store.EndMigrationSwap(ctx, r.id, name)
+}
+
+// encodeNotes renders notes for a record's notes column: "" for none, else a
+// JSON array of strings.
+func encodeNotes(notes []string) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(notes)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// decodeNotes is encodeNotes' inverse. Anything that is not a JSON string
+// array (a completed record written before notes existed) is returned as a
+// single note so no text is lost.
+func decodeNotes(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	var notes []string
+	if err := json.Unmarshal([]byte(s), &notes); err != nil || notes == nil {
+		return []string{s}
+	}
+	return notes
 }
 
 // marshalCounts JSON-encodes a "schema.table" -> count map, falling back to an
@@ -354,15 +450,21 @@ func (s *Server) runImportWorker(id int64, code, targetDB string) {
 	// Poll the cross-panel session until the dump is exported and ready to import,
 	// or the session reaches a terminal/non-importable state. The local record is
 	// the source of truth for this panel; the session is only the channel.
+	//
+	// There is no separate wall-clock deadline here: GetSession reports the session
+	// expired once its TTL passes while still waiting (an in-progress export gets
+	// migrate.InProgressGrace on top), and the worker context bounds the whole run.
+	// A fixed deadline counted from session creation used to fail a target whose
+	// source was still legitimately exporting.
 	const pollInterval = 3 * time.Second
-	deadline := time.Now().Add(migrate.DefaultTTL)
 	for {
-		if time.Now().After(deadline) {
-			_ = rec.Fail(ctx, core.InternalError("timed out waiting for source to export session %s", code))
-			return
-		}
 		sess, err := svc.GetSession(ctx, code)
 		if err != nil {
+			if core.CodeOf(err) == core.CodeNotFound {
+				// The session document is gone: it was cancelled (here or on the source).
+				_ = rec.Fail(ctx, core.ConflictError("session %s was cancelled before the import started", code))
+				return
+			}
 			_ = rec.Fail(ctx, err)
 			return
 		}
@@ -397,30 +499,42 @@ func (s *Server) runImportWorker(id int64, code, targetDB string) {
 // store's MigrationRecord with the row-count JSON blobs decoded into maps so the
 // SPA does not have to double-parse.
 type migrationResponse struct {
-	ID             int64            `json:"id"`
-	Mode           string           `json:"mode"`
-	Role           string           `json:"role"`
-	Status         string           `json:"status"`
-	Phase          string           `json:"phase"`
-	SourceSummary  string           `json:"source_summary"`
-	TargetDatabase string           `json:"target_database"`
-	Overwrite      bool             `json:"overwrite"`
-	Code           string           `json:"code"`
-	ProgressDone   int64            `json:"progress_done"`
-	ProgressTotal  int64            `json:"progress_total"`
-	BytesTotal     int64            `json:"bytes_total"`
-	Error          string           `json:"error"`
-	RowCountsSrc   map[string]int64 `json:"row_counts_src"`
-	RowCountsTgt   map[string]int64 `json:"row_counts_tgt"`
-	CreatedAt      time.Time        `json:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at"`
-	FinishedAt     *time.Time       `json:"finished_at,omitempty"`
+	ID             int64  `json:"id"`
+	Mode           string `json:"mode"`
+	Role           string `json:"role"`
+	Status         string `json:"status"`
+	Phase          string `json:"phase"`
+	SourceSummary  string `json:"source_summary"`
+	TargetDatabase string `json:"target_database"`
+	Overwrite      bool   `json:"overwrite"`
+	Code           string `json:"code"`
+	ProgressDone   int64  `json:"progress_done"`
+	ProgressTotal  int64  `json:"progress_total"`
+	BytesTotal     int64  `json:"bytes_total"`
+	Error          string `json:"error"`
+	// Notes are a migration's remarks for the operator (who owns the imported
+	// data, attributes removed from migrated roles, ...), for a completed or a
+	// failed job.
+	Notes        []string         `json:"notes"`
+	RowCountsSrc map[string]int64 `json:"row_counts_src"`
+	RowCountsTgt map[string]int64 `json:"row_counts_tgt"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
+	FinishedAt   *time.Time       `json:"finished_at,omitempty"`
 }
 
 // toMigrationResponse maps a store record to its wire shape, decoding the
 // row-count JSON blobs into maps (a malformed blob degrades to an empty map
 // rather than failing the read).
 func toMigrationResponse(m store.MigrationRecord) migrationResponse {
+	errText, notes := m.Error, decodeNotes(m.Notes)
+	if m.Status == string(migrate.StatusCompleted) {
+		errText = ""
+		if m.Notes == "" {
+			// Written before the notes column: a completed job kept them in error.
+			notes = decodeNotes(m.Error)
+		}
+	}
 	return migrationResponse{
 		ID:             m.ID,
 		Mode:           m.Mode,
@@ -434,7 +548,8 @@ func toMigrationResponse(m store.MigrationRecord) migrationResponse {
 		ProgressDone:   m.ProgressDone,
 		ProgressTotal:  m.ProgressTotal,
 		BytesTotal:     m.BytesTotal,
-		Error:          m.Error,
+		Error:          errText,
+		Notes:          notes,
 		RowCountsSrc:   unmarshalCounts(m.RowCountsSrc),
 		RowCountsTgt:   unmarshalCounts(m.RowCountsTgt),
 		CreatedAt:      m.CreatedAt,

@@ -1085,6 +1085,9 @@ export interface MigrationRecord {
   progress_total: number;
   bytes_total: number;
   error: string;
+  /** Remarks on a completed migration: who owns the imported data, attributes
+   * removed from migrated roles, a snapshot that could not be taken, ... */
+  notes?: string[];
   row_counts_src: Record<string, number>;
   row_counts_tgt: Record<string, number>;
   created_at: string;

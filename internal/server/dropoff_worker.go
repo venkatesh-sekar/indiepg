@@ -223,7 +223,8 @@ const dropReconcileDropTimeout = 30 * time.Second
 // Their partially-restored target is dropped here — via the engine, which the store
 // cannot reach — so a non-overwrite retry from the kept-in-S3 dump is not blocked
 // forever by a leftover non-empty database. A pre-existing or an overwrite target is
-// NEVER dropped (the store does not return them). Best-effort: any failure only logs.
+// NEVER dropped here (the store does not return them); an interrupted overwrite is
+// put back by recoverInterruptedSwaps, which runs first. Best-effort: any failure only logs.
 // Called on startup, mirroring sweepExpiredDropoffs.
 func (s *Server) reconcileInterruptedDropoffs(ctx context.Context) {
 	toDrop, err := s.store.ReconcileImportingDropoffs(ctx)
@@ -241,7 +242,7 @@ func (s *Server) reconcileInterruptedDropoffs(ctx context.Context) {
 		return
 	}
 	for _, d := range toDrop {
-		// Detached + bounded, mirroring dropCreatedTargetForCleanup in the import path:
+		// Detached + bounded, mirroring the import path's rollback (rollbackTarget):
 		// the DROP must not be tied to a (possibly short or cancelled) startup context.
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropReconcileDropTimeout)
 		if derr := s.migrateEngine.DropDatabase(dctx, target, d.TargetDatabase); derr != nil {

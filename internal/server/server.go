@@ -148,7 +148,21 @@ type Server struct {
 	sessionTTL time.Duration
 	spa        http.Handler
 	handler    http.Handler
+
+	// bgCtx is the server-lifetime context for detached background work (the
+	// panel read self-heals, goHealPanelRead); bgCancel ends it when
+	// ListenAndServe returns, and healWG lets ListenAndServe wait for that work
+	// to stop before it returns.
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	healWG   sync.WaitGroup
 }
+
+// panelReadHealTimeout bounds the startup/post-restore panel read self-heal
+// across all databases, including its retries while Postgres is still starting
+// up or replaying WAL after a restore (which can take minutes on a slow disk).
+// It runs in the background, so a generous bound costs nothing.
+const panelReadHealTimeout = 10 * time.Minute
 
 // New builds a Server from Options, wiring the authenticator over the store and
 // loading the embedded SPA. It returns a *core.Error if a dependency is missing
@@ -174,50 +188,210 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 
-	// Best-effort connect to the managed Postgres so the query box, browsing,
-	// admin actions, and dashboard work immediately. A failure here is not fatal:
-	// the panel still serves login and config, and database features return a
-	// typed "not connected" error until Postgres is reachable.
-	connectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	srv.startup()
 
+	return srv, nil
+}
+
+// Startup step budgets. Each step runs on its OWN context: a shared budget let
+// an early step (or a slow Postgres restart) spend it all, so `systemctl
+// restart` was killed midway, its rollback failed on the same expired context,
+// and Postgres was left "shutting down" — with every later step failing too.
+// Variables, not constants, so tests can shrink them.
+var (
+	// startupConnectTimeout bounds the quick reachability work: the pg_hba
+	// socket-auth self-heal and opening the pools. Postgres either answers on
+	// its local socket promptly or it is down.
+	startupConnectTimeout = 10 * time.Second
+	// startupBackupConfigTimeout bounds the background pgBackRest self-heal,
+	// which may enable WAL archiving (a Postgres restart, slow under load) and
+	// run stanza-create against S3.
+	startupBackupConfigTimeout = 10 * time.Minute
+	// startupSweepTimeout bounds each local-store sweep/reconcile step.
+	startupSweepTimeout = 30 * time.Second
+	// startupRecoveryTimeout bounds the steps that touch Postgres or S3 to
+	// recover interrupted work (swap recovery, drop-off reconcile/expiry).
+	startupRecoveryTimeout = 5 * time.Minute
+)
+
+// startupStep runs fn on a fresh context bounded by timeout, independent of
+// every other step's budget.
+func startupStep(timeout time.Duration, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	fn(ctx)
+}
+
+// startup runs the best-effort connect-time work New performs before the panel
+// serves. Every step is best-effort (failures only log) and has its own budget.
+// The pgBackRest self-heal is not among them: it can wait minutes on S3 or a
+// Postgres restart, so ListenAndServe runs it in the background once the panel
+// is serving (see goConfigureBackups).
+func (s *Server) startup() {
+	s.startupConnect()
+	s.startupRecover()
+}
+
+// startupConnect self-heals socket auth and opens the pools so the query box,
+// browsing, admin actions, and dashboard work immediately. A failure here is not
+// fatal: the panel still serves login and config, and database features return
+// a typed "not connected" error until Postgres is reachable.
+func (s *Server) startupConnect() {
 	// Self-heal pg_hba.conf so the panel's dedicated roles can authenticate over
 	// the local socket. Idempotent (a no-op once the rule is present), so an
 	// existing install is fixed by a binary upgrade + restart without re-running
 	// install. Best-effort: a failure (e.g. Postgres down, not root) just leaves
 	// Connect to fail with a clear warning.
-	if _, herr := srv.pg.EnsureSocketAuth(connectCtx); herr != nil {
-		log.Warn("could not configure pg_hba.conf socket auth; database features may be unavailable", "err", herr)
-	}
+	startupStep(startupConnectTimeout, func(ctx context.Context) {
+		if _, herr := s.pg.EnsureSocketAuth(ctx); herr != nil {
+			s.log.Warn("could not configure pg_hba.conf socket auth; database features may be unavailable", "err", herr)
+		}
+	})
+	startupStep(startupConnectTimeout, func(ctx context.Context) {
+		if cerr := s.pg.Connect(ctx); cerr != nil {
+			s.log.Warn("postgres not connected at startup; database features unavailable until reachable", "err", cerr)
+		}
+	})
+	// The panel read self-heal is deliberately NOT run here: it walks every
+	// database and can wait on app locks. ListenAndServe starts it in the
+	// background once the panel is serving.
+}
 
-	if cerr := srv.pg.Connect(connectCtx); cerr != nil {
-		log.Warn("postgres not connected at startup; database features unavailable until reachable", "err", cerr)
-	}
-
-	// Self-heal the pgBackRest config from the persisted S3 settings so an
-	// upgrade/restart re-applies a backup target configured in a prior run. Best
-	// effort: a failure (Postgres down, not root, bad credentials) only logs —
-	// the panel still serves, and a later config save re-attempts it.
-	if berr := srv.backups.WithBackupGuard(connectCtx, func(ctx context.Context) error {
-		_, cerr := srv.ensureBackupConfigured(ctx, srv.cfg)
+// startupConfigureBackups self-heals the pgBackRest config from the persisted
+// S3 settings so an upgrade/restart re-applies a backup target configured in a
+// prior run. Best effort: a failure (Postgres down, not root, bad credentials)
+// only logs — the panel still serves, and a later config save re-attempts it.
+// It may restart Postgres (enabling WAL archiving), so it gets a budget sized
+// for a restart, not the connect window. That restart and its rollback run on
+// contexts detached from parent (the pg package's restart budget), so parent
+// ending mid-restart never leaves Postgres half-restarted.
+func (s *Server) startupConfigureBackups(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, startupBackupConfigTimeout)
+	defer cancel()
+	if berr := s.backups.WithBackupGuard(ctx, func(ctx context.Context) error {
+		_, cerr := s.ensureBackupConfigured(ctx, s.cfg)
 		return cerr
 	}); berr != nil {
-		log.Warn("could not configure pgBackRest from stored settings; backups may be unavailable until fixed", "err", berr)
+		s.log.Warn("could not configure pgBackRest from stored settings; backups may be unavailable until fixed", "err", berr)
 	}
+}
 
+// backupConfigGatePoll is how often the background backup self-heal retries the
+// admission gate while an import, restore or upgrade holds it.
+var backupConfigGatePoll = 2 * time.Second
+
+// goConfigureBackups runs startupConfigureBackups in the background once the
+// panel is serving, so a hanging S3 endpoint can no longer keep the panel
+// unreachable for the whole budget. It may restart Postgres, so it first takes
+// the import admission gate exclusively (waiting while a migration import,
+// backup restore or version upgrade runs) and holds it throughout: no import
+// starts under it, and swap recovery already finished inside New. It stops with
+// the server (bgCtx), tracked by healWG.
+func (s *Server) goConfigureBackups() {
+	s.healWG.Add(1)
+	go func() {
+		defer s.healWG.Done()
+		release, ok := s.awaitBackupConfigGate(s.bgCtx)
+		if !ok {
+			s.log.Warn("skipped the startup backup self-heal: the server stopped while another job held the server", "err", s.bgCtx.Err())
+			return
+		}
+		defer release()
+		s.startupConfigureBackups(s.bgCtx)
+	}()
+}
+
+// awaitBackupConfigGate claims the admission gate for the backup self-heal
+// (startup or scheduled), polling until it is free or ctx ends (ok=false). The
+// claim is made holding upgradeMu, like claimImport, so it cannot interleave
+// with a version upgrade starting; while a version upgrade runs (upgradeMu
+// held) it keeps waiting. The returned release is idempotent.
+func (s *Server) awaitBackupConfigGate(ctx context.Context) (func(), bool) {
+	for {
+		if release, ok := s.tryBackupConfigGate(); ok {
+			return release, true
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-time.After(backupConfigGatePoll):
+		}
+	}
+}
+
+// tryBackupConfigGate makes one attempt at the backup self-heal's admission
+// gate claim (see awaitBackupConfigGate). The returned release is idempotent.
+func (s *Server) tryBackupConfigGate() (func(), bool) {
+	if !s.upgradeMu.TryLock() {
+		return nil, false
+	}
+	defer s.upgradeMu.Unlock()
+	release, ok := s.claimExclusive(backupConfigInFlightTarget)
+	if !ok {
+		return nil, false
+	}
+	return sync.OnceFunc(release), true
+}
+
+// configSaveGateWait bounds how long a settings save waits for ANOTHER backup
+// self-heal (the startup or scheduled one, which is short-lived) to release the
+// admission gate. A variable so tests can shrink it.
+var configSaveGateWait = 3 * time.Minute
+
+// claimGateForConfigSave claims the backup self-heal's admission gate for a
+// settings save, which re-applies the backup config and so may restart
+// PostgreSQL. It waits (up to configSaveGateWait) only while another backup
+// self-heal holds the gate — the save must not fail just because the panel is
+// re-applying settings after starting — and gives up at once when a migration
+// import, backup restore or version upgrade has the server (those run for
+// minutes to hours; the saved settings are applied before the next backup).
+func (s *Server) claimGateForConfigSave(ctx context.Context) (func(), bool) {
+	ctx, cancel := context.WithTimeout(ctx, configSaveGateWait)
+	defer cancel()
+	for {
+		if release, ok := s.tryBackupConfigGate(); ok {
+			return release, true
+		}
+		if !s.backupConfigInFlight() {
+			return nil, false
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-time.After(backupConfigGatePoll):
+		}
+	}
+}
+
+// errConfigSaveGateBusy is the non-fatal warning a settings save returns when
+// it could not apply the backup config because the server is busy.
+func errConfigSaveGateBusy() error {
+	return core.ConflictError("settings saved but not applied yet: a migration import, backup restore or PostgreSQL version upgrade is running, and applying backup settings can restart PostgreSQL").
+		WithHint("they are applied automatically before the next scheduled backup; or save again once that work finishes")
+}
+
+// startupRecover reconciles work a panel restart interrupted. Best-effort:
+// failures only log.
+func (s *Server) startupRecover() {
 	// Sweep any migration jobs left "running" by a panel restart: the goroutine
 	// that owned each job is gone, so its local record would otherwise show a
 	// phantom in-flight migration forever. SweepRunningMigrations marks them failed
-	// with an "interrupted by panel restart" error. Best-effort: a sweep failure
-	// only logs. Stale per-job temp dirs are removed too so a crash mid-dump does
-	// not leak disk.
-	if swept, serr := srv.store.SweepRunningMigrations(connectCtx); serr != nil {
-		log.Warn("could not sweep interrupted migrations on startup", "err", serr)
-	} else if swept > 0 {
-		log.Warn("marked interrupted migrations as failed on startup", "count", swept)
-	}
+	// with an "interrupted by panel restart" error. Stale per-job temp dirs are
+	// removed too so a crash mid-dump does not leak disk.
+	startupStep(startupSweepTimeout, func(ctx context.Context) {
+		if swept, serr := s.store.SweepRunningMigrations(ctx); serr != nil {
+			s.log.Warn("could not sweep interrupted migrations on startup", "err", serr)
+		} else if swept > 0 {
+			s.log.Warn("marked interrupted migrations as failed on startup", "count", swept)
+		}
+	})
+	// Put back the originals of overwrite migrations the restart interrupted
+	// mid-swap (they would otherwise stay renamed as indiepg_replaced_<hash>).
+	// After the sweep, so every such job is already marked failed and the
+	// recovery note lands on its record.
+	startupStep(startupRecoveryTimeout, s.recoverInterruptedSwaps)
 	if rerr := os.RemoveAll(migrateWorkBaseDir); rerr != nil {
-		log.Warn("could not clear stale migration work dir on startup", "dir", migrateWorkBaseDir, "err", rerr)
+		s.log.Warn("could not clear stale migration work dir on startup", "dir", migrateWorkBaseDir, "err", rerr)
 	}
 
 	// Reconcile drop-off sessions left "importing" by a panel restart (their worker
@@ -225,28 +399,28 @@ func New(opts Options) (*Server, error) {
 	// completed import -> completed; otherwise failed), and a partially-restored target
 	// THIS import created in a non-overwrite restore is dropped so a retry is not blocked.
 	// Then expire any past-TTL sessions — deleting the full database at rest from S3.
-	// Best-effort: failures only log.
-	srv.reconcileInterruptedDropoffs(connectCtx)
-	if serr := srv.sweepExpiredDropoffs(connectCtx); serr != nil {
-		log.Warn("could not sweep expired drop-off sessions on startup", "err", serr)
-	}
+	startupStep(startupRecoveryTimeout, s.reconcileInterruptedDropoffs)
+	startupStep(startupRecoveryTimeout, func(ctx context.Context) {
+		if serr := s.sweepExpiredDropoffs(ctx); serr != nil {
+			s.log.Warn("could not sweep expired drop-off sessions on startup", "err", serr)
+		}
+	})
 
 	// Sweep any backup left "running" by a panel restart: the async backup's
 	// goroutine is gone, so its row would otherwise show a phantom backup in flight
-	// forever. Mirrors the migration sweep above. Best-effort: a sweep failure only
-	// logs.
-	if swept, serr := srv.store.SweepRunningBackups(connectCtx); serr != nil {
-		log.Warn("could not sweep interrupted backups on startup", "err", serr)
-	} else if swept > 0 {
-		log.Warn("marked interrupted backups as failed on startup", "count", swept)
-	}
+	// forever. Mirrors the migration sweep above.
+	startupStep(startupSweepTimeout, func(ctx context.Context) {
+		if swept, serr := s.store.SweepRunningBackups(ctx); serr != nil {
+			s.log.Warn("could not sweep interrupted backups on startup", "err", serr)
+		} else if swept > 0 {
+			s.log.Warn("marked interrupted backups as failed on startup", "count", swept)
+		}
+	})
 
 	// Sweep an upgrade operation left "running" by a panel restart: its goroutine
 	// died with the previous process. The pending-finalization state is left
 	// intact so the banner reappears after a restart mid-window.
-	srv.sweepInterruptedUpgrade(connectCtx)
-
-	return srv, nil
+	startupStep(startupSweepTimeout, s.sweepInterruptedUpgrade)
 }
 
 // ensureBackupConfigured renders and installs the pgBackRest config (and runs
@@ -564,6 +738,7 @@ func newServer(cfg config.Config, st *store.Store, log *core.Logger, authn *auth
 	runner := exec.NewOSRunner(log, false)
 	pgmgr := pg.New(pg.Options{Runner: runner, Config: cfg, Logger: log})
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:    cfg,
 		store:  st,
@@ -600,6 +775,9 @@ func newServer(cfg config.Config, st *store.Store, log *core.Logger, authn *auth
 
 		sessionTTL: ttl,
 		spa:        newSPAHandler(dist),
+
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
 
 	// Telemetry collector + alert engine. The collector buffers samples into the
@@ -650,6 +828,25 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	// the server; the deferred Stop makes that deterministic on every return path.
 	s.startBackgroundJobs(ctx)
 	defer s.stopBackgroundJobs()
+
+	// Background work (the panel read self-heals) stops when serving stops, and
+	// is waited for — the runner stops its psql promptly — so nothing outlives
+	// the server. Deferred in this order so the cancel runs before the wait.
+	defer s.healWG.Wait()
+	defer s.bgCancel()
+
+	// Self-heal the panel's read access on every database, so databases created
+	// before the panel granted itself read access (or by hand, or by an app that
+	// started creating objects as a new role) open on the Data page after a binary
+	// upgrade + restart. In the background: it walks every database and may wait
+	// out lock timeouts, so it must neither delay serving nor eat another startup
+	// step's budget.
+	if s.pg.PrivPool() != nil {
+		s.goHealPanelRead("startup")
+	}
+	// Re-apply the stored backup settings in the background too: it may wait on
+	// S3 or restart Postgres, which must not keep the panel from serving.
+	s.goConfigureBackups()
 
 	errCh := make(chan error, 1)
 	go func() {

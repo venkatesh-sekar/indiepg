@@ -78,6 +78,9 @@ func (s *Server) buildRouter() http.Handler {
 			pr.Post("/databases/new-app", s.handleNewApp)
 			pr.Post("/databases/{name}/schemas", s.handleCreateSchema)
 			pr.Delete("/databases/{name}", s.handleDropDatabase)
+			// Grant the panel's own read-only role browse access to a database
+			// (SELECT/USAGE/CONNECT only; idempotent; audited).
+			pr.Post("/databases/{name}/panel-read", s.handleRepairPanelRead)
 
 			// Table explorer (read-only browsing on the readonly role): the
 			// per-database table list and filtered/sorted/paginated row pages.

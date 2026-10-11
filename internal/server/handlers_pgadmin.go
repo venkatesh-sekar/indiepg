@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/venkatesh-sekar/indiepg/internal/auth"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -292,6 +296,164 @@ func (s *Server) handleDropDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(ctx, "drop_database", name, "success", "database dropped", "")
 	writeData(w, http.StatusOK, res)
+}
+
+// handleRepairPanelRead grants the panel's own read-only role browse access to
+// one database: CONNECT, USAGE/SELECT on every non-system schema, and creator
+// defaults so tables added later stay readable. It is the in-product fix for a
+// database whose rows the Data page cannot open ("permission denied for table").
+// It only ever adds SELECT/USAGE/CONNECT for the panel's own read role and is
+// idempotent, so it needs no typed confirmation; it is audit logged like every
+// other ACL change.
+func (s *Server) handleRepairPanelRead(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	name := pathParam(r, "name")
+
+	res, err := s.pg.EnsurePanelRead(ctx, name)
+	if err != nil {
+		s.audit(ctx, "repair_panel_read", name, "failure", "grant panel read access failed", core.CodeOf(err))
+		writeError(w, err)
+		return
+	}
+	s.audit(ctx, "repair_panel_read", name, "success", "panel read access granted", "")
+	writeData(w, http.StatusOK, res)
+}
+
+// goHealPanelRead runs healPanelRead in the background, bounded by
+// panelReadHealTimeout and the server's lifetime (bgCtx), tracked by healWG.
+// Callers use it so the heal (which walks every database and may wait out lock
+// timeouts) never sits on a startup path or holds an HTTP response.
+func (s *Server) goHealPanelRead(reason string) {
+	s.healWG.Add(1)
+	go func() {
+		defer s.healWG.Done()
+		ctx, cancel := context.WithTimeout(s.bgCtx, panelReadHealTimeout)
+		defer cancel()
+		s.healPanelRead(ctx, reason)
+	}()
+}
+
+// healPanelRead re-applies the panel's read access on every database. It is
+// the self-heal for databases that predate the grant or came back from an older
+// backup: run at serve start (so upgrading the binary repairs an existing box)
+// and after a restore. Best-effort: failures are logged per database and never
+// block the caller.
+//
+// Both callers race Postgres coming up: after a restore it is replaying WAL
+// ("the database system is starting up", then read-only while in recovery), and
+// at startup it may still be starting. Those failures are retried with backoff
+// until ctx ends (goHealPanelRead bounds it by panelReadHealTimeout and the
+// server's lifetime); anything else is reported once, as before.
+func (s *Server) healPanelRead(ctx context.Context, reason string) {
+	healPanelReadRetry(ctx, s.log, reason, s.pg.EnsurePanelReadAll, panelReadHealBackoff, panelReadHealMaxBackoff)
+}
+
+// Backoff between panel-read heal attempts while Postgres is not ready: it
+// starts short (a fast restart is over in seconds) and caps so a long WAL replay
+// is polled every half-minute rather than hammered.
+const (
+	panelReadHealBackoff    = 2 * time.Second
+	panelReadHealMaxBackoff = 30 * time.Second
+)
+
+// panelReadEnsurer is the shape of pg.Manager.EnsurePanelReadAll (a seam so the
+// retry loop is testable without a live Postgres).
+type panelReadEnsurer func(ctx context.Context) (repaired []string, failed map[string]error, err error)
+
+// healPanelReadRetry runs ensure until it succeeds, fails for a reason retrying
+// cannot fix, or ctx ends. A retry happens when the whole call, or any single
+// database, failed because Postgres is not ready yet (panelReadRetryable); the
+// grants are idempotent, so re-running the databases that already succeeded is
+// harmless.
+func healPanelReadRetry(ctx context.Context, log *core.Logger, reason string, ensure panelReadEnsurer, backoff, maxBackoff time.Duration) {
+	delay := backoff
+	for attempt := 1; ; attempt++ {
+		repaired, failed, err := ensure(ctx)
+		cause := err
+		if err == nil {
+			for _, ferr := range failed {
+				if panelReadRetryable(ferr) {
+					cause = ferr
+					break
+				}
+			}
+		}
+		switch {
+		case err != nil && !panelReadRetryable(err):
+			log.Warn("could not ensure panel read access on databases", "reason", reason, "err", err)
+			return
+		case cause == nil:
+			logPanelReadResult(log, reason, repaired, failed)
+			return
+		}
+
+		// Postgres is not ready yet: wait and retry, unless the bound is spent.
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			log.Warn("gave up ensuring panel read access: Postgres did not become ready in time; use \"Grant panel read access\" on the Data page",
+				"reason", reason, "attempts", attempt, "err", cause)
+			return
+		case <-timer.C:
+		}
+		log.Info("Postgres not ready for the panel read self-heal; retried", "reason", reason, "attempt", attempt, "waited", delay, "err", cause)
+		delay = min(delay*2, maxBackoff)
+	}
+}
+
+// logPanelReadResult reports a completed heal: one warning per database that
+// still failed, then the summary.
+func logPanelReadResult(log *core.Logger, reason string, repaired []string, failed map[string]error) {
+	for db, ferr := range failed {
+		log.Warn("could not ensure panel read access; use \"Grant panel read access\" on the Data page",
+			"reason", reason, "database", db, "err", ferr)
+	}
+	log.Info("ensured panel read access on databases", "reason", reason, "databases", len(repaired), "failed", len(failed))
+}
+
+// panelReadRetryable reports whether err means Postgres is not ready YET — down
+// for a restart, starting up, replaying WAL, or still read-only in recovery —
+// so the self-heal should wait and try again. Everything else (a bad grant, a
+// panel that never connected) is final. It reads both pgx errors (the database
+// listing) and psql's stderr, which the runner folds into its error message
+// (the per-database grants).
+func panelReadRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "57P03", // cannot_connect_now: starting up / in recovery / shutting down
+			pgErr.Code == "57P01", pgErr.Code == "57P02", // admin / crash shutdown
+			pgErr.Code == "25006",               // read_only_sql_transaction: hot standby during recovery
+			strings.HasPrefix(pgErr.Code, "08"): // connection_exception
+			return true
+		}
+		return false
+	}
+	var connErr *pgconn.ConnectError
+	if errors.As(err, &connErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"the database system is starting up",
+		"the database system is in recovery mode",
+		"the database system is not yet accepting connections",
+		"the database system is shutting down",
+		"in a read-only transaction",
+		"connection refused",
+		"server closed the connection unexpectedly",
+		"terminating connection due to administrator command",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	// The socket file is gone while Postgres is down for the restart.
+	return strings.Contains(msg, ".s.pgsql.") && strings.Contains(msg, "no such file or directory")
 }
 
 // --- roles ---

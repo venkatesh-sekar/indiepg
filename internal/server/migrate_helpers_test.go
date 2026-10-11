@@ -158,7 +158,7 @@ func TestToMigrationResponse(t *testing.T) {
 	updated := created.Add(time.Minute)
 	finished := created.Add(2 * time.Minute)
 	rec := store.MigrationRecord{
-		ID: 7, Mode: "single_db", Role: "direct", Status: "completed", Phase: "verifying",
+		ID: 7, Mode: "single_db", Role: "direct", Status: "failed", Phase: "verifying",
 		SourceSummary: "db@redacted", TargetDatabase: "appdb", Overwrite: true,
 		Code: "AB12", ProgressDone: 3, ProgressTotal: 9, BytesTotal: 4096, Error: "prior boom",
 		RowCountsSrc: `{"public.users":42}`, // valid
@@ -172,7 +172,7 @@ func TestToMigrationResponse(t *testing.T) {
 	require.Equal(t, int64(7), resp.ID)
 	require.Equal(t, "single_db", resp.Mode)
 	require.Equal(t, "direct", resp.Role)
-	require.Equal(t, "completed", resp.Status)
+	require.Equal(t, "failed", resp.Status)
 	require.Equal(t, "verifying", resp.Phase)
 	require.Equal(t, "db@redacted", resp.SourceSummary)
 	require.Equal(t, "appdb", resp.TargetDatabase)

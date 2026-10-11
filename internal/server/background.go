@@ -128,14 +128,32 @@ func (s *Server) registerBackupJob(name, spec string, t backup.Type) {
 // backup.ErrBackupBusy from the Manager's single-flight guard; that is a benign skip, not
 // a failure, so it is logged and swallowed — returning it would make the scheduler
 // log a spurious error and must never be mistaken for a backup failure.
+//
+// The self-heal may restart Postgres (enabling WAL archiving), so — like the
+// startup self-heal — it runs holding the import admission gate: never under a
+// migration import or swap, a backup restore, or a version upgrade. The job
+// waits up to scheduledBackupGateWait for the gate (it runs on its own cron
+// goroutine, so waiting delays no other job), then skips this run with a
+// warning; the next scheduled run tries again. The gate is released as soon as
+// the self-heal ends, so a long backup never holds off imports.
 func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
 	return func(ctx context.Context) error {
 		cfg, err := config.Load(ctx, s.store)
 		if err != nil {
 			return err
 		}
+		gateCtx, cancelGate := context.WithTimeout(ctx, scheduledBackupGateWait)
+		release, ok := s.awaitBackupConfigGate(gateCtx)
+		cancelGate()
+		if !ok {
+			s.log.Warn("scheduled backup skipped: a migration import, backup restore or PostgreSQL version upgrade kept the server busy; the next scheduled run will retry",
+				"type", string(t), "waited", scheduledBackupGateWait)
+			return nil
+		}
+		defer release() // BackupPrepared skips prepare when another backup runs.
 		// Self-heal under the single-flight guard so an overlap is a clean skip.
 		res, err := s.backups.BackupPrepared(ctx, t, func(ctx context.Context) error {
+			defer release()
 			_, cerr := s.ensureBackupConfigured(ctx, cfg)
 			return cerr
 		})
@@ -153,6 +171,11 @@ func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
 		return nil
 	}
 }
+
+// scheduledBackupGateWait bounds how long a scheduled backup waits for the
+// import admission gate (held by a migration import, restore or upgrade) before
+// skipping the run. A variable so tests can shrink it.
+var scheduledBackupGateWait = 30 * time.Minute
 
 // scheduledRestoreTest builds the JobFunc the scheduler runs to periodically
 // prove the backup repository is still recoverable. It runs the read-only

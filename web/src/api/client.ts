@@ -267,6 +267,11 @@ export const api = {
   createSchema(database: string, req: CreateSchemaRequest): Promise<Result> {
     return request<Result>(`/databases/${encodeURIComponent(database)}/schemas`, { method: "POST", body: req });
   },
+  // Grant the panel's own read-only role SELECT on every table in a database
+  // (including tables created later). Read access only; idempotent; audited.
+  grantPanelRead(database: string): Promise<Result> {
+    return request<Result>(`/databases/${encodeURIComponent(database)}/panel-read`, { method: "POST" });
+  },
   createNewApp(req: NewAppRequest): Promise<CredentialResult> {
     return request<CredentialResult>("/databases/new-app", { method: "POST", body: req });
   },

@@ -227,6 +227,11 @@ type schedulesUpdate struct {
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
+	// Applying backup settings may restart PostgreSQL (and wait for another
+	// self-heal first), which can outlast the server's WriteTimeout; a cut-off
+	// response invites a retry (a second restart).
+	s.extendForLongOperation(w)
+
 	var req updateConfigRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
 		writeError(w, err)
@@ -333,12 +338,25 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	// holds the guard for its whole run. A held guard surfaces as the same
 	// non-fatal warning; the next backup re-applies the saved config under the
 	// guard anyway.
+	//
+	// Applying it may also enable WAL archiving, which RESTARTS PostgreSQL, so it
+	// first claims the import admission gate like the startup and scheduled
+	// self-heals: never under a migration import or swap, a restore, or a version
+	// upgrade (a non-fatal "saved but not applied yet" warning instead). It waits
+	// briefly for another self-heal holding the gate — e.g. the one every panel
+	// start runs — instead of failing with a misleading "a backup is running".
 	var changed bool
-	perr := s.backups.WithBackupGuard(ctx, func(ctx context.Context) error {
-		var cerr error
-		changed, cerr = s.ensureBackupConfigured(ctx, cfg)
-		return cerr
-	})
+	var perr error
+	if release, ok := s.claimGateForConfigSave(ctx); ok {
+		perr = s.backups.WithBackupGuard(ctx, func(ctx context.Context) error {
+			var cerr error
+			changed, cerr = s.ensureBackupConfigured(ctx, cfg)
+			return cerr
+		})
+		release()
+	} else {
+		perr = errConfigSaveGateBusy()
+	}
 	if perr != nil {
 		s.audit(ctx, "configure_backup", "pgbackrest", "failure", "configure pgBackRest failed", core.CodeOf(perr))
 		ae, _ := toAPIError(perr)

@@ -3,9 +3,10 @@ import { render, screen, fireEvent, within, waitFor } from "@testing-library/rea
 import { RolesDatabases } from "./RolesDatabases";
 import { api } from "@/api/client";
 import type { DatabaseInfo, RoleInfo } from "@/api/types";
+import { toast } from "sonner";
 
 vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
 function db(name: string, over: Partial<DatabaseInfo> = {}): DatabaseInfo {
@@ -126,6 +127,19 @@ describe("RolesDatabases", () => {
     fireEvent.change(within(dialog).getByLabelText("Schema name"), { target: { value: "billing" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create schema" }));
     await waitFor(() => expect(create).toHaveBeenCalledWith("myapp", { name: "billing", owner: "app_owner" }));
+  });
+
+  it("surfaces the server's warning when the panel could not grant itself read access", async () => {
+    const warning = 'the panel could not grant itself read access to "myapp" (boom)';
+    vi.spyOn(api, "createSchema").mockResolvedValue({ ok: true, message: "created", data: { warning } });
+    stub({ dbs: [db("myapp")], roles: [role("app_owner", { can_login: false })] });
+    render(<RolesDatabases />);
+    const row = (await screen.findByText("myapp")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /schema/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Schema name"), { target: { value: "billing" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create schema" }));
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(warning));
   });
 
   it("requires typing the database name before the destructive drop confirms", async () => {
@@ -250,6 +264,29 @@ describe("RolesDatabases", () => {
     }));
   });
 
+  it("surfaces the server's warning when a grant could not extend the panel's read access", async () => {
+    const warning = 'the panel could not grant itself read access to "myapp" (lock timeout)';
+    vi.spyOn(api, "grant").mockResolvedValue({ ok: true, message: "granted", data: { warning } });
+    stub({ dbs: [db("myapp")], roles: [role("builder")] });
+    render(<RolesDatabases />);
+    const row = (await screen.findByText("builder")).closest("tr")!;
+    fireEvent.click(within(row).getByRole("button", { name: /configure access/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Create objects" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /grant access/i }));
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(warning));
+  });
+
+  it("says the new app's user can create tables (run migrations) before creating it", async () => {
+    stub();
+    render(<RolesDatabases />);
+    fireEvent.click(await screen.findByRole("button", { name: /new app/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/read and write data and create tables/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/run its own\s+migrations/i)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/read\/write user/i)).not.toBeInTheDocument();
+  });
+
   it("gates full ownership transfer behind a consequence confirmation", async () => {
     const grantSpy = vi.spyOn(api, "grant").mockResolvedValue({ ok: true, message: "owner changed" });
     stub({ dbs: [db("myapp")], roles: [role("new_owner", { can_login: false })] });
@@ -264,6 +301,8 @@ describe("RolesDatabases", () => {
     expect(grantSpy).not.toHaveBeenCalled();
     const confirm = await screen.findByRole("alertdialog");
     expect(within(confirm).getByText(/ability to alter and drop objects/i)).toBeInTheDocument();
+    expect(within(confirm).getByText(/still owned by postgres/i)).toBeInTheDocument();
+    expect(within(confirm).getByText(/objects owned by other roles and extension objects keep their owner/i)).toBeInTheDocument();
     fireEvent.click(within(confirm).getByRole("button", { name: "Transfer ownership" }));
     await waitFor(() => expect(grantSpy).toHaveBeenCalledWith({
       level: "owner", role: "new_owner", database: "myapp", schema: "public", creator: "",

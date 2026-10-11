@@ -77,6 +77,7 @@ import {
   PaginationPrevious,
 } from "@/components/ui/pagination";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Spinner as InlineSpinner } from "@/components/ui/spinner";
 import {
   Sheet,
   SheetContent,
@@ -177,6 +178,41 @@ function approx(n: number): string {
 
 function numericType(dataType: string): boolean {
   return /int|numeric|decimal|real|double|money|serial/.test(dataType);
+}
+
+/**
+ * Offered when a row fetch fails because the panel's own read-only role has no
+ * grant on the table (a database created or changed outside the panel's grant
+ * paths). Says exactly what the action does before it does it.
+ */
+function PanelReadRepair({ database, onGranted }: { database: string; onGranted: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const grant = async () => {
+    setBusy(true);
+    try {
+      await api.grantPanelRead(database);
+      toast.success(`The panel can now read ${database}.`);
+      onGranted();
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Could not grant panel read access.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-lg border p-3 text-sm">
+      <p className="min-w-0 flex-1 text-muted-foreground">
+        The panel can list the tables in <span className="font-medium text-foreground">{database}</span> but
+        isn&apos;t allowed to read their rows. Granting panel read access gives the panel&apos;s own read-only
+        role SELECT on every table in {database}, including tables created later. It grants no write access
+        and changes nothing for your apps.
+      </p>
+      <Button type="button" size="sm" onClick={grant} disabled={busy}>
+        {busy ? <InlineSpinner data-icon="inline-start" /> : null}
+        Grant panel read access
+      </Button>
+    </div>
+  );
 }
 
 export function Explorer() {
@@ -425,6 +461,9 @@ export function Explorer() {
             </div>
 
             {rowsError ? <ErrorNotice error={rowsError} /> : null}
+            {rowsError?.details?.repair === "panel_read" ? (
+              <PanelReadRepair database={db} onGranted={() => setRefreshTick((t) => t + 1)} />
+            ) : null}
 
             <ScrollArea className="rounded-lg border" style={{ maxHeight: "calc(100vh - 21rem)" }}>
               {loading && !data ? (
