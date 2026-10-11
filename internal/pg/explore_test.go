@@ -2,9 +2,11 @@ package pg
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/venkatesh-sekar/indiepg/internal/config"
@@ -180,4 +182,22 @@ func TestExploreRows_InvalidNames(t *testing.T) {
 	_, err := m.ExploreRows(context.Background(), "appdb", RowsRequest{Schema: "", Table: "users"})
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+}
+
+// "permission denied" on a row fetch is the panel's read role missing a grant,
+// not a broken query: it is tagged so the Data page can offer the repair.
+func TestRowsError_tagsMissingPanelGrant(t *testing.T) {
+	denied := &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied for table orders"}
+	err := rowsError("fetching rows failed", "appdb", fmt.Errorf("query: %w", denied))
+	var ce *core.Error
+	require.ErrorAs(t, err, &ce)
+	require.Equal(t, core.CodeExec, ce.Code)
+	require.Contains(t, ce.Message, "permission denied for table orders")
+	require.Equal(t, RepairPanelRead, ce.Details["repair"])
+	require.Contains(t, ce.Hint, `"appdb"`)
+
+	other := rowsError("fetching rows failed", "appdb", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"})
+	require.ErrorAs(t, other, &ce)
+	require.Nil(t, ce.Details)
+	require.Empty(t, ce.Hint)
 }

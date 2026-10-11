@@ -2,9 +2,11 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -141,6 +143,164 @@ func (m *Manager) AdminCreateReadonlyUser(ctx context.Context, username, passwor
 	return core.Ok(fmt.Sprintf("read-only user %q created on %q", username, database)).WithStatements(recorded...), nil
 }
 
+// ensurePanelRead grants the panel's own read-only role browse access to
+// database — CONNECT, USAGE/SELECT across every non-system schema, and
+// database-wide creator defaults so tables (and schemas) added later stay
+// readable. creators are roles the caller knows can create objects there; the
+// SQL also discovers the rest from the catalog (see admin.PanelReadAccess).
+//
+// It runs through the local peer-authenticated postgres path for the same reason
+// AdminGrant does: a database's objects may be owned by roles the panel's admin
+// role cannot inherit, and ALTER DEFAULT PRIVILEGES FOR ROLE requires membership
+// in the creating role. A re-run that finds nothing missing writes nothing.
+func (m *Manager) ensurePanelRead(ctx context.Context, database string, creators ...string) ([]string, error) {
+	stmts, err := admin.PanelReadAccess(database, ReadOnlyRole, creators...)
+	if err != nil {
+		return nil, err
+	}
+	return m.runPsqlStmtsTx(ctx, database, stmts)
+}
+
+// EnsurePanelRead repairs panel read access on an existing database. Databases
+// created before this grant existed — or adopted from outside the panel, or
+// whose app started creating objects as a new role — have no (or incomplete) ACL
+// for the panel's read-only role, which surfaces as "permission denied for table
+// ..." on the Data page even though the table tree lists fine (pg_catalog is
+// world-readable, so listing never needed a grant).
+func (m *Manager) EnsurePanelRead(ctx context.Context, database string) (core.Result, error) {
+	if err := core.ValidateCatalogName(database, "database"); err != nil {
+		return core.Result{}, err
+	}
+	if reservedDatabases[database] && database != defaultConnectDatabase {
+		return core.Result{}, core.ValidationError("database %q is a template and cannot be browsed", database)
+	}
+	recorded, err := m.ensurePanelRead(ctx, database)
+	if err != nil {
+		return core.Result{}, err
+	}
+	return core.Ok(fmt.Sprintf("panel read access ensured on %q", database)).
+		WithStatements(recorded...), nil
+}
+
+// replacedDatabasePrefix mirrors migrate.ReplacedName: an overwrite migration
+// keeps the original it is replacing under indiepg_replaced_<hash> until the
+// copy is verified, then drops it (or renames it back). It is mid-swap state,
+// not a database to browse.
+const replacedDatabasePrefix = "indiepg_replaced_"
+
+// panelReadDatabasesSQL lists every database the panel can browse: connectable,
+// valid (an interrupted DROP DATABASE leaves datconnlimit -2, and connecting to
+// such a database fails), non-template databases, minus the originals an
+// overwrite migration is holding aside.
+const panelReadDatabasesSQL = `
+SELECT datname FROM pg_catalog.pg_database
+WHERE datallowconn AND datconnlimit <> -2 AND NOT datistemplate
+  AND NOT starts_with(datname, '` + replacedDatabasePrefix + `')
+ORDER BY datname`
+
+// databaseBrowseableSQL re-checks one database against panelReadDatabasesSQL's
+// connectability rules.
+const databaseBrowseableSQL = `
+SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database
+               WHERE datname = $1 AND datallowconn AND datconnlimit <> -2)`
+
+// EnsurePanelReadAll runs EnsurePanelRead on every browseable database. It is
+// the self-heal for installs whose databases predate the grant (or were
+// restored from such a backup): it runs at serve start and after a restore, so
+// an upgraded box is repaired by the restart alone. One database failing does
+// not stop the rest; the failures are returned keyed by database, and err is
+// only set when the databases cannot be listed at all.
+func (m *Manager) EnsurePanelReadAll(ctx context.Context) (repaired []string, failed map[string]error, err error) {
+	names, err := m.panelReadDatabases(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	repaired, failed = m.ensurePanelReadEach(ctx, names)
+	return repaired, failed, nil
+}
+
+// panelReadDatabases lists the connectable, non-template databases.
+func (m *Manager) panelReadDatabases(ctx context.Context) ([]string, error) {
+	pool := m.PrivPool()
+	if pool == nil {
+		return nil, notConnected()
+	}
+	rows, err := pool.Query(ctx, panelReadDatabasesSQL)
+	if err != nil {
+		return nil, core.InternalError("pg: listing databases").Wrap(err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, core.InternalError("pg: scanning database row").Wrap(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, core.InternalError("pg: reading databases").Wrap(err)
+	}
+	return names, nil
+}
+
+// ensurePanelReadEach applies ensurePanelRead to each named database,
+// collecting per-database failures instead of stopping at the first. A database
+// that stopped being browseable after it was listed — renamed, dropped, or
+// closed to connections mid-heal, which is exactly what a migration's overwrite
+// swap does (it takes no lock this heal could see) — is skipped, not reported:
+// there is nothing to repair on it.
+func (m *Manager) ensurePanelReadEach(ctx context.Context, names []string) ([]string, map[string]error) {
+	var repaired []string
+	failed := map[string]error{}
+	for _, name := range names {
+		if _, err := m.ensurePanelRead(ctx, name); err != nil {
+			if !m.databaseBrowseable(ctx, name) {
+				m.log.Info("skipped panel read access on a database that is no longer connectable", "database", name)
+				continue
+			}
+			failed[name] = err
+			continue
+		}
+		repaired = append(repaired, name)
+	}
+	return repaired, failed
+}
+
+// databaseBrowseable reports whether a database still exists and accepts
+// connections. When that cannot be checked it answers true, so the original
+// failure is still reported.
+func (m *Manager) databaseBrowseable(ctx context.Context, name string) bool {
+	pool := m.PrivPool()
+	if pool == nil {
+		return true
+	}
+	var ok bool
+	if err := pool.QueryRow(ctx, databaseBrowseableSQL, name).Scan(&ok); err != nil {
+		return true
+	}
+	return ok
+}
+
+// withPanelRead makes a just-created database (or schema) browseable by the
+// panel. The object already exists when this runs — CREATE DATABASE cannot
+// share a transaction with the grants — so a grant failure must not turn the
+// call into an error: the operator would be told the database was not created
+// when it was. The result instead stays successful and carries a warning that
+// names the repair.
+func (m *Manager) withPanelRead(ctx context.Context, res core.Result, database string, creators ...string) core.Result {
+	recorded, err := m.ensurePanelRead(ctx, database, creators...)
+	if err != nil {
+		m.log.Warn("could not grant the panel read access to a database it created",
+			"database", database, "error", err.Error())
+		return res.
+			WithData("warning", fmt.Sprintf(
+				"the panel could not grant itself read access to %q (%s); its tables will not open on the Data page until you use \"Grant panel read access\" there",
+				database, firstLine(err.Error())))
+	}
+	return res.WithStatements(append(res.Statements, recorded...)...)
+}
+
 // AdminCreateDatabase creates a database (optionally owned by owner). CREATE
 // DATABASE is non-transactional, so it runs as a single statement.
 func (m *Manager) AdminCreateDatabase(ctx context.Context, name, owner string) (core.Result, error) {
@@ -169,7 +329,18 @@ func (m *Manager) AdminCreateDatabase(ctx context.Context, name, owner string) (
 		return core.Result{}, err
 	}
 	recorded = append(recorded, dbRecorded)
-	return core.Ok(fmt.Sprintf("database %q created", name)).WithStatements(recorded...), nil
+
+	// A database the panel creates must be readable by the panel. Without this
+	// the Data page lists the new database's tables (from pg_catalog) and then
+	// fails every row fetch with "permission denied". The owner (or, with none,
+	// the admin role that ran CREATE DATABASE) is the role that will create its
+	// objects.
+	creator := owner
+	if creator == "" {
+		creator = AdminRole
+	}
+	res := core.Ok(fmt.Sprintf("database %q created", name)).WithStatements(recorded...)
+	return m.withPanelRead(ctx, res, name, creator), nil
 }
 
 // AdminCreateSchema creates a schema inside database in one transaction. The
@@ -199,7 +370,10 @@ func (m *Manager) AdminCreateSchema(ctx context.Context, database, name, owner s
 	if err != nil {
 		return core.Result{}, err
 	}
-	return core.Ok(fmt.Sprintf("schema %q created in %q", name, database)).WithStatements(recorded...), nil
+	// The new schema needs USAGE for the panel's read role, and its owner is the
+	// role that will create objects in it.
+	res := core.Ok(fmt.Sprintf("schema %q created in %q", name, database)).WithStatements(recorded...)
+	return m.withPanelRead(ctx, res, database, owner), nil
 }
 
 // AdminNewApp materializes a full "new app" bundle: an owner group role, a
@@ -294,7 +468,9 @@ func (m *Manager) AdminNewApp(ctx context.Context, plan admin.NewAppPlan) (core.
 		return core.Result{}, err
 	}
 	stmts = append(stmts, rwCreate)
-	rwGrants, err := admin.Grant(admin.AccessReadwrite, plan.ReadwriteUser, plan.Database, schema)
+	// Create-level, not plain readwrite: the app runs its migrations as this
+	// user, and on PG15+ public grants no CREATE to PUBLIC.
+	rwGrants, err := admin.Grant(admin.NewAppUserAccess, plan.ReadwriteUser, plan.Database, schema)
 	if err != nil {
 		return core.Result{}, err
 	}
@@ -340,7 +516,14 @@ func (m *Manager) AdminNewApp(ctx context.Context, plan admin.NewAppPlan) (core.
 	}
 	recorded = append(recorded, rec3...)
 
-	return core.Ok(fmt.Sprintf("app %q provisioned", plan.Database)).WithStatements(recorded...), nil
+	// 4. Panel read access. The steps above wire up the operator's own
+	// <db>_readonly credential; this wires up the panel's internal read role, so
+	// the database the panel just provisioned is actually browseable in the UI.
+	// The app's tables will be created by the read-write user or the owner role,
+	// and default privileges only fire for the role that creates an object, so
+	// both are named explicitly.
+	res := core.Ok(fmt.Sprintf("app %q provisioned", plan.Database)).WithStatements(recorded...)
+	return m.withPanelRead(ctx, res, plan.Database, plan.ReadwriteUser, plan.OwnerRole), nil
 }
 
 // AdminGrant applies an access grant. Existing-object ACLs and the named object
@@ -350,10 +533,19 @@ func (m *Manager) AdminGrant(ctx context.Context, level admin.AccessLevel, role,
 	if reservedRoles[role] {
 		return core.Result{}, core.ValidationError("role %q is managed by indiepg and cannot be modified", role)
 	}
+	// Owner access also hands the role every postgres-owned user object in the
+	// database. On the maintenance database and the templates (copied into every
+	// new database) that would give an app role control over the cluster's own
+	// objects, so ownership there is never transferred.
+	if level == admin.AccessOwner && reservedDatabases[database] {
+		return core.Result{}, core.ValidationError("ownership of %q stays with postgres", database).
+			WithHint("create a dedicated database for the app and grant owner access on that")
+	}
 	stmts, err := admin.Grant(level, role, database, schema)
 	if err != nil {
 		return core.Result{}, err
 	}
+	creators := []string{creator}
 	if level != admin.AccessOwner {
 		defaults, err := admin.GrantDefaultPrivileges(level, creator, schema, role)
 		if err != nil {
@@ -361,11 +553,23 @@ func (m *Manager) AdminGrant(ctx context.Context, level admin.AccessLevel, role,
 		}
 		stmts = append(stmts, defaults...)
 	}
+	if level == admin.AccessCreate || level == admin.AccessOwner {
+		creators = append(creators, role)
+	}
 	recorded, err := m.runPsqlStmtsTx(ctx, database, stmts)
 	if err != nil {
 		return core.Result{}, err
 	}
-	return core.Ok(fmt.Sprintf("granted %s on %q to %q", level, database, role)).WithStatements(recorded...), nil
+	// Keep the panel able to read what this grant lets the app create. Granting
+	// CREATE or ownership introduces a new object creator (typically the app role
+	// a migrated database is handed to), and the named creator is one by
+	// definition; without creator defaults for them, every table the app adds
+	// afterwards would be invisible on the Data page. It runs after, not inside,
+	// the operator's grant: it touches every schema and table in the database, so
+	// unrelated app DDL contention could otherwise roll back the grant that was
+	// asked for. A failure here only adds a warning naming the repair.
+	res := core.Ok(fmt.Sprintf("granted %s on %q to %q", level, database, role)).WithStatements(recorded...)
+	return m.withPanelRead(ctx, res, database, creators...), nil
 }
 
 // AdminRevoke removes an access grant and the same creator-scoped defaults,
@@ -413,6 +617,15 @@ func (m *Manager) AdminRotatePassword(ctx context.Context, role, password string
 
 // AdminDropRole drops a role after a typed-name confirmation. The panel's own
 // login roles are refused.
+//
+// The panel's read access installs default privileges FOR every role that can
+// create objects (admin.PanelReadAccess), and each such entry keeps its creator
+// referenced. Those entries are the panel's own bookkeeping, not something the
+// operator set up, so they are removed first, in every connectable database;
+// otherwise dropping any former app role would fail with "N objects in database
+// ...". Anything else still depending on the role (objects it owns, privileges
+// granted to it, defaults the operator configured) keeps blocking the drop, and
+// the error says how to clear it.
 func (m *Manager) AdminDropRole(ctx context.Context, role, confirm string) (core.Result, error) {
 	if reservedRoles[role] {
 		return core.Result{}, core.ValidationError("role %q is managed by indiepg and cannot be dropped", role)
@@ -425,11 +638,70 @@ func (m *Manager) AdminDropRole(ctx context.Context, role, confirm string) (core
 	if pool == nil {
 		return core.Result{}, notConnected()
 	}
-	recorded, err := m.runStmtsTx(ctx, pool, []string{stmt})
+	revoke, err := admin.RevokePanelReadDefaults(role, ReadOnlyRole)
 	if err != nil {
 		return core.Result{}, err
 	}
-	return core.Ok(fmt.Sprintf("role %q dropped", role)).WithStatements(recorded...), nil
+	databases, err := m.panelReadDatabases(ctx)
+	if err != nil {
+		return core.Result{}, err
+	}
+	var revoked []string
+	for _, db := range databases {
+		if _, err := m.runPsqlStmtsTx(ctx, db, []string{revoke}); err != nil {
+			m.restorePanelReadDefaults(ctx, role, revoked)
+			return core.Result{}, core.ExecError("removing the panel's default privileges for role %q in database %q failed: %s",
+				role, db, firstLine(err.Error())).Wrap(err)
+		}
+		revoked = append(revoked, db)
+	}
+	if _, err := pool.Exec(ctx, stmt); err != nil {
+		// The role stays, and so must the panel's read access to what it creates
+		// from now on: put back the defaults removed above.
+		m.restorePanelReadDefaults(ctx, role, revoked)
+		return core.Result{}, dropRoleError(role, err)
+	}
+	return core.Ok(fmt.Sprintf("role %q dropped", role)).WithStatements(stmt), nil
+}
+
+// restorePanelReadDefaults re-applies the panel's read access (creator defaults
+// included) for role in each database, after a role drop that removed them
+// failed. Best effort on a context detached from the request's: a database it
+// misses only needs "Grant panel read access" on the Data page, which the log
+// says.
+func (m *Manager) restorePanelReadDefaults(ctx context.Context, role string, databases []string) {
+	if len(databases) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
+	defer cancel()
+	for _, db := range databases {
+		if _, err := m.ensurePanelRead(ctx, db, role); err != nil {
+			m.log.Warn("could not restore the panel's read access after a failed role drop; use \"Grant panel read access\" on the Data page",
+				"database", db, "role", role, "error", err.Error())
+		}
+	}
+}
+
+// dependentObjectsStillExist is SQLSTATE 2BP01.
+const dependentObjectsStillExist = "2BP01"
+
+// dropRoleError renders a failed DROP ROLE. When other objects still depend on
+// the role, Postgres lists them (per database) in the error DETAIL; that list is
+// the actionable part, so it is kept, with a hint naming the fix.
+func dropRoleError(role string, err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == dependentObjectsStillExist {
+		msg := pgErr.Message
+		if pgErr.Detail != "" {
+			msg += ": " + strings.Join(strings.Fields(pgErr.Detail), " ")
+		}
+		return core.ExecError("admin statement failed: %s", msg).
+			WithHint(fmt.Sprintf("in each database listed, move or remove what still references %s first: "+
+				"REASSIGN OWNED BY %s TO <new owner>; then DROP OWNED BY %s; (DROP OWNED also drops the objects it still owns and revokes its privileges)",
+				core.QuoteIdent(role), core.QuoteIdent(role), core.QuoteIdent(role)))
+	}
+	return core.ExecError("admin statement failed: %s", firstLine(redactPasswordLiteral(err.Error())))
 }
 
 // terminateBackendsSQL disconnects all sessions on a database (other than this

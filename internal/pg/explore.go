@@ -2,11 +2,37 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
+
+// insufficientPrivilege is SQLSTATE 42501.
+const insufficientPrivilege = "42501"
+
+// RepairPanelRead is the error detail value ("repair" key) that tells the SPA a
+// failure is the panel's read role lacking a grant, which the "Grant panel read
+// access" action (Manager.EnsurePanelRead) fixes.
+const RepairPanelRead = "panel_read"
+
+// rowsError wraps a row-fetch failure. "permission denied" is the panel's read
+// role missing a grant on a database created or changed outside the grant
+// paths; it is tagged so the Data page can offer the one-click repair instead of
+// a bare SQL error.
+func rowsError(what, database string, err error) error {
+	out := core.ExecError("%s: %s", what, firstLine(err.Error()))
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == insufficientPrivilege {
+		return out.
+			WithHint(fmt.Sprintf("the panel's read-only role has no read access to this table; grant it panel read access to %q (SELECT only, no write access)", database)).
+			WithDetail("repair", RepairPanelRead)
+	}
+	return out
+}
 
 // The table explorer: server-side filtered/sorted/paginated row browsing for
 // the Data page. Everything here rides the read-only path (indiepg_readonly
@@ -195,7 +221,7 @@ func (m *Manager) ExploreRows(ctx context.Context, database string, req RowsRequ
 
 	rows, err := conn.Query(ctx, rowsSQL, args...)
 	if err != nil {
-		return nil, core.ExecError("fetching rows failed: %s", firstLine(err.Error()))
+		return nil, rowsError("fetching rows failed", database, err)
 	}
 	defer rows.Close()
 
@@ -203,7 +229,7 @@ func (m *Manager) ExploreRows(ctx context.Context, database string, req RowsRequ
 	for rows.Next() {
 		vals, err := rows.Values()
 		if err != nil {
-			return nil, core.ExecError("reading row failed: %s", firstLine(err.Error()))
+			return nil, rowsError("reading row failed", database, err)
 		}
 		row := make([]any, len(vals))
 		for i, v := range vals {
@@ -212,7 +238,7 @@ func (m *Manager) ExploreRows(ctx context.Context, database string, req RowsRequ
 		page.Rows = append(page.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, core.ExecError("reading rows failed: %s", firstLine(err.Error()))
+		return nil, rowsError("reading rows failed", database, err)
 	}
 	page.RowCount = len(page.Rows)
 
@@ -221,7 +247,7 @@ func (m *Manager) ExploreRows(ctx context.Context, database string, req RowsRequ
 	// paying a full COUNT(*) on a huge table.
 	var counted int64
 	if err := conn.QueryRow(ctx, countSQL, args...).Scan(&counted); err != nil {
-		return nil, core.ExecError("counting rows failed: %s", firstLine(err.Error()))
+		return nil, rowsError("counting rows failed", database, err)
 	}
 	switch {
 	case counted <= exploreCountCap:

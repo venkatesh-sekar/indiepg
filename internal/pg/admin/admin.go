@@ -35,10 +35,18 @@ const (
 	// It lets an application create tables, indexes, sequences and other objects
 	// without making it the schema or database owner.
 	AccessCreate AccessLevel = "create"
-	// AccessOwner re-points database ownership (ALTER DATABASE ... OWNER TO)
-	// and makes the role the owning role of the schema.
+	// AccessOwner re-points database ownership (ALTER DATABASE ... OWNER TO),
+	// makes the role the owning role of the schema, and hands it the user
+	// objects in the database that are still owned by postgres.
 	AccessOwner AccessLevel = "owner"
 )
+
+// NewAppUserAccess is the access level of the login user the one-click "new
+// app" bundle hands to the application. It must include CREATE on public: an
+// app runs its own migrations as this user, and since PostgreSQL 15 the public
+// schema no longer grants CREATE to PUBLIC, so plain readwrite would make the
+// first CREATE TABLE fail with "permission denied for schema public".
+const NewAppUserAccess = AccessCreate
 
 // ParseAccessLevel parses an access level string, returning a typed
 // *core.Error with CodeValidation for unknown values.
@@ -288,13 +296,24 @@ func defaultPrivileges(level AccessLevel, creator, schema, grantee string, grant
 }
 
 // grantOwner returns the statements re-pointing database and schema ownership
-// to a (validated) role.
-func grantOwner(role, database, schema string) []string {
+// to a (validated) role, then handing it every user object in the database that
+// is still owned by PanelReadSuperuser (postgres). Without that last step, data
+// imported into a postgres-owned database (or restored with --no-owner) stays
+// postgres-owned, and the new owner still cannot ALTER, or even read, tables
+// outside the schema named here. Objects owned by any other role, extension
+// members and system schemas are left alone (see ReassignObjects). The caller
+// runs the statements in the target database, in one transaction.
+func grantOwner(role, database, schema string) ([]string, error) {
+	reassign, err := ReassignObjects(PanelReadSuperuser, role)
+	if err != nil {
+		return nil, err
+	}
 	r := core.QuoteIdent(role)
 	return []string{
 		fmt.Sprintf("ALTER DATABASE %s OWNER TO %s;", core.QuoteIdent(database), r),
 		fmt.Sprintf("ALTER SCHEMA %s OWNER TO %s;", core.QuoteIdent(schema), r),
-	}
+		reassign,
+	}, nil
 }
 
 // Grant builds the ordered statement set granting level access on
@@ -312,7 +331,7 @@ func Grant(level AccessLevel, role, database, schema string) ([]string, error) {
 		stmts := grantReadwrite(role, database, schema)
 		return append(stmts, fmt.Sprintf("GRANT CREATE ON SCHEMA %s TO %s;", core.QuoteIdent(schema), core.QuoteIdent(role))), nil
 	case AccessOwner:
-		return grantOwner(role, database, schema), nil
+		return grantOwner(role, database, schema)
 	default:
 		// Unreachable: validateGrantArgs rejects unknown levels.
 		return nil, core.ValidationError("unknown access level %q", string(level))
@@ -465,7 +484,8 @@ func DropExtension(name, confirmTyped string) (string, error) {
 }
 
 // NewAppPlan describes the one-click "new app" bundle: a database owned by a
-// dedicated owner role, a read-write login user, and a read-only login user.
+// dedicated owner role, the app's login user (read-write plus CREATE on public,
+// so its migrations can create tables), and a read-only login user.
 type NewAppPlan struct {
 	Database      string
 	OwnerRole     string
@@ -478,7 +498,9 @@ type NewAppPlan struct {
 // BuildNewApp returns the ordered statements that materialize a NewAppPlan:
 //  1. the owner (NOLOGIN) role,
 //  2. the database owned by it,
-//  3. the read-write login user with read-write grants,
+//  3. the app's login user with create-level grants (read-write plus CREATE on
+//     the schema: since PostgreSQL 15 public no longer grants CREATE to PUBLIC,
+//     so without it the app could not run its own migrations),
 //  4. the read-only login user with grants on existing objects,
 //  5. default privileges so future objects the read-write user creates are
 //     automatically readable by the read-only user.
@@ -529,12 +551,16 @@ func BuildNewApp(p NewAppPlan) ([]string, error) {
 		fmt.Sprintf("CREATE DATABASE %s OWNER %s;",
 			core.QuoteIdent(p.Database), core.QuoteIdent(p.OwnerRole)),
 	)
-	// 3. Read-write login user.
+	// 3. The app's login user: read-write plus CREATE on the schema.
 	stmts = append(stmts,
 		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD %s;",
 			core.QuoteIdent(p.ReadwriteUser), core.QuoteLiteral(p.ReadwritePass)),
 	)
-	stmts = append(stmts, grantReadwrite(p.ReadwriteUser, p.Database, schema)...)
+	rwGrants, err := Grant(NewAppUserAccess, p.ReadwriteUser, p.Database, schema)
+	if err != nil {
+		return nil, err
+	}
+	stmts = append(stmts, rwGrants...)
 	// 4. Read-only login user.
 	stmts = append(stmts,
 		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD %s;",

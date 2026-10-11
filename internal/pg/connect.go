@@ -181,9 +181,10 @@ func (m *Manager) openPool(ctx context.Context, c connConfig, maxConns int32) (*
 // installed per role are unit-testable.
 //
 // For pools that connect as the read-only role (the main read pool and any
-// transient per-database read pool), two hooks are installed as
-// defense-in-depth behind the authoritative boundary, which is the role's lack
-// of write privilege (see provisionSQL):
+// transient per-database read pool), two hooks keep every connection in
+// read-only mode — one of the two required layers of the read-only boundary,
+// next to the role's lack of write privilege (see provisionSQL; privileges
+// alone do not stop a SECURITY DEFINER function the role may call):
 //   - AfterConnect sets default_transaction_read_only on each NEW connection.
 //     It runs once per physical connection, not on reuse.
 //   - AfterRelease resets session state every time a connection returns to the

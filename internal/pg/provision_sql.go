@@ -10,16 +10,28 @@ import (
 // provisionSQL builds the idempotent SQL run during Provision to create the two
 // dedicated panel roles and enable pg_stat_statements.
 //
-// Read-only safety model (the core invariant from the design doc, §4.3/§7):
-// the DB-level read-only boundary is PRIVILEGE DENIAL, not a GUC. The read-only
-// role is granted ONLY SELECT/USAGE/CONNECT (those grants live in the admin pkg
-// when databases are browsed); it is never given any write capability and is
-// never made a member of a writing role. Because it lacks the privilege, even a
-// bug in the UI guard cannot turn a SELECT into an UPDATE/DELETE — the server
-// rejects the write for want of permission, regardless of any session GUC the
-// role could flip. The default_transaction_read_only GUC set below is therefore
-// DEFENSE-IN-DEPTH only (the role can reset it in its own session), never the
-// primary control.
+// Read-only safety model (the core invariant from the design doc, §4.3/§7). The
+// DB-level read-only boundary has two REQUIRED layers:
+//
+//  1. PRIVILEGE DENIAL. The read-only role is granted ONLY SELECT/USAGE/CONNECT
+//     (per database, built by admin.PanelReadAccess and applied by every
+//     database-creating path — panel create/new-app/schema, migration imports —
+//     plus the serve-start and post-restore self-heal and the Data page repair);
+//     it is never given a write privilege and is never made a member of a
+//     writing role. A direct INSERT/UPDATE/DELETE/DDL is refused for want of
+//     permission, whatever session GUC the role flips.
+//  2. A READ ONLY TRANSACTION. Privilege denial does not cover code that runs
+//     with someone else's privileges: USAGE on an app schema lets the role call
+//     its functions (EXECUTE is PUBLIC by default), and a SECURITY DEFINER
+//     function writes as its owner. Only a read-only transaction stops that, so
+//     every read path runs the role's SQL inside one (beginReadTx: BEGIN READ
+//     ONLY, always rolled back — a transaction cannot be switched back to
+//     read-write once a query has run, not even by the function itself), and
+//     the role's pools additionally pin default_transaction_read_only on every
+//     connection (poolConfig). The ALTER ROLE ... SET below makes the same
+//     default stick for any other session of the role. None of these is
+//     optional: a read path that ran the role's SQL outside a READ ONLY
+//     transaction would let it write through any such function.
 //
 // Hardening runs ONLY against the panel-managed `postgres` database (the DB
 // Provision dials). On PostgreSQL <= 14 the public schema grants CREATE to the
@@ -51,11 +63,15 @@ func provisionSQL() ([]string, error) {
 	stmts := []string{
 		// Read-only login role. Created idempotently via a DO block so re-running
 		// Provision is safe. It logs in but is intentionally given no write
-		// privileges; per-database SELECT grants are applied when databases are
-		// browsed. Marking it explicitly NOSUPERUSER/NOCREATEDB/NOCREATEROLE makes
-		// the read-only intent unmistakable even if the role pre-existed.
-		// NOINHERIT (set below) plus never granting it membership in a writing role
-		// is what makes privilege denial — not the session GUC — the real boundary.
+		// privileges; the per-database SELECT/USAGE grants that make a database
+		// browseable are applied separately (admin.PanelReadAccess) when that
+		// database is created, imported, or repaired — creating this role grants
+		// it nothing on its own. Marking it explicitly NOSUPERUSER/NOCREATEDB/
+		// NOCREATEROLE makes the read-only intent unmistakable even if the role
+		// pre-existed.
+		// NOINHERIT plus never granting it membership in a writing role keeps it
+		// from acquiring write privileges; the read-only transaction (see the doc
+		// comment) covers code that runs with another role's privileges.
 		fmt.Sprintf(
 			`DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN
@@ -79,13 +95,13 @@ END $$;`,
 END $$;`,
 			core.QuoteLiteral(AdminRole), adQ, adQ,
 		),
-		// DEFENSE-IN-DEPTH (secondary): default the read-only role's sessions to a
-		// read-only transaction state. This is a self-resettable USERSET GUC, so it
-		// is NOT the authoritative control — the role could flip it off in its own
-		// session. The authoritative DB-level boundary is privilege denial (the role
-		// is granted only SELECT/USAGE/CONNECT and holds no write privilege to
-		// exploit); this GUC merely turns an accidental write into an early, clear
-		// error before it even reaches a permission check.
+		// Default the read-only role's sessions to read-only transactions. This is
+		// a USERSET GUC the role can flip in its own session, so on its own it is
+		// not a boundary; the panel's read paths therefore also open every
+		// transaction READ ONLY explicitly (beginReadTx) and re-pin this default on
+		// each pooled connection. Together with privilege denial that is what keeps
+		// a SECURITY DEFINER function in an app schema from writing through the
+		// role (see the doc comment).
 		fmt.Sprintf(`ALTER ROLE %s SET default_transaction_read_only = on;`, roQ),
 		// HARDENING (authoritative boundary): strip the latent CREATE capability the
 		// read-only role inherits via the PUBLIC pseudo-role, so that even if the GUC

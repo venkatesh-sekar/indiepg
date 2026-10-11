@@ -186,10 +186,17 @@ func TestGrant(t *testing.T) {
 	t.Run("owner", func(t *testing.T) {
 		got, err := Grant(AccessOwner, "owner_role", "appdb", "public")
 		require.NoError(t, err)
-		require.Equal(t, []string{
-			`ALTER DATABASE "appdb" OWNER TO "owner_role";`,
-			`ALTER SCHEMA "public" OWNER TO "owner_role";`,
-		}, got)
+		require.Len(t, got, 3)
+		require.Equal(t, `ALTER DATABASE "appdb" OWNER TO "owner_role";`, got[0])
+		require.Equal(t, `ALTER SCHEMA "public" OWNER TO "owner_role";`, got[1])
+		want, err := ReassignObjects(PanelReadSuperuser, "owner_role")
+		require.NoError(t, err)
+		require.Equal(t, want, got[2], "postgres-owned user objects follow the new owner")
+	})
+	t.Run("owner refuses a role name carrying the reassign tag", func(t *testing.T) {
+		_, err := Grant(AccessOwner, "x"+reassignTag, "appdb", "public")
+		require.Error(t, err)
+		require.Equal(t, core.CodeValidation, core.CodeOf(err))
 	})
 	t.Run("invalid level", func(t *testing.T) {
 		_, err := Grant(AccessLevel("god"), "r", "appdb", "public")
@@ -470,6 +477,10 @@ func TestBuildNewApp(t *testing.T) {
 	joined := strings.Join(got, "\n")
 	// Read-write user gets write privileges.
 	require.Contains(t, joined, `GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "public" TO "shop_rw";`)
+	// The app user runs its own migrations: on PG15+ public grants no CREATE to
+	// PUBLIC, so it needs an explicit CREATE grant (and only it, not the ro user).
+	require.Contains(t, joined, `GRANT CREATE ON SCHEMA "public" TO "shop_rw";`)
+	require.NotContains(t, joined, `GRANT CREATE ON SCHEMA "public" TO "shop_ro";`)
 	// Read-only user is created and granted SELECT.
 	require.Contains(t, joined, `CREATE ROLE "shop_ro" LOGIN PASSWORD 'ropass';`)
 	// Future objects the read-write user creates must be readable by the
