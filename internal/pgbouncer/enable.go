@@ -252,6 +252,11 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		return nil
 	}
 	rollbackApplied := func(applyErr error) error {
+		// Fresh budget: the failed step may have exhausted or cancelled ctx (a
+		// request whose client went away), and a rollback killed midway would
+		// leave PgBouncer down.
+		ctx, cancel := rollbackContext(ctx)
+		defer cancel()
 		if err := rollbackFiles(); err != nil {
 			return core.InternalError("pgbouncer: apply failed and restoring the previous managed files also failed; PgBouncer may be down").Wrap(err)
 		}
@@ -332,7 +337,9 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		// saveSettings succeeded immediately above, so return the editable
 		// settings to the same previous version as the restored files/service,
 		// even if the managed files themselves happened to be unchanged.
-		if restoreErr := saveSettings(ctx, state, previous); restoreErr != nil {
+		rctx, cancel := rollbackContext(ctx)
+		defer cancel()
+		if restoreErr := saveSettings(rctx, state, previous); restoreErr != nil {
 			return res, core.InternalError("pgbouncer: enabling state could not be persisted and restoring the previous settings also failed").Wrap(restoreErr)
 		}
 		return res, rollbackErr

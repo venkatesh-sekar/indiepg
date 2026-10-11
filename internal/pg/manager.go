@@ -48,9 +48,18 @@ const defaultConnectDatabase = "postgres"
 // serviceName is the systemd unit for the managed Postgres.
 const serviceName = "postgresql"
 
-// commandTimeout bounds individual provisioning shell commands so a wedged apt
-// or systemctl cannot hang the panel forever.
+// commandTimeout bounds individual provisioning shell commands so a wedged
+// systemctl / pg_ctlcluster / psql cannot hang the panel forever.
 const commandTimeout = 10 * time.Minute
+
+// aptCommandTimeout bounds one `apt-get update` / `apt-get install`. apt is the
+// slowest provisioning step and the one most at the mercy of the host: dpkg
+// fsyncs every unpacked file, so a server package on a slow or shared disk (or
+// a slow mirror) can legitimately take well over commandTimeout. Killing apt
+// mid-unpack leaves dpkg half-configured, which is worse than waiting, so apt
+// gets a longer — still finite — bound while every other command keeps the
+// tighter commandTimeout that catches a genuinely wedged service manager.
+const aptCommandTimeout = 30 * time.Minute
 
 // Manager owns the native Postgres and its connection pools.
 //
@@ -378,7 +387,7 @@ func (m *Manager) runPsql(ctx context.Context, database, sql string) (string, er
 	res, err := m.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    "postgres",
-		Args:      []string{"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", database, "-c", sql},
+		Args:      []string{"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", core.LibpqDBName(database), "-c", sql},
 		Timeout:   commandTimeout,
 		Sensitive: statementHasSecret(sql),
 	})
@@ -414,7 +423,7 @@ func (m *Manager) runPsqlStmtsTx(ctx context.Context, database string, stmts []s
 	res, err := m.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    "postgres",
-		Args:      []string{"-v", "ON_ERROR_STOP=1", "-qX", "--single-transaction", "-d", database, "--file=-"},
+		Args:      []string{"-v", "ON_ERROR_STOP=1", "-qX", "--single-transaction", "-d", core.LibpqDBName(database), "--file=-"},
 		Stdin:     script,
 		Timeout:   commandTimeout,
 		Sensitive: statementHasSecret(script),

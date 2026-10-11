@@ -582,3 +582,62 @@ func requireOrder(t *testing.T, got []string, want ...string) {
 	}
 	require.Equal(t, len(want), i, "calls %v did not contain ordered subsequence %v", got, want)
 }
+
+// cancelOnFailRunner cancels the caller's context when the matched command
+// first runs (and fails it), then — like the real runner — refuses any command
+// started on a done context.
+type cancelOnFailRunner struct {
+	base   *exec.FakeRunner
+	match  string
+	cancel context.CancelFunc
+	fired  bool
+}
+
+func (r *cancelOnFailRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return exec.RunResult{ExitCode: -1}, core.ExecError("command cancelled by the caller").Wrap(err)
+	}
+	res, err := r.base.Run(ctx, spec)
+	if !r.fired && strings.Contains(argvOf(spec), r.match) {
+		r.fired = true
+		r.cancel()
+		return exec.RunResult{ExitCode: -1}, core.ExecError("killed midway: %s", r.match)
+	}
+	return res, err
+}
+
+func (r *cancelOnFailRunner) DryRun() bool { return r.base.DryRun() }
+
+// The rollback must complete even when the caller's context ended during the
+// failed step (a request whose client went away): running the rollback restart
+// on that spent context failed at once and left PgBouncer down.
+func TestEnable_RollbackRunsOnExpiredParent(t *testing.T) {
+	base := exec.NewFakeRunner()
+	base.On("is-active pgbouncer", exec.FakeResponse{Stdout: "active\n"})
+	m := New(Options{
+		Runner: base, Logger: core.Discard(),
+		ConfDir: t.TempDir(), SystemdDir: t.TempDir(),
+	})
+	m.hostAddrs = func() ([]string, error) { return []string{"127.0.0.1", "10.0.0.5"}, nil }
+	state := newFakeState()
+	_, err := m.Enable(context.Background(), okSource(), state, okParams())
+	require.NoError(t, err)
+	before, err := os.ReadFile(m.ConfigPath())
+	require.NoError(t, err)
+
+	base.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.runner = &cancelOnFailRunner{base: base, match: "systemctl restart pgbouncer", cancel: cancel}
+	changed := okParams()
+	changed.ListenAddr = "10.0.0.5"
+	_, err = m.Enable(ctx, okSource(), state, changed)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "automatically rolled back",
+		"the rollback restart must succeed on a fresh context, not fail on the cancelled one")
+	after, readErr := os.ReadFile(m.ConfigPath())
+	require.NoError(t, readErr)
+	require.Equal(t, before, after)
+	require.Equal(t, 2, strings.Count(allArgv(base), "systemctl restart pgbouncer"),
+		"the failed restart must be followed by the rollback restart")
+}

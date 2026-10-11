@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -224,4 +225,83 @@ func TestRestartWithRollback_NoRollbackOnSuccess(t *testing.T) {
 	}
 	require.True(t, probed,
 		"even a clean restart must verify Postgres actually came back up, not trust the systemd exit code")
+}
+
+// ctxStrictRunner behaves like the real runner with respect to contexts: any
+// command started on a done context fails, and a `systemctl restart` takes
+// restartDelay, failing if its context ends first (the restart killed midway).
+// onFirstRestart runs as the first restart begins (e.g. to expire the caller's
+// context mid-restart); failFirstRestart makes that restart fail on its own.
+type ctxStrictRunner struct {
+	*exec.FakeRunner
+	restartDelay     time.Duration
+	failFirstRestart bool
+	onFirstRestart   func()
+	restarts         int
+}
+
+func (r *ctxStrictRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return exec.RunResult{ExitCode: -1}, core.ExecError("command cancelled by the caller: %s", spec.Name).Wrap(err)
+	}
+	if spec.Name == "systemctl" && len(spec.Args) > 0 && spec.Args[0] == "restart" {
+		r.restarts++
+		if r.restarts == 1 && r.onFirstRestart != nil {
+			r.onFirstRestart()
+		}
+		select {
+		case <-time.After(r.restartDelay):
+		case <-ctx.Done():
+			return exec.RunResult{ExitCode: -1}, core.ExecError("systemctl restart killed midway").Wrap(ctx.Err())
+		}
+		if r.failFirstRestart && r.restarts == 1 {
+			return exec.RunResult{ExitCode: 1}, core.ExecError("postgresql.service failed to start")
+		}
+	}
+	return r.FakeRunner.Run(ctx, spec)
+}
+
+// A restart that outlasts the caller's budget must not be killed midway: once
+// the change is written, the restart runs on its own budget. (Startup used to
+// give the whole sequence 10s, so a slow restart was killed and Postgres left
+// "shutting down".)
+func TestRestartWithRollback_RestartOutlivesCallerDeadline(t *testing.T) {
+	r := &ctxStrictRunner{FakeRunner: exec.NewFakeRunner(), restartDelay: 200 * time.Millisecond}
+	m := newManager(r)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	err := m.restartWithRollback(ctx, autoConfSnapshot{path: "/data/postgresql.auto.conf"}, "WAL archiving config")
+	require.NoError(t, err, "the restart must complete even though the caller's deadline passed during it")
+	require.Equal(t, 1, r.restarts, "a completed restart needs no rollback")
+	for _, c := range r.Calls() {
+		require.NotEqual(t, "tee", c.Name, "nothing may be rolled back")
+	}
+}
+
+// The rollback must run even when the caller's context is already done: it
+// usually runs precisely because the forward step ran out of time, and running
+// it on that spent context failed at once and left Postgres down.
+func TestRestartWithRollback_RollbackRunsOnExpiredParent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &ctxStrictRunner{
+		FakeRunner: exec.NewFakeRunner(), failFirstRestart: true,
+		onFirstRestart: cancel, // the caller gives up while the bad restart runs
+	}
+	m := newManager(r)
+	snap := autoConfSnapshot{path: "/data/postgresql.auto.conf", content: "# last known good\n"}
+
+	err := m.restartWithRollback(ctx, snap, "WAL archiving config")
+	require.Error(t, ctx.Err(), "precondition: the caller's context is done")
+	require.Equal(t, core.CodeSafety, core.CodeOf(err),
+		"the rollback must complete (Postgres running on last-known-good), not fail on the spent context")
+	require.Equal(t, 2, r.restarts, "one failed restart, then the rollback restart")
+	var restored bool
+	for _, c := range r.Calls() {
+		if c.Name == "tee" {
+			require.Equal(t, snap.content, c.Stdin)
+			restored = true
+		}
+	}
+	require.True(t, restored, "last-known-good must be restored on a fresh context")
 }

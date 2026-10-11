@@ -195,8 +195,24 @@ func upstreamVersion(deb string) string {
 	return deb
 }
 
+// minorUpgradePackages is the set upgraded together by a minor upgrade. The
+// server package does not pin its client to the same minor, so upgrading
+// postgresql-<major> alone leaves postgresql-client-<major> (pg_dump,
+// pg_dumpall, psql in /usr/lib/postgresql/<major>/bin) on the old minor — and
+// pg_upgrade/pg_upgradecluster then refuse the mismatched binaries ("incorrect
+// version: found 17.11, expected 17.10"). libpq5 is the client library those
+// binaries link against and ships its fixes with each minor release, so it
+// moves with them. contrib modules ship bundled inside postgresql-<major>;
+// there is no installable postgresql-<major>-contrib on Debian/PGDG (requesting
+// it makes apt-get abort). With --only-upgrade apt never installs a listed
+// package that is absent, so naming all three is safe.
+func minorUpgradePackages(major int) []string {
+	return append(serverPackages(major), "libpq5")
+}
+
 // MinorUpgrade performs a minor upgrade of the installed major: apt
-// --only-upgrade of the versioned server + contrib, then a service restart (the
+// --only-upgrade of the versioned server (+ bundled contrib), its matching
+// client and libpq5, then a service restart (the
 // only downtime). It re-reads the version on the way out so the caller can show
 // "now on 16.4". A restart that does not come back is surfaced as a clear error.
 func (m *Manager) MinorUpgrade(ctx context.Context) (core.Result, error) {
@@ -209,13 +225,10 @@ func (m *Manager) MinorUpgrade(ctx context.Context) (core.Result, error) {
 	}
 	steps := make([]string, 0, 3)
 
-	// contrib modules ship bundled inside postgresql-<major>; there is no
-	// installable postgresql-<major>-contrib on Debian/PGDG (requesting it makes
-	// apt-get abort), so upgrading the server package upgrades contrib too.
-	pkgs := []string{fmt.Sprintf("postgresql-%d", major)}
+	pkgs := minorUpgradePackages(major)
 	if _, err := m.runner.Run(ctx, exec.RunSpec{
 		Name: "apt-get", Args: []string{"update"},
-		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: commandTimeout,
+		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: aptCommandTimeout,
 	}); err != nil {
 		return core.Result{}, core.ExecError("pg: apt-get update failed").Wrap(err)
 	}
@@ -223,7 +236,7 @@ func (m *Manager) MinorUpgrade(ctx context.Context) (core.Result, error) {
 
 	res, err := m.runner.Run(ctx, exec.RunSpec{
 		Name: "apt-get", Args: append([]string{"install", "--only-upgrade", "-y"}, pkgs...),
-		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: commandTimeout,
+		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: aptCommandTimeout,
 	})
 	if err != nil {
 		return core.Result{}, core.ExecError("pg: minor upgrade of postgresql-%d failed", major).Wrap(err)

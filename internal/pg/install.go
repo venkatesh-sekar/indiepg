@@ -49,9 +49,18 @@ const (
 // with "Unable to locate package", which would fail every fresh install — so the
 // contrib bundle is obtained through the server package alone.
 func versionedPackages(major int) []string {
+	return append(serverPackages(major), "pgbackrest")
+}
+
+// serverPackages is the versioned server plus its matching client for one
+// major. The client is named explicitly: the server depends on
+// postgresql-client-<major> but not on its exact version, so an older client
+// already on the box would be left behind and the server and client binaries of
+// one major would disagree (pg_dump and pg_upgradecluster refuse that).
+func serverPackages(major int) []string {
 	return []string{
 		fmt.Sprintf("postgresql-%d", major),
-		"pgbackrest",
+		fmt.Sprintf("postgresql-client-%d", major),
 	}
 }
 
@@ -161,7 +170,7 @@ func (m *Manager) ensurePGDGRepo(ctx context.Context) ([]string, error) {
 		Name:    "apt-get",
 		Args:    []string{"update"},
 		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
-		Timeout: commandTimeout,
+		Timeout: aptCommandTimeout,
 	})
 	if err != nil {
 		return nil, core.ExecError("pg: apt-get update failed").Wrap(err)
@@ -184,7 +193,7 @@ func (m *Manager) installVersionedPackages(ctx context.Context, major int) ([]st
 		Name:    "apt-get",
 		Args:    append([]string{"install", "-y"}, pkgs...),
 		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
-		Timeout: commandTimeout,
+		Timeout: aptCommandTimeout,
 	})
 	if err != nil {
 		return nil, core.ExecError("pg: installing postgresql-%d failed", major).

@@ -219,18 +219,21 @@ func (m *Manager) MajorUpgradePreflight(ctx context.Context, fromMajor, toMajor 
 	// Phase A install: refresh the index, then the new server + contrib.
 	if _, err := m.runner.Run(ctx, exec.RunSpec{
 		Name: "apt-get", Args: []string{"update"},
-		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: commandTimeout,
+		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: aptCommandTimeout,
 	}); err != nil {
 		out.Checks = append(out.Checks, fail("target_binaries", "Target version installed",
 			"apt-get update failed while preparing the target packages", err.Error()))
 	}
 	// contrib modules ship bundled inside postgresql-<major>; there is no
 	// installable postgresql-<major>-contrib on Debian/PGDG (requesting it makes
-	// apt-get abort), so the server package alone lays down server + contrib.
-	corePkgs := []string{fmt.Sprintf("postgresql-%d", toMajor)}
+	// apt-get abort), so the server package lays down server + contrib. The
+	// target's client is named explicitly so it lands on the same minor as the
+	// server (see serverPackages): pg_upgradecluster runs the target's
+	// pg_dump and refuses a mismatched version.
+	corePkgs := serverPackages(toMajor)
 	_, coreErr := m.runner.Run(ctx, exec.RunSpec{
 		Name: "apt-get", Args: append([]string{"install", "-y"}, corePkgs...),
-		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: commandTimeout,
+		Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: aptCommandTimeout,
 	})
 
 	// Discover installed extensions across all databases for parity + the preview.
@@ -247,7 +250,7 @@ func (m *Manager) MajorUpgradePreflight(ctx context.Context, fromMajor, toMajor 
 		if pkg, templated := requiredExtensionPackage(ext, toMajor); templated {
 			_, _ = m.runner.Run(ctx, exec.RunSpec{
 				Name: "apt-get", Args: []string{"install", "-y", pkg},
-				Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: commandTimeout,
+				Env: []string{"DEBIAN_FRONTEND=noninteractive"}, Timeout: aptCommandTimeout,
 			})
 		}
 	}

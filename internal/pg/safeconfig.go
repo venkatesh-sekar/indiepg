@@ -14,6 +14,23 @@ import (
 // socket connection immediately, so this only caps the rare up-but-hung case.
 const livenessTimeout = 30 * time.Second
 
+// restartBudget bounds one detached restart-and-confirm or one rollback
+// (restore last-known-good + restart + probe). It is generous on purpose: a
+// restart can be slow under load (a shutdown checkpoint), and abandoning one
+// midway is exactly what leaves Postgres stopped or "shutting down".
+const restartBudget = 10 * time.Minute
+
+// detachedContext returns a fresh context for a step that must not be abandoned
+// midway — a Postgres restart once the config change is written, and the
+// rollback after a failed one. It keeps ctx's values (trace/log fields) but NOT
+// its deadline or cancellation: a caller's short budget (the startup connect
+// window, an HTTP request whose client went away) must not kill `systemctl
+// restart` halfway, and a rollback usually runs precisely because the forward
+// step ran out of time, so doing it on that same spent ctx would fail at once.
+func detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), restartBudget)
+}
+
 // autoConfFileName is the file ALTER SYSTEM writes to, inside the data
 // directory. Snapshotting and restoring this file is how a config change that
 // stops Postgres is rolled back to last-known-good: ALTER SYSTEM RESET needs a
@@ -86,12 +103,21 @@ func (m *Manager) restoreAutoConf(ctx context.Context, snap autoConfSnapshot) er
 // If Postgres is still down after the rollback restart, it returns a
 // CodeInternal error making clear Postgres is down.
 func (m *Manager) restartWithRollback(ctx context.Context, snap autoConfSnapshot, what string) error {
-	if err := m.restartAndConfirm(ctx); err == nil {
+	// The change is already written: the restart must run to completion on its
+	// own budget rather than be killed midway by the caller's deadline.
+	fwdCtx, fwdCancel := detachedContext(ctx)
+	err := m.restartAndConfirm(fwdCtx)
+	fwdCancel()
+	if err == nil {
 		return nil // Postgres restarted cleanly and is accepting connections
-	} else {
-		m.log.Error("config change prevented Postgres from coming back up; rolling back to last-known-good",
-			"change", what, "error", err.Error())
 	}
+	m.log.Error("config change prevented Postgres from coming back up; rolling back to last-known-good",
+		"change", what, "error", err.Error())
+
+	// The rollback gets its own fresh budget too: it must complete even when the
+	// forward restart used up (or the caller cancelled) everything before it.
+	ctx, cancel := detachedContext(ctx)
+	defer cancel()
 
 	if err := m.restoreAutoConf(ctx, snap); err != nil {
 		return core.InternalError(

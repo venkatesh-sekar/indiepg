@@ -34,9 +34,11 @@ func TestInstallPackage_RefreshesIndexThenInstalls(t *testing.T) {
 	require.Len(t, calls, 2, "must run apt-get update then apt-get install")
 	require.Equal(t, "apt-get update", argvOf(calls[0]))
 	require.Equal(t, "apt-get install -y pgbouncer", argvOf(calls[1]))
-	// Both apt steps must run non-interactively so a prompt can't wedge the install.
+	// Both apt steps must run non-interactively so a prompt can't wedge the install,
+	// under the longer apt bound (a slow disk must not kill dpkg mid-unpack).
 	for _, c := range calls {
 		require.Contains(t, c.Env, "DEBIAN_FRONTEND=noninteractive")
+		require.Equal(t, aptCommandTimeout, c.Timeout)
 	}
 }
 

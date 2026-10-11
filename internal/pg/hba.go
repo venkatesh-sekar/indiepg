@@ -284,7 +284,9 @@ func (m *Manager) EnsureSocketAuth(ctx context.Context) (bool, error) {
 		// Best-effort: in case the failed call did signal a reload, load the
 		// restored files. It most likely fails the same way; the original error
 		// is what gets reported.
-		_, _ = m.runPsql(ctx, defaultConnectDatabase, "SELECT pg_reload_conf()")
+		rctx, cancel := detachedContext(ctx)
+		_, _ = m.runPsql(rctx, defaultConnectDatabase, "SELECT pg_reload_conf()")
+		cancel()
 		return false, core.InternalError("pg: reloading config after socket-auth change; restored the previous files").Wrap(err)
 	}
 	return true, nil

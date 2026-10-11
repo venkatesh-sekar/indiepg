@@ -324,6 +324,9 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 		return NetworkResult{}, err
 	}
 	rollback := func(reason string) error {
+		// Fresh budget: the failed step may have exhausted or cancelled ctx.
+		ctx, cancel := detachedContext(ctx)
+		defer cancel()
 		autoErr := m.restoreAutoConf(ctx, snap)
 		hbaRestoreErr := restoreHBA()
 		if autoErr != nil {
@@ -340,15 +343,20 @@ func (m *Manager) ConfigureNetwork(ctx context.Context, rawMode string) (Network
 			"the database network configuration did not verify and was automatically rolled back; PostgreSQL is running on the previous configuration",
 		)
 	}
-	if err := m.restartAndConfirm(ctx); err != nil {
+	// Both files are written: the restart and its verification must run to
+	// completion on their own budget rather than be killed midway by the
+	// request's deadline/cancel (which would also roll back a good change).
+	fwdCtx, fwdCancel := detachedContext(ctx)
+	defer fwdCancel()
+	if err := m.restartAndConfirm(fwdCtx); err != nil {
 		m.log.Error("database network change prevented PostgreSQL from coming back up; rolling back both configuration files", "error", err.Error())
 		return NetworkResult{}, rollback("the database network change prevented PostgreSQL from starting")
 	}
 	// A live postmaster alone is not enough: verify it loaded the exact listener
 	// and that PostgreSQL parsed every HBA line without an error. If either check
 	// fails, restore both files and restart on last-known-good before returning.
-	appliedListen, listenErr := m.showSetting(ctx, "listen_addresses")
-	hbaErrors, hbaErr := m.runPsql(ctx, defaultConnectDatabase,
+	appliedListen, listenErr := m.showSetting(fwdCtx, "listen_addresses")
+	hbaErrors, hbaErr := m.runPsql(fwdCtx, defaultConnectDatabase,
 		"SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL")
 	if listenErr != nil || appliedListen != listen || hbaErr != nil || strings.TrimSpace(hbaErrors) != "0" {
 		return NetworkResult{}, rollback("database network verification failed")

@@ -95,11 +95,21 @@ func TestProvision_HappyPath(t *testing.T) {
 	all := strings.Join(joined, "\n")
 
 	require.Contains(t, all, "apt-get update")
+	// apt gets the longer apt bound (dpkg is fsync-bound on a slow disk and must
+	// not be killed mid-unpack); everything else keeps the tighter bound.
+	for _, c := range calls {
+		if c.Name == "apt-get" && len(c.Args) > 0 && (c.Args[0] == "update" || c.Args[0] == "install") {
+			require.Equal(t, aptCommandTimeout, c.Timeout, "%s", joinedCall(c))
+		} else if c.Name == "systemctl" {
+			require.Equal(t, commandTimeout, c.Timeout, "%s", joinedCall(c))
+		}
+	}
+	require.Greater(t, aptCommandTimeout, commandTimeout)
 	// Versioned PGDG install (default catalog major) replaces the generic
 	// `postgresql` metapackage. The contrib modules ship bundled in the server
 	// package on Debian/Ubuntu, so no separate (and non-existent) -contrib package
 	// is requested — a literal "postgresql-<major>-contrib" would make apt abort.
-	require.Contains(t, all, fmt.Sprintf("apt-get install -y postgresql-%d pgbackrest", DefaultMajor()))
+	require.Contains(t, all, fmt.Sprintf("apt-get install -y postgresql-%d postgresql-client-%d pgbackrest", DefaultMajor(), DefaultMajor()))
 	require.Contains(t, all, "systemctl enable --now postgresql")
 	// roles + extension are created via psql run as the postgres OS user.
 	require.Contains(t, all, "sudo -u postgres psql")
@@ -417,6 +427,20 @@ func TestRunPsqlStmtsTx_UsesAtomicStdinScriptAndRedactsPassword(t *testing.T) {
 	for _, arg := range call.Args {
 		require.NotContains(t, arg, "topsecret", "password must not appear in the process argv")
 	}
+}
+
+// A legal database name containing "=" must reach psql as a dbname, not be
+// parsed as a connection string by libpq.
+func TestPsqlHelpers_quoteConninfoLookalikeNames(t *testing.T) {
+	r := exec.NewFakeRunner()
+	m := newManager(r)
+	_, err := m.runPsqlStmtsTx(context.Background(), "a=b", []string{"SELECT 1;"})
+	require.NoError(t, err)
+	_, err = m.runPsql(context.Background(), "it's=x", "SELECT 1")
+	require.NoError(t, err)
+	calls := r.Calls()
+	require.Contains(t, calls[0].Args, "dbname='a=b'")
+	require.Contains(t, calls[1].Args, `dbname='it\'s=x'`)
 }
 
 func TestRunPsqlStmtsTx_RedactsFailureOutput(t *testing.T) {

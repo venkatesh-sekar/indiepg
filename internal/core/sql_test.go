@@ -96,3 +96,11 @@ func TestQuoteLiteral(t *testing.T) {
 	require.Equal(t, `E'a\\b'`, QuoteLiteral(`a\b`))
 	require.Equal(t, `E'a\\b''c'`, QuoteLiteral(`a\b'c`))
 }
+
+func TestLibpqDBName(t *testing.T) {
+	require.Equal(t, "appdb", LibpqDBName("appdb"))
+	require.Equal(t, "my-app", LibpqDBName("my-app"))
+	require.Equal(t, "dbname='a=b'", LibpqDBName("a=b"))
+	require.Equal(t, `dbname='it\'s=\\x'`, LibpqDBName(`it's=\x`))
+	require.Equal(t, "dbname='postgres://h/db'", LibpqDBName("postgres://h/db"))
+}

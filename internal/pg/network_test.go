@@ -210,3 +210,39 @@ func TestDetectNetworkMode(t *testing.T) {
 	require.Equal(t, NetworkCustom, detectNetworkMode("*", remoteHBABlock(NetworkPrivate)+remoteHBABlock(NetworkPrivate)))
 	require.Equal(t, NetworkCustom, detectNetworkMode("*", "host all all 203.0.113.0/24 scram-sha-256\n"))
 }
+
+// A network apply whose caller gives up mid-restart must still finish: a
+// successful restart is verified and kept (not rolled back on the spent
+// context), and a failed one is rolled back on a fresh context.
+func TestConfigureNetworkSurvivesCallerCancelDuringRestart(t *testing.T) {
+	t.Run("restart succeeds", func(t *testing.T) {
+		m, base, hbaPath, _ := networkManager(t, "0")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := &ctxStrictRunner{FakeRunner: base, onFirstRestart: cancel}
+		m.runner = r
+
+		result, err := m.ConfigureNetwork(ctx, "private")
+		require.NoError(t, err)
+		require.True(t, result.Restarted)
+		require.Equal(t, 1, r.restarts, "a good change must not be rolled back because the caller left")
+		applied, readErr := os.ReadFile(hbaPath)
+		require.NoError(t, readErr)
+		require.Contains(t, string(applied), "# mode: private")
+	})
+
+	t.Run("restart fails", func(t *testing.T) {
+		m, base, hbaPath, original := networkManager(t, "0")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := &ctxStrictRunner{FakeRunner: base, onFirstRestart: cancel, failFirstRestart: true}
+		m.runner = r
+
+		_, err := m.ConfigureNetwork(ctx, "private")
+		require.Equal(t, core.CodeSafety, core.CodeOf(err), "the rollback must complete on a fresh context")
+		require.Equal(t, 2, r.restarts)
+		restored, readErr := os.ReadFile(hbaPath)
+		require.NoError(t, readErr)
+		require.Equal(t, original, string(restored))
+	})
+}

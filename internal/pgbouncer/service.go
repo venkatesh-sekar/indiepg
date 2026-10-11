@@ -21,6 +21,24 @@ const pkgName = "pgbouncer"
 // manager's provisioning timeout.
 const commandTimeout = 10 * time.Minute
 
+// aptCommandTimeout bounds one apt-get update/install: dpkg fsyncs every
+// unpacked file, so on a slow disk apt can outlast commandTimeout, and killing
+// it mid-unpack leaves dpkg half-configured. Longer, but still finite (it
+// mirrors the pg package's bound).
+const aptCommandTimeout = 30 * time.Minute
+
+// rollbackTimeout bounds a rollback (restore files + restart/disable + persist
+// the previous settings) run on its own fresh context.
+const rollbackTimeout = 10 * time.Minute
+
+// rollbackContext returns a fresh context for rollback work: ctx's values but
+// not its deadline or cancellation. A rollback usually runs because the forward
+// step failed — possibly by exhausting or cancelling ctx — so it must not
+// inherit that spent budget.
+func rollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+}
+
 // InstallPackage installs the PgBouncer package via apt. It refreshes the package
 // index first, then installs; both steps are idempotent — an already-installed
 // package is a no-op ("pgbouncer is already the newest version"). Both run with
@@ -36,7 +54,7 @@ func (m *Manager) InstallPackage(ctx context.Context) error {
 		Name:    "apt-get",
 		Args:    []string{"update"},
 		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
-		Timeout: commandTimeout,
+		Timeout: aptCommandTimeout,
 	}); err != nil {
 		return core.ExecError("pgbouncer: apt-get update failed").Wrap(err)
 	}
@@ -45,7 +63,7 @@ func (m *Manager) InstallPackage(ctx context.Context) error {
 		Name:    "apt-get",
 		Args:    []string{"install", "-y", pkgName},
 		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
-		Timeout: commandTimeout,
+		Timeout: aptCommandTimeout,
 	}); err != nil {
 		return core.ExecError("pgbouncer: installing %s failed", pkgName).
 			WithHint("ensure the apt sources include the pgbouncer package").Wrap(err)

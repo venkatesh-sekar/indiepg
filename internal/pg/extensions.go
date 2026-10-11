@@ -449,7 +449,7 @@ func (m *Manager) installExtensionPackage(ctx context.Context, entry CatalogEntr
 		Name:    "apt-get",
 		Args:    []string{"update"},
 		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
-		Timeout: commandTimeout,
+		Timeout: aptCommandTimeout,
 	})
 	if err != nil {
 		return nil, core.ExecError("pg: apt-get update failed").Wrap(err)
@@ -460,7 +460,7 @@ func (m *Manager) installExtensionPackage(ctx context.Context, entry CatalogEntr
 		Name:    "apt-get",
 		Args:    []string{"install", "-y", pkg},
 		Env:     []string{"DEBIAN_FRONTEND=noninteractive"},
-		Timeout: commandTimeout,
+		Timeout: aptCommandTimeout,
 	})
 	if err != nil {
 		return nil, core.ExecError("pg: installing package %s failed", pkg).

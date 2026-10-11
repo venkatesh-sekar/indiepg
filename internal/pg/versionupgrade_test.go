@@ -192,3 +192,46 @@ func TestUpgradeStoreRoundTrip(t *testing.T) {
 	require.NotNil(t, got.Operation)
 	require.Equal(t, OpMajor, got.Operation.Kind)
 }
+
+// A minor upgrade must move the server's client (pg_dump/psql under
+// /usr/lib/postgresql/<major>/bin) and libpq5 with it. Upgrading only
+// postgresql-<major> left postgresql-client-<major> on the old minor, and
+// pg_upgradecluster then refused it ("incorrect version: found 17.11, expected
+// 17.10").
+func TestMinorUpgradeUpgradesClientWithServer(t *testing.T) {
+	runner := exec.NewFakeRunner()
+	// The last matching responder wins, so the more specific _num goes last.
+	runner.On("SHOW server_version", exec.FakeResponse{Stdout: "17.11\n"})
+	runner.On("SHOW server_version_num", exec.FakeResponse{Stdout: "170010\n"})
+	m := newManager(runner)
+
+	res, err := m.MinorUpgrade(context.Background())
+	require.NoError(t, err)
+
+	var upgrade string
+	for _, c := range runner.Calls() {
+		if j := joinedCall(c); strings.Contains(j, "--only-upgrade") {
+			upgrade = j
+		}
+	}
+	require.Equal(t, "apt-get install --only-upgrade -y postgresql-17 postgresql-client-17 libpq5", upgrade)
+	require.Contains(t, strings.Join(res.Statements, "\n"), "postgresql-client-17")
+}
+
+// The major-upgrade preflight installs the target's client explicitly so it
+// lands on the same minor as the target server (pg_upgradecluster runs the
+// target's pg_dump and refuses a mismatch).
+func TestMajorUpgradePreflightInstallsMatchingClient(t *testing.T) {
+	runner := exec.NewFakeRunner()
+	m := newManager(runner)
+
+	_, _ = m.MajorUpgradePreflight(context.Background(), 17, 18)
+
+	var sawInstall bool
+	for _, c := range runner.Calls() {
+		if joinedCall(c) == "apt-get install -y postgresql-18 postgresql-client-18" {
+			sawInstall = true
+		}
+	}
+	require.True(t, sawInstall, "the target server and its matching client must be installed together")
+}

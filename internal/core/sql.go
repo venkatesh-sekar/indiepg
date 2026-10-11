@@ -180,3 +180,17 @@ func QuoteLiteral(value string) string {
 	}
 	return "'" + strings.ReplaceAll(value, `'`, `''`) + "'"
 }
+
+// LibpqDBName renders a database name for a libpq tool's -d flag (psql,
+// pg_dump, pg_restore). libpq treats a -d value that contains "=" or starts with
+// a postgres:// URI as a whole connection string, so a (legal) database name
+// like "a=b" would otherwise be parsed as connection parameters instead of
+// naming the database. Such names are wrapped as dbname='...' with libpq's
+// quoting; every other name passes through as is.
+func LibpqDBName(name string) string {
+	if !strings.Contains(name, "=") && !strings.HasPrefix(name, "postgresql://") && !strings.HasPrefix(name, "postgres://") {
+		return name
+	}
+	r := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	return "dbname='" + r.Replace(name) + "'"
+}
