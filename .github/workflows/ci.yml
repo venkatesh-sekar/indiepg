@@ -7,7 +7,10 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: the tests of the PostgreSQL installation read the release
+    # of the machine they run on, and it has to be one that the installer supports
+    # (pgdgSupportedCodenames in internal/pg/install.go).
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
