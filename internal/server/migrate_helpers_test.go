@@ -34,6 +34,14 @@ func TestFailErrorText(t *testing.T) {
 		require.NotContains(t, got, "\n", "nothing to append when there is no diagnostic")
 	})
 
+	t.Run("what to do about it is part of the text", func(t *testing.T) {
+		cause := core.ConflictError("the database exists").WithHint("turn on Replace").WithDetail("stderr", "ERROR:  no")
+		require.Equal(t, cause.Error()+"; turn on Replace\nERROR:  no", failErrorText(cause))
+		// The panel adds its own advice to a list of reasons.
+		list := core.ValidationError("refused\n- reason").WithHint("turn on Replace")
+		require.Equal(t, list.Error(), failErrorText(list))
+	})
+
 	t.Run("actionable stderr is appended, echoed DDL body redacted", func(t *testing.T) {
 		stderr := "pg_restore: error: could not execute query: ERROR:  relation \"users\" already exists\n" +
 			"Command was: CREATE FUNCTION secret() RETURNS void AS $$ PASSWORD 'hunter2' $$;"

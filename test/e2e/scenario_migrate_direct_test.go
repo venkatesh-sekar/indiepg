@@ -17,7 +17,9 @@ import (
 // row counts. The test drives the real HTTP API (POST /api/migrate/single-db and
 // /api/migrate/cluster), polls the worker to completion, and asserts GROUND TRUTH:
 // the target databases exist on the panel's Postgres with exact row parity to the
-// source (read directly via env.PG.CountRowsDB, bypassing the API).
+// source (read directly via env.PG.CountRowsDB, bypassing the API). A source with
+// an object that needs superuser rights is refused, unless the operator says for
+// this one import that the source is trusted.
 //
 // Determinism: fixed seeded row counts; bounded Await polling (no time.Sleep).
 func TestMigrateDirectPull(t *testing.T) {
@@ -132,6 +134,54 @@ func TestMigrateDirectPull(t *testing.T) {
 		requireAppReadWrite(t, env, clusterAppRole, clusterAppPass, "e2e_cluster_a", "public.widgets", 33,
 			"INSERT INTO public.widgets VALUES (100000, 'app')")
 		requireAppCreatesPanelReadable(t, env, clusterAppRole, clusterAppPass, "e2e_cluster_a", "app_after_cluster")
+	})
+
+	// ---- a source that needs superuser rights: refused, then trusted -----
+	// Last, because the whole-cluster pull would be refused for this source too.
+	t.Run("trusted-source", func(t *testing.T) {
+		const source, target, second = "e2e_src_trusted", "e2e_tgt_trusted", "e2e_tgt_second"
+		require.NoError(t, src.CreateDatabase(source))
+		src.MustExec(source, "CREATE TABLE orders(id int PRIMARY KEY)")
+		src.MustExec(source, "INSERT INTO orders SELECT generate_series(1,20)")
+		src.MustExec(source, "CREATE FUNCTION on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'")
+		src.MustExec(source, "CREATE EVENT TRIGGER e2e_on_ddl ON ddl_command_end EXECUTE FUNCTION on_ddl()")
+		createAppOwnedDB(t, env, "e2e_trusted_app", target)
+		createAppOwnedDB(t, env, "e2e_second_app", second)
+		tables := "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"
+		triggers := "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'e2e_on_ddl'"
+
+		refused := func(when, target string) {
+			t.Helper()
+			id, err := env.Panel.MigrateSingleDB(src.Conn(source), target)
+			require.NoError(t, err)
+			rec := env.Panel.AwaitMigration(t, id, 4*time.Minute)
+			require.Equalf(t, "failed", rec.Status, "%s: an event trigger needs superuser rights", when)
+			require.Regexp(t, `\n- .*e2e_on_ddl`, rec.Error, "the refusal lists what it found")
+			require.NotContains(t, rec.SourceSummary, "trusted source")
+		}
+		refused("without the option", target)
+		for _, query := range []string{tables, triggers} {
+			n, err := env.PG.ScalarDB(target, query)
+			require.NoError(t, err)
+			require.Equal(t, "0", n, "a refused import leaves the target untouched")
+		}
+		leftovers, err := env.PG.Scalar("SELECT (SELECT count(*) FROM pg_database WHERE datname LIKE 'indiepg\\_check\\_%')" +
+			" + (SELECT count(*) FROM pg_roles WHERE rolname LIKE 'indiepg\\_restore\\_%')")
+		require.NoError(t, err)
+		require.Equal(t, "0", leftovers, "a refused import leaves no check database and no restore role")
+
+		id, err := env.Panel.MigrateSingleDBTrusted(src.Conn(source), target)
+		require.NoError(t, err)
+		rec := env.Panel.AwaitMigration(t, id, 4*time.Minute)
+		require.Equalf(t, "completed", rec.Status, "trusted import must complete; phase=%q error=%q", rec.Phase, rec.Error)
+		require.Contains(t, rec.SourceSummary, "(trusted source)", "the history shows the option")
+		requireTargetCount(t, env, target, "orders", 20)
+		n, err := env.PG.ScalarDB(target, triggers)
+		require.NoError(t, err)
+		require.Equal(t, "1", n, "a trusted import restores what needs superuser rights")
+
+		// The first target has data now, so this one needs an empty target.
+		refused("after a trusted import", second)
 	})
 }
 

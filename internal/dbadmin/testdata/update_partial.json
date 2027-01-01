@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "ok": false,
+  "command": "db update",
+  "changed": true,
+  "dry_run": false,
+  "data": {},
+  "steps": [
+    {
+      "name": "extension",
+      "detail": "pgcrypto",
+      "status": "done"
+    },
+    {
+      "name": "connection_limit",
+      "detail": "50",
+      "status": "done"
+    },
+    {
+      "name": "pool",
+      "detail": "on",
+      "status": "failed"
+    },
+    {
+      "name": "app_schemas",
+      "detail": "off",
+      "status": "skipped"
+    },
+    {
+      "name": "read_access",
+      "detail": "myapp",
+      "status": "skipped"
+    },
+    {
+      "name": "owner",
+      "detail": "myapp_owner",
+      "status": "skipped"
+    }
+  ],
+  "warnings": [],
+  "confirm": {
+    "value": "myapp",
+    "reason": "myapp_app can no longer create schemas, which its migrations may need; myapp and everything in it that belongs to the superuser is handed to myapp_owner"
+  },
+  "error": {
+    "code": "partial",
+    "message": "pool failed after extension, connection_limit: exec: server closed the connection",
+    "hint": "run the same command again to finish it"
+  }
+}

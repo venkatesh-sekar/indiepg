@@ -1,0 +1,156 @@
+# Every function that uses superuser rights: SQL through psql, or a PostgreSQL tool.
+# TestSuperuserStepsAreReviewed compares this list with the code. Its comment has the
+# rules for a new entry.
+#
+# function | calls | database | why nothing an app controls runs there
+#
+# database: app = a database an app login owns or creates objects in, postgres = the
+# maintenance database, source = the server an import reads from, any = a helper
+# whose callers choose, none = no SQL in a database of this server.
+#
+# Extension scripts: CREATE EXTENSION and ALTER EXTENSION … UPDATE run the script
+# that belongs to the extension as the superuser. The panel offers extensions from its
+# own catalog and names the schema; the scripts themselves are part of the packages
+# installed on the server and have to resolve their names safely.
+
+backup.BackupCmd | tool (computed) x1 | none | pgBackRest reads the data files; it opens its own session in the database postgres to start and stop the backup
+backup.DeepRestoreCmd | tool (computed) x1 | none | pgBackRest writes files into a scratch directory
+backup.InfoCmd | tool (computed) x1 | none | pgBackRest reads the repository
+backup.RestoreCmd | tool (computed) x1 | none | pgBackRest writes the data files of a stopped cluster
+backup.VerifyCmd | tool (computed) x1 | none | pgBackRest reads the repository
+backup.deepRowCountCmd | tool (computed) x1 | postgres | sums built-in statistics counters in the scratch copy's database postgres
+backup.pgCtlStartCmd | tool (computed) x1 | none | starts the scratch copy on a private socket; no SQL
+backup.pgCtlStopCmd | tool (computed) x1 | none | stops the scratch copy; no SQL
+backup.runStanzaCommand | tool (computed) x1 | none | pgBackRest checks archiving through its own session in the database postgres
+migrate.Access | psqlScalar x1 | app | counts tables, grants and closed functions from the catalog; built-in types only, reads no table of the app
+migrate.AllowConnections | psql x1 | postgres | ALTER DATABASE on a quoted name
+migrate.CheckRestore | runScript x1 | postgres | CREATE DATABASE for a scratch copy; the restore into it runs as a temporary login without superuser rights
+migrate.CheckTarget | psqlScalar x1 | postgres | reads one flag of the connected role
+migrate.CleanupRestores | psqlScalar x1 | postgres | lists roles and databases by name pattern and the mark indiepg left on them
+migrate.CloseDatabase | runScript x1 | postgres | REVOKE and ALTER DATABASE on quoted names
+migrate.ClusterID | psqlScalar x1 | postgres | two built-in functions that read the control file: system identifier and timeline
+migrate.CreateDatabase | psql x1, psqlScalar x1 | postgres | CREATE DATABASE on a quoted name; who is connected to template1, from pg_stat_activity and pg_prepared_xacts
+migrate.CreateReplacement | psql x1 | postgres | CREATE DATABASE with the locale of the database that is replaced and a comment, from quoted names and literals; an empty copy of a template, no SQL of an app
+migrate.DataDirectory | psqlScalar x1 | postgres | current_setting only
+migrate.DatabaseExists | psqlScalar x1 | postgres | pg_database by a quoted literal
+migrate.DatabaseNonEmpty | psqlScalar x1 | app | counts rows of information_schema.tables; reads no table of the app
+migrate.DatabaseOwner | psqlScalar x1 | postgres | pg_database by a quoted literal
+migrate.DatabaseSize | psqlScalar x1 | postgres | pg_database_size on a quoted literal
+migrate.Details | psqlScalar x1 | app | names of extensions, types, roles and schemas and the rights on objects, from catalogs; reads no table and no expression
+migrate.DropDatabase | psql x1 | postgres | DROP DATABASE on a quoted name
+migrate.Dump | psqlScalar x1, tool pg_dump x1 | source | SHOW server_encoding, then pg_dump: it reads the catalog with a pinned search_path and copies tables with COPY, which runs type output functions only and refuses views; row security raises an error instead of running a policy
+migrate.DumpGlobals | tool pg_dumpall x1 | source | pg_dumpall reads shared catalogs only
+migrate.ExportSnapshot | pgx.ConnectConfig x1 | source | catalog and COPY only, names pinned, row security off with an error; the source is somebody else's server, so there is no temporary login to use
+migrate.FillViews | psqlScalar x1, runScript x1 | app | lists the materialized views from the catalog, reads none, and creates a temporary login. refreshAsOwners fills the views as their owners, never as the superuser
+migrate.GrantPanelReadAccess | runScript x1 | app | GRANT and ALTER DEFAULT PRIVILEGES built from quoted names; runs no expression of the app
+migrate.LeftOut | psqlScalar x1 | source | names what the source's databases postgres and template1 hold, from their catalogs; reads no table
+migrate.LimitConnections | runScript x1 | postgres | ALTER DATABASE with a quoted name and a number
+migrate.ListDatabases | psqlScalar x1 | source | pg_database, single built-in columns
+migrate.OpenDatabase | runScript x1 | postgres | GRANT, REVOKE, COMMENT and ALTER DATABASE from quoted names, literals and numbers, built by databaseAccess; none of them evaluates an expression
+migrate.OpenReplacement | psqlScalar x2, runScript x4 | app | reads from the catalog who could do what in the database that is replaced, then GRANT, REVOKE, ALTER DEFAULT PRIVILEGES, ALTER DATABASE and ALTER ROLE built from quoted names and literals; no privilege statement evaluates an expression of the app
+migrate.OpenTo | psqlScalar x1 | postgres | reads names from pg_database and pg_roles and asks has_database_privilege; the names it is given are quoted literals
+migrate.PrepareReplacement | runScript x2 | app | REVOKE and ALTER DEFAULT PRIVILEGES in a new database that holds nothing yet, then ends the sessions of whoever may no longer connect
+migrate.ReassignRestoredObjects | psql x1, psqlScalar x1 | app | reads from the catalog whether the import brought code, then ALTER … OWNER TO on names from the catalog, quoted with %I; ownership changes evaluate no expression, and code never goes to a superuser except the functions of its own event triggers
+migrate.Restore | tool pg_restore x1 | app | only for a dump the admin marked as trusted: its statements run as the superuser by design. They never meet an existing app database: a new one is filled and swapped in. Every other dump goes through runRestoreAs
+migrate.RestoreGlobals | tool psql x1 | postgres | replays the statements the globals filter lets through: roles, memberships, comments and grants, all without expressions
+migrate.RowCountsByTable | psqlScalar x1 | source | the table list reads single built-in columns; the rows are counted by countRows
+migrate.ServerRoles | psqlScalar x1 | postgres | roles, their comments, tablespaces and which databases a role is used in, from shared catalogs only
+migrate.SetDatabaseOwner | runScript x1 | postgres | ALTER DATABASE OWNER TO with quoted names
+migrate.Version | psqlScalar x1 | any | current_setting only
+migrate.ViewContent | psqlScalar x1 | app | reads materialized views, so only as somebody who isn't the superuser here: asReader's temporary login. On the source as the login the admin gave. Views with expressions in an index or statistics are left out, because planning a read runs those
+migrate.appSetting | psqlScalar x1 | postgres | asks pg_settings and pg_available_extensions for a quoted name
+migrate.applyDatabaseFacts | runScript x1 | app | ALTER DATABASE with quoted names and values; each setting is tried as the temporary role first, so PostgreSQL refuses what an ordinary login may not set
+migrate.asReader | runScript x1 | postgres | creates and drops the temporary login; the counting itself runs as that login, without superuser rights
+migrate.closeForRestore | psqlScalar x1, runScript x2 | app | only for a dump the admin marked as trusted: takes CONNECT from everyone while it is restored and gives it back after the functions closed on the source are closed here; those REVOKE statements come from the dump and pass closesObject word by word
+migrate.countRows | tool psql x1 | any | COPY on schema-qualified tables: type output functions only, no view, no policy. On the target it runs as the temporary login
+migrate.createLike | psql x1 | postgres | CREATE DATABASE with quoted names and literals
+migrate.databaseWhere | psqlScalar x1 | postgres | one row of pg_database by a quoted literal or a number, single built-in columns
+migrate.disableEventTriggers | runScript x1 | app | only for a dump the admin marked as trusted, before any login can connect: ALTER EVENT TRIGGER … DISABLE on names quoted by quote_ident; PostgreSQL fires no event trigger for that command
+migrate.dropRestoreRole | psqlScalar x1, runScript x3 | app | REASSIGN OWNED, DROP OWNED and DROP ROLE on a role indiepg marked as its own; none of them evaluates an expression
+migrate.handOver | psqlScalar x2, runScript x1 | app | ALTER … OWNER TO, GRANT and REVOKE on names from the catalog, compared before and after; what holds code never goes to a superuser; the query for what holds none reads names and built-in types, and pg_get_expr prints an expression without running it
+migrate.jsonList | psqlScalar x1 | app | fixed catalog queries (default privileges, schema grants, object names); built-in types only, search_path pinned
+migrate.privilegedRoles | psqlScalar x1 | app | reads role names and flags from pg_roles; built-in types only
+migrate.psql | tool psql x1 | any | the helper: pins client_encoding and search_path before the statement
+migrate.psqlScalar | psql x1 | any | the helper on top of psql
+migrate.readDatabaseFacts | psqlScalar x1 | source | pg_database and settings; pg_database has built-in column types only
+migrate.readPlan | tool pg_restore x1 | none | pg_restore --list reads the dump file; no connection
+migrate.refreshAsOwners | runScript x2 | app | the superuser session only grants the owners to the temporary role; REFRESH runs in a session of that role, never as a superuser
+migrate.rename | psql x3, psqlScalar x1, runScript x1 | postgres | ALTER DATABASE on quoted names, ends the sessions in it, and a DO block that compares the ID in pg_database with a number
+migrate.restoreAs | psqlScalar x1, runScript x3 | app | reads the owner of schema public, default privileges and the connection limit from the catalog, creates the temporary role, and at the end closes the functions the source had closed, with REVOKE statements that pass closesObject word by word. After a failed import into a database that was here before it drops the extensions the import had added, by quoted name and without CASCADE
+migrate.runRestoreAs | tool pg_restore x1 | app | runs as a temporary login without superuser rights, over TCP with its own password, so imported code cannot reset its way to more
+migrate.runScript | tool psql x1 | any | the helper: pins client_encoding, string syntax and search_path in the first lines
+migrate.withholdRights | psqlScalar x1, runScript x1 | app | reads owners and grants from the catalog (built-in types only), then REVOKE and ALTER DEFAULT PRIVILEGES … REVOKE on names quoted by regclass output, quote_ident and format %I; neither evaluates an expression
+pg.AdminDropRole | runPsqlStmtsTx x1 | app | ALTER DEFAULT PRIVILEGES … REVOKE on quoted names
+pg.AdminGrant | runPsqlStmtsTx x1 | app | GRANT and ALTER … OWNER TO on names from the catalog, quoted with %I
+pg.AdminRevoke | runPsqlStmtsTx x1 | app | REVOKE on names from the catalog, quoted with %I
+pg.AdoptReadonly | runPsqlTx x1 | app | GRANT, ALTER DEFAULT PRIVILEGES and ALTER ROLE on quoted names, and a DO block that only reads the catalogs; it reads no app data
+pg.ApplyTuning | runPsql x2 | postgres | ALTER SYSTEM with checked names and values
+pg.ConfigureNetwork | runPsql x3 | postgres | ALTER SYSTEM and pg_reload_conf
+pg.DescribeDatabase | runPsql x1 | postgres | reads two built-in columns of pg_database
+pg.DirSizeBytes | tool du x1 | none | du on the data directory; no SQL
+pg.DropExtension | runPsql x1 | app | DROP EXTENSION without CASCADE on a quoted name; event triggers need a superuser to exist
+pg.DropLeftLogins | queryJSON x1, runPsqlTx x1 | postgres | reads shared catalogs, then a DO block that only reads them and DROP ROLE on quoted names
+pg.DropPlanned | runPsqlScript x1, runPsqlTx x2 | postgres | ALTER ROLE … SET and RESET on quoted names; ends sessions, gives the database a name of its own, compares its object id, and drops it by that name
+pg.EnsureArchiving | runPsql x3 | postgres | ALTER SYSTEM and settings
+pg.EnsureSocketAuth | runPsql x4 | postgres | settings, file rules and pg_reload_conf
+pg.FinalizeUpgrade | tool pg_dropcluster x1 | none | drops the parked cluster; no SQL
+pg.FinishDeletions | queryJSON x1, runPsqlScript x1, runPsqlTx x1 | postgres | reads shared catalogs; ALTER DATABASE … RENAME and RESET, or DROP DATABASE, on quoted names, only for a database with a note that only a superuser can make
+pg.HardenPanelRoles | runPsqlStmtsTx x1 | postgres | ALTER ROLE on the panel's own roles
+pg.InstallExtension | runPsql x1 | app | CREATE EXTENSION from the reviewed catalog, always with its schema named. The extension's own script runs as the superuser: see the note on extension scripts below
+pg.MajorUpgradePreflight | scalarCount x2, tool pg_upgradecluster x1 | postgres | two counts of built-in views; pg_upgradecluster with --check changes nothing
+pg.MayConnect | queryJSON x1 | postgres | pg_roles and pg_database, one name column; has_database_privilege is built in
+pg.NetworkStatus | runPsql x1 | postgres | settings only
+pg.PlanDeletion | queryJSON x1 | postgres | shared catalogs, pg_locks and pg_stat_activity, built-in columns
+pg.Provision | runPsql x1 | postgres | creates the panel's own roles
+pg.RoleVerifiers | runPsql x1 | postgres | pg_authid, single built-in columns
+pg.RollbackUpgrade | tool pg_ctlcluster x4 | none | stops and starts clusters; no SQL
+pg.SetDatabaseOwner | runPsqlStmtsTx x1 | app | the ownership part of pg.AdminGrant: ALTER … OWNER TO on names from the catalog, quoted with %I
+pg.StartCluster | tool pg_ctlcluster x1 | none | starts the cluster; no SQL
+pg.StopCluster | tool pg_ctlcluster x1 | none | stops the cluster; no SQL
+pg.SystemIdentifier | runPsql x1 | postgres | pg_control_system only
+pg.UpdateAllExtensions | runPsql x1 | app | ALTER EXTENSION … UPDATE on a quoted name; see the note on extension scripts below
+pg.UpdateExtension | runPsql x1 | app | ALTER EXTENSION … UPDATE on a quoted name; see the note on extension scripts below
+pg.UpgradeCluster | tool pg_upgradecluster x1 | app | pg_upgrade replays every definition as the superuser, which evaluates generated columns, partition keys and domain checks. PostgreSQL offers no other way; databasesWithDefinitionFunctions warns before the upgrade
+pg.VacuumAnalyzeAll | tool vacuumdb x1 | app | ANALYZE evaluates index and statistics expressions as the owner of the table, in a security-restricted operation
+pg.addedExtensions | queryJSON x1 | app | pg_extension, one built-in column
+pg.afterDrop | queryJSON x1 | postgres | reads one name from pg_database by its object id
+pg.alterConnectionLimit | runPsqlStmtsTx x1 | postgres | ALTER DATABASE on a quoted name
+pg.awaitLeftover | queryJSON x1 | postgres | pg_stat_activity and pg_locks, single built-in columns
+pg.checkExtension | queryJSON x1 | app | extension catalogs and one setting, single built-in columns
+pg.confirmAcceptingConnections | tool psql x1 | postgres | SELECT 1
+pg.createDatabase | queryJSON x1 | postgres | who is connected to template1, from pg_stat_activity and pg_prepared_xacts
+pg.createExtension | runPsqlTx x1 | app | CREATE EXTENSION with its schema named; see the note on extension scripts below
+pg.createReadonly | runPsqlTx x1 | app | CREATE ROLE, GRANT and ALTER DEFAULT PRIVILEGES on names from the catalog, quoted with %I
+pg.createSchemaReader | runPsqlStmtsTx x1 | app | the same for one schema
+pg.cronDatabase | runPsql x1 | postgres | one setting
+pg.databaseDetails | queryJSON x1 | postgres | shared catalogs and pg_stat_activity, single built-in columns
+pg.databasesWithDefinitionFunctions | queryJSON x1 | app | follows pg_depend by object ID; reads the catalog and calls none of the functions it counts
+pg.endSessions | runPsql x1 | postgres | reads built-in views and ends sessions of one database, by its object id
+pg.ensurePanelRead | runPsqlStmtsTx x1 | app | GRANT and ALTER DEFAULT PRIVILEGES on names from the catalog, quoted with %I
+pg.ensurePreloadLibrary | runPsql x2 | postgres | one setting and ALTER SYSTEM
+pg.extensionNames | queryJSON x1 | app | pg_extension, one built-in column
+pg.extensionSchema | runPsql x1 | app | pg_extension joined to pg_namespace, one built-in column
+pg.listClusters | tool pg_lsclusters x1 | none | reads the cluster list; no SQL
+pg.listDatabaseNames | queryJSON x1 | postgres | pg_database, one built-in column
+pg.loadDatabase | queryJSON x1 | postgres | pg_database, single built-in columns
+pg.loadRoles | queryJSON x1 | postgres | pg_authid, single built-in columns
+pg.mayCreateSchemas | queryJSON x1 | postgres | has_database_privilege on quoted literals
+pg.ownershipOf | queryJSON x1 | app | pg_shdepend and pg_database, object IDs only
+pg.pass | runPsqlTx x2 | app | GRANT and ALTER DEFAULT PRIVILEGES in the app's database, the ready mark in postgres; quoted names only
+pg.queryJSON | runPsql x1 | any | the helper on top of runPsql
+pg.readCoverage | queryJSON x1 | app | catalogs, access lists and has_*_privilege; single built-in columns
+pg.readServerFile | runPsql x1 | postgres | pg_read_file on a path the server itself reports
+pg.readTunableSettings | runPsql x1 | postgres | pg_settings, single built-in columns
+pg.repairReadAccess | runPsqlTx x1 | app | GRANT and ALTER DEFAULT PRIVILEGES on names from the catalog, quoted with %I
+pg.restoreAutoConf | tool tee x1 | none | writes postgresql.auto.conf back; no SQL
+pg.runPsql | tool psql x1 | any | the helper: pins client_encoding and search_path before the statement
+pg.runPsqlScript | tool psql x1 | any | the helper: pins client_encoding and search_path in the first lines
+pg.runPsqlStmtsTx | runPsqlScript x1 | any | the helper on top of runPsqlScript
+pg.runPsqlTx | runPsqlScript x1 | any | the helper on top of runPsqlScript
+pg.scalarCount | runPsql x1 | postgres | the helper for one count in the database postgres
+pg.schemaCreators | queryJSON x1 | postgres | the access list in pg_database
+pg.setPassword | runPsqlTx x1 | postgres | ALTER ROLE with a verifier
+pg.showSetting | runPsql x1 | postgres | one setting
+pg.snapshotAutoConf | tool cat x1 | none | reads postgresql.auto.conf; no SQL
+pg.trySetAppSchemas | runPsqlTx x1 | postgres | GRANT or REVOKE CREATE on a quoted database
+pgbouncer.console | tool psql x1 | none | the admin console of PgBouncer, not PostgreSQL

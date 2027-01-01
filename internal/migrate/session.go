@@ -195,9 +195,7 @@ func (s MigrationSession) ValidateForImport() error {
 // RowCountDiff is a single per-table mismatch found by CompareRowCounts.
 //
 // SourceMissing / TargetMissing flag a table that exists on only ONE side (a schema
-// mismatch, not just a row-count difference). They are set by the drop-off
-// presence-aware comparison (compareRowCountsByTable); the flat CompareRowCounts
-// leaves them false and relies on its zero-fill semantics.
+// mismatch, not just a row-count difference).
 type RowCountDiff struct {
 	Table         string
 	Source        int64
@@ -206,25 +204,32 @@ type RowCountDiff struct {
 	TargetMissing bool
 }
 
-// CompareRowCounts returns every table whose source and target row counts do
-// not match, sorted by table name for stable output. A table present in only
-// one side is reported with the missing side counted as zero. An empty slice
-// means the migration verified: every table matched.
-func CompareRowCounts(source, target map[string]int64) []RowCountDiff {
-	seen := make(map[string]struct{}, len(source)+len(target))
-	for t := range source {
-		seen[t] = struct{}{}
-	}
-	for t := range target {
-		seen[t] = struct{}{}
-	}
-
+// CompareRowCounts returns every table whose rows did not all arrive, sorted by
+// table name for stable output. The source counts are keyed the way they are
+// stored (see TableKey.flat). A source table the target does not have is always
+// reported, even an empty one: something of the dump was not restored. A table
+// only the target has is reported when it holds rows. An empty slice means the
+// migration verified.
+func CompareRowCounts(source map[string]int64, target map[TableKey]int64) []RowCountDiff {
 	var diffs []RowCountDiff
-	for table := range seen {
-		s := source[table]
-		t := target[table]
+	seen := make(map[string]bool, len(source))
+	for k, t := range target {
+		name := k.flat()
+		if _, ok := source[name]; !ok {
+			// A session exported by an older version has unquoted names.
+			if _, ok := source[k.Schema+"."+k.Name]; ok {
+				name = k.Schema + "." + k.Name
+			}
+		}
+		s, ok := source[name]
+		seen[name] = true
 		if s != t {
-			diffs = append(diffs, RowCountDiff{Table: table, Source: s, Target: t})
+			diffs = append(diffs, RowCountDiff{Table: name, Source: s, Target: t, SourceMissing: !ok})
+		}
+	}
+	for name, s := range source {
+		if !seen[name] {
+			diffs = append(diffs, RowCountDiff{Table: name, Source: s, TargetMissing: true})
 		}
 	}
 	sort.Slice(diffs, func(i, j int) bool { return diffs[i].Table < diffs[j].Table })

@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 )
@@ -47,11 +48,17 @@ const (
 	ImageBase
 )
 
+// ref is the image's name. E2E_BASE_IMAGE and E2E_PREINSTALLED_IMAGE name others than
+// the usual ones, as they do for the Makefile that builds them.
 func (i PanelImage) ref() string {
+	name, usual := "E2E_PREINSTALLED_IMAGE", PreinstalledImage
 	if i == ImageBase {
-		return BaseImage
+		name, usual = "E2E_BASE_IMAGE", BaseImage
 	}
-	return PreinstalledImage
+	if other := os.Getenv(name); other != "" {
+		return other
+	}
+	return usual
 }
 
 // dockerDir returns the absolute path to test/e2e/docker (compose file + certs),

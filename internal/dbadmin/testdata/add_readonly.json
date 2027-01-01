@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "ok": true,
+  "command": "db add-readonly",
+  "changed": true,
+  "dry_run": false,
+  "data": {
+    "database": "myapp",
+    "login": "myapp_reports",
+    "pooled": false,
+    "credentials_file": null
+  },
+  "steps": [
+    {
+      "name": "readonly_login",
+      "detail": "myapp_reports",
+      "status": "done"
+    }
+  ],
+  "warnings": [
+    "myapp_reports cannot use the pooler yet: indiepg db update myapp --pool on"
+  ],
+  "confirm": null,
+  "error": null
+}

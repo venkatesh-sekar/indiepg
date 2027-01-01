@@ -28,6 +28,7 @@ type connConfig struct {
 	Database         string
 	User             string
 	StatementTimeout time.Duration
+	SessionName      string // application_name; empty means "indiepg"
 }
 
 // socketDir resolves the unix-socket directory, falling back to the default.
@@ -57,12 +58,16 @@ func buildDSN(c connConfig) (string, error) {
 		return "", core.ValidationError("pg: connection database is required")
 	}
 
+	session := c.SessionName
+	if session == "" {
+		session = "indiepg"
+	}
 	pairs := []struct{ k, v string }{
 		{"host", c.SocketDir},
 		{"user", c.User},
 		{"dbname", c.Database},
 		{"sslmode", "disable"}, // local unix socket: TLS is neither needed nor available
-		{"application_name", "indiepg"},
+		{"application_name", session},
 	}
 
 	out := ""
@@ -239,6 +244,16 @@ func (m *Manager) Close() {
 	if m.privPool != nil {
 		m.privPool.Close()
 		m.privPool = nil
+	}
+}
+
+// ReleaseIdle closes the connections nothing is using. The pools open new ones
+// when they need them.
+func (m *Manager) ReleaseIdle() {
+	for _, pool := range []*pgxpool.Pool{m.ReadPool(), m.PrivPool()} {
+		if pool != nil {
+			pool.Reset()
+		}
 	}
 }
 

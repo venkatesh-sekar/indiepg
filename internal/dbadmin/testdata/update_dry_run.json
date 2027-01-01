@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "ok": true,
+  "command": "db update",
+  "changed": false,
+  "dry_run": true,
+  "data": {
+    "database": {
+      "name": "myapp",
+      "owner": "myapp_owner",
+      "state": "ready",
+      "size_bytes": 7500000,
+      "connection_limit": -1,
+      "connections": 7,
+      "public_connect": false,
+      "app_schemas": true,
+      "extensions": [],
+      "logins": [
+        {
+          "name": "myapp_app",
+          "kind": "app",
+          "managed": true
+        },
+        {
+          "name": "myapp_readonly",
+          "kind": "readonly",
+          "managed": true
+        }
+      ],
+      "read_access": [],
+      "pooled": true
+    },
+    "connection": {
+      "port": 5432,
+      "pooler_port": 6432,
+      "pool_size": 20
+    },
+    "pool": {
+      "enabled": true,
+      "port": 6432,
+      "databases": [
+        {
+          "name": "myapp",
+          "pool_size_now": null,
+          "pool_size_new": 10
+        },
+        {
+          "name": "shop",
+          "pool_size_now": 20,
+          "pool_size_new": 10
+        }
+      ],
+      "logins_added": [],
+      "logins_removed": [
+        "myapp_app",
+        "myapp_readonly"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "pool",
+      "detail": "off",
+      "status": "planned"
+    }
+  ],
+  "warnings": [],
+  "confirm": {
+    "value": "myapp",
+    "reason": "apps that reach myapp through port 6432 lose access"
+  },
+  "error": null
+}

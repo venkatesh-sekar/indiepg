@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
-	"github.com/venkatesh-sekar/indiepg/internal/config"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
@@ -138,14 +137,9 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 	//
 	// The self-heal runs under the backup single-flight guard (stanza-create
 	// collides with a running backup's lock), so an overlap is a clean conflict.
-	cfg, err := config.Load(ctx, s.store)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
 	configureFailed := false
 	id, err := s.backups.StartBackupPrepared(ctx, t, func(ctx context.Context) error {
-		_, cerr := s.ensureBackupConfigured(ctx, cfg)
+		_, cerr := s.applySavedBackupConfig(ctx)
 		configureFailed = cerr != nil
 		return cerr
 	})
@@ -194,9 +188,22 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock, err := s.lockWholeServer(ctx)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer unlock()
+
 	// A restore replaces the whole data directory: refuse while a migration is
-	// importing, and block new imports until it ends.
+	// importing or a version upgrade works on the cluster, and block both until it
+	// ends (see claimUpgrade).
+	if !s.upgradeMu.TryLock() {
+		writeError(w, errUpgradeInProgress())
+		return
+	}
 	releaseRestore, ok := s.claimRestoreExclusive()
+	s.upgradeMu.Unlock()
 	if !ok {
 		writeError(w, s.gateBusyError())
 		return

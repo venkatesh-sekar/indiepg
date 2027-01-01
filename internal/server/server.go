@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/alert"
@@ -27,6 +28,7 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
 	"github.com/venkatesh-sekar/indiepg/internal/identity"
 	"github.com/venkatesh-sekar/indiepg/internal/migrate"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
 	"github.com/venkatesh-sekar/indiepg/internal/pg/guard"
 	"github.com/venkatesh-sekar/indiepg/internal/pgbouncer"
@@ -48,15 +50,27 @@ type Options struct {
 	Config config.Config
 	Store  *store.Store
 	Logger *core.Logger
+	// StatePath is the store's file. The lock shared with "indiepg db" lives next
+	// to it.
+	StatePath string
 }
 
 // Server is the HTTP panel. It owns the chi router, the authenticator, and the
 // embedded SPA filesystem.
 type Server struct {
+	// swapRecovery lets one recovery of stopped imports run at a time.
+	swapRecovery sync.Mutex
+
 	cfg   config.Config
 	store *store.Store
 	log   *core.Logger
 	auth  *auth.Authenticator
+
+	// lockPath is the lock shared with "indiepg db"; lockFile keeps it open while
+	// the panel runs, see holdLockFile.
+	lockPath string
+	lockWait time.Duration // how long a request waits for it
+	lockFile *os.File
 
 	// Feature managers, constructed from cfg+store in newServer. pg owns the
 	// Postgres connection pools (read-only + privileged) used by the query box,
@@ -82,8 +96,12 @@ type Server struct {
 	// target without a restart (mirroring the backup Manager + drop transport), and
 	// without racing the migration handlers/workers that read it.
 	migrateEngine migrate.PgEngine
-	migrateMu     sync.RWMutex
-	migrate       *migrate.Service
+	// describeDatabase replaces pg.DescribeDatabase in tests, see describe.
+	describeDatabase func(ctx context.Context, name string) (pg.DatabaseIdentity, error)
+	// migrateWorkBase is migrateWorkBaseDir; tests use a directory of their own.
+	migrateWorkBase string
+	migrateMu       sync.RWMutex
+	migrate         *migrate.Service
 	// runner is the shared OS command runner the feature managers were built with.
 	// It is retained so a config save can rebuild the S3-backed migration Service
 	// (migrateServiceFor needs it) without a restart.
@@ -128,6 +146,9 @@ type Server struct {
 	// the backup single-flight guard.
 	upgrades  *pg.UpgradeStore
 	upgradeMu sync.Mutex
+	// settling is set while settleStoppedImports works. It is set holding upgradeMu, so a
+	// version upgrade never stops Postgres in the middle of a DROP DATABASE.
+	settling atomic.Bool
 
 	// Background telemetry + alerting. collector samples host/PG metrics (folding
 	// in backup health) and buffers them; engine evaluates the persisted alert
@@ -171,6 +192,9 @@ func New(opts Options) (*Server, error) {
 	if opts.Store == nil {
 		return nil, core.InternalError("server: Store is required")
 	}
+	if opts.StatePath == "" {
+		return nil, core.InternalError("server: StatePath is required")
+	}
 	log := opts.Logger
 	if log == nil {
 		log = core.Discard()
@@ -187,6 +211,9 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	srv.lockPath = oplock.Path(opts.StatePath)
+	srv.holdLockFile()
 
 	srv.startup()
 
@@ -257,6 +284,94 @@ func (s *Server) startupConnect() {
 	// background once the panel is serving.
 }
 
+// connectPoll is how soon goConnect looks for Postgres; it then waits longer each
+// time, up to connectPollMax.
+var (
+	connectPoll    = 2 * time.Second
+	connectPollMax = 15 * time.Second
+)
+
+// goConnect connects the panel to a Postgres that was not there when the panel
+// started, as soon as it is: a server that boots starts them in any order. It ends
+// then, or with the server (bgCtx), tracked by healWG.
+func (s *Server) goConnect() {
+	s.healWG.Add(1)
+	go func() {
+		defer s.healWG.Done()
+		for wait := connectPoll; !s.connectNow(); wait = min(wait*2, connectPollMax) {
+			select {
+			case <-s.bgCtx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+		s.log.Info("connected to postgres, which was not reachable when the panel started")
+		s.goHealPanelRead("connected")
+		s.goCleanUpInterruptedRestores()
+	}()
+}
+
+// connectNow is one try of goConnect. It does what the start would have done, and
+// like there no job may run meanwhile that restarts Postgres, imports into it or
+// changes its databases. The work directories of interrupted imports are not its
+// business: the start has removed them, and those that exist now belong to jobs of
+// this run.
+func (s *Server) connectNow() bool {
+	ctx, cancel := context.WithTimeout(s.bgCtx, startupRecoveryTimeout)
+	defer cancel()
+	if up, err := s.pg.IsRunning(ctx); err != nil || !up {
+		return false
+	}
+	release, ok := s.tryBackupConfigGate()
+	if !ok {
+		return false
+	}
+	defer release()
+	s.startupConnect()
+	if s.pg.PrivPool() == nil {
+		return false
+	}
+	s.recoverInterruptedSwaps(ctx)
+	return true
+}
+
+// finishDeletionsEvery is how often goFinishDeletions looks.
+var finishDeletionsEvery = time.Minute
+
+// goFinishDeletions gives databases their names back whose deletion was interrupted
+// (pg.Manager.FinishDeletions), by a crash of the panel, of "indiepg db", of Postgres
+// or of the whole server. It leaves them alone while another job runs.
+func (s *Server) goFinishDeletions() {
+	s.healWG.Add(1)
+	go func() {
+		defer s.healWG.Done()
+		for {
+			s.finishDeletions()
+			select {
+			case <-s.bgCtx.Done():
+				return
+			case <-time.After(finishDeletionsEvery):
+			}
+		}
+	}()
+}
+
+func (s *Server) finishDeletions() {
+	ctx, cancel := context.WithTimeout(s.bgCtx, startupRecoveryTimeout)
+	defer cancel()
+	if found, err := s.pg.HasDeletionToFinish(ctx); err != nil || !found {
+		return // no connection: the next look will tell
+	}
+	release, ok := s.tryBackupConfigGate()
+	if !ok {
+		return
+	}
+	defer release()
+	if err := s.pg.FinishDeletions(ctx, ""); err != nil && ctx.Err() == nil {
+		s.log.Warn("could not finish an interrupted deletion; will retry", "err", err)
+	}
+}
+
 // startupConfigureBackups self-heals the pgBackRest config from the persisted
 // S3 settings so an upgrade/restart re-applies a backup target configured in a
 // prior run. Best effort: a failure (Postgres down, not root, bad credentials)
@@ -269,7 +384,7 @@ func (s *Server) startupConfigureBackups(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, startupBackupConfigTimeout)
 	defer cancel()
 	if berr := s.backups.WithBackupGuard(ctx, func(ctx context.Context) error {
-		_, cerr := s.ensureBackupConfigured(ctx, s.cfg)
+		_, cerr := s.applySavedBackupConfig(ctx)
 		return cerr
 	}); berr != nil {
 		s.log.Warn("could not configure pgBackRest from stored settings; backups may be unavailable until fixed", "err", berr)
@@ -326,11 +441,28 @@ func (s *Server) tryBackupConfigGate() (func(), bool) {
 		return nil, false
 	}
 	defer s.upgradeMu.Unlock()
-	release, ok := s.claimExclusive(backupConfigInFlightTarget)
-	if !ok {
+	// Also keep out changes to databases (the panel's and "indiepg db") and updates of
+	// indiepg: this may restart Postgres. A lock file that cannot be opened must not
+	// stop backups.
+	unlock, err := s.lockAgainstUpdates(context.Background(), func(ctx context.Context, path string, _ time.Duration) (func(), error) {
+		return oplock.Shared(ctx, path, 0)
+	})
+	if core.CodeOf(err) == oplock.CodeBusy {
 		return nil, false
 	}
-	return sync.OnceFunc(release), true
+	if err != nil {
+		s.log.Warn("applying the backup settings without the locks against database changes and updates", "err", err)
+		unlock = func() {}
+	}
+	release, ok := s.claimExclusive(backupConfigInFlightTarget)
+	if !ok {
+		unlock()
+		return nil, false
+	}
+	return sync.OnceFunc(func() {
+		release()
+		unlock()
+	}), true
 }
 
 // configSaveGateWait bounds how long a settings save waits for ANOTHER backup
@@ -352,7 +484,7 @@ func (s *Server) claimGateForConfigSave(ctx context.Context) (func(), bool) {
 		if release, ok := s.tryBackupConfigGate(); ok {
 			return release, true
 		}
-		if !s.backupConfigInFlight() {
+		if !s.backupConfigInFlight() && !s.databaseChangeRunning() {
 			return nil, false
 		}
 		select {
@@ -363,10 +495,21 @@ func (s *Server) claimGateForConfigSave(ctx context.Context) (func(), bool) {
 	}
 }
 
+// databaseChangeRunning reports whether a change to a database, a login or the
+// pooler holds the lock. Those take seconds, so a settings save waits for them.
+func (s *Server) databaseChangeRunning() bool {
+	unlock, err := oplock.Shared(context.Background(), s.lockPath, 0)
+	if err != nil {
+		return core.CodeOf(err) == oplock.CodeBusy
+	}
+	unlock()
+	return false
+}
+
 // errConfigSaveGateBusy is the non-fatal warning a settings save returns when
 // it could not apply the backup config because the server is busy.
 func errConfigSaveGateBusy() error {
-	return core.ConflictError("settings saved but not applied yet: a migration import, backup restore or PostgreSQL version upgrade is running, and applying backup settings can restart PostgreSQL").
+	return core.ConflictError("settings saved but not applied yet: a migration import, backup restore, PostgreSQL version upgrade or database change is running, and applying backup settings can restart PostgreSQL").
 		WithHint("they are applied automatically before the next scheduled backup; or save again once that work finishes")
 }
 
@@ -390,9 +533,7 @@ func (s *Server) startupRecover() {
 	// After the sweep, so every such job is already marked failed and the
 	// recovery note lands on its record.
 	startupStep(startupRecoveryTimeout, s.recoverInterruptedSwaps)
-	if rerr := os.RemoveAll(migrateWorkBaseDir); rerr != nil {
-		s.log.Warn("could not clear stale migration work dir on startup", "dir", migrateWorkBaseDir, "err", rerr)
-	}
+	startupStep(startupRecoveryTimeout, s.clearImportDirs)
 
 	// Reconcile drop-off sessions left "importing" by a panel restart (their worker
 	// goroutine is gone): the linked migration decides the terminal status (a genuinely-
@@ -451,7 +592,7 @@ func (s *Server) ensureBackupConfigured(ctx context.Context, cfg config.Config) 
 		return false, err
 	}
 
-	// Provision in the order pgBackRest requires (ported from server-management):
+	// Provision in the order pgBackRest requires (ported from the predecessor):
 	//   1. write the managed pgBackRest config (+ local repo dir),
 	//   2. enable Postgres WAL archiving (archive_mode/command, wal_level) and
 	//      restart Postgres if a postmaster-only setting changed — without this
@@ -479,6 +620,17 @@ func (s *Server) ensureBackupConfigured(ctx context.Context, cfg config.Config) 
 	}
 
 	return prefixChanged || cfgChanged || archChanged, nil
+}
+
+// applySavedBackupConfig is ensureBackupConfigured for the settings as they are
+// saved now. Callers wait for the server or for another backup first, and settings
+// read before that may have been replaced since.
+func (s *Server) applySavedBackupConfig(ctx context.Context) (bool, error) {
+	cfg, err := config.Load(ctx, s.store)
+	if err != nil {
+		return false, err
+	}
+	return s.ensureBackupConfigured(ctx, cfg)
 }
 
 // backupConfigParams builds the pgBackRest config params from cfg plus the live
@@ -732,21 +884,27 @@ func errImportTargetBusy(target string) error {
 // newServer is the unexported builder used by New and by tests to inject a
 // pre-wired authenticator and SPA filesystem.
 func newServer(cfg config.Config, st *store.Store, log *core.Logger, authn *auth.Authenticator, dist fs.FS, ttl time.Duration) (*Server, error) {
+	return newServerWithRunner(exec.NewOSRunner(log, false), cfg, st, log, authn, dist, ttl)
+}
+
+// newServerWithRunner is newServer with the runner for all its commands: a test
+// must not run any on the machine it happens to be on.
+func newServerWithRunner(runner exec.Runner, cfg config.Config, st *store.Store, log *core.Logger, authn *auth.Authenticator, dist fs.FS, ttl time.Duration) (*Server, error) {
 	// Feature managers share one OS command runner. These are pure constructors
 	// with no IO until first use, so they are safe to build here (tests that call
 	// newServer get a Manager that is simply never Connect-ed).
-	runner := exec.NewOSRunner(log, false)
 	pgmgr := pg.New(pg.Options{Runner: runner, Config: cfg, Logger: log})
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:    cfg,
-		store:  st,
-		log:    log,
-		auth:   authn,
-		pg:     pgmgr,
-		runner: runner,
-		guard:  guard.New(guard.Options{ReadOnly: true, AutoLimit: cfg.QueryLimit}),
+		cfg:      cfg,
+		store:    st,
+		log:      log,
+		auth:     authn,
+		lockWait: oplock.DefaultWait,
+		pg:       pgmgr,
+		runner:   runner,
+		guard:    guard.New(guard.Options{ReadOnly: true, AutoLimit: cfg.QueryLimit}),
 		backups: backup.New(backup.Options{
 			Runner: runner, Store: st, Config: cfg, Logger: log,
 			// Wire the single-writer ownership guard when an S3 target is already
@@ -765,9 +923,10 @@ func newServer(cfg config.Config, st *store.Store, log *core.Logger, authn *auth
 
 		// Migration: the dump/restore engine is always available (direct pull needs
 		// no S3); the S3 session Service is built only when an S3 target exists.
-		migrateEngine: migrate.NewEngine(runner, log),
-		migrate:       migrateServiceFor(cfg, runner, log),
-		drops:         dropTransportFor(cfg, log),
+		migrateEngine:   migrate.NewEngine(runner, log),
+		migrateWorkBase: migrateWorkBaseDir,
+		migrate:         migrateServiceFor(cfg, runner, log),
+		drops:           dropTransportFor(cfg, log),
 
 		// Version-upgrade durable state, backed by the panel's local store (config
 		// key/value table). The *store.Store satisfies pg.StateStore directly.
@@ -829,6 +988,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	s.startBackgroundJobs(ctx)
 	defer s.stopBackgroundJobs()
 
+	defer closeQuietly(s.lockFile)
+
 	// Background work (the panel read self-heals) stops when serving stops, and
 	// is waited for — the runner stops its psql promptly — so nothing outlives
 	// the server. Deferred in this order so the cancel runs before the wait.
@@ -843,10 +1004,15 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	// step's budget.
 	if s.pg.PrivPool() != nil {
 		s.goHealPanelRead("startup")
+	} else {
+		s.goConnect()
 	}
+	s.goFinishDeletions()
 	// Re-apply the stored backup settings in the background too: it may wait on
 	// S3 or restart Postgres, which must not keep the panel from serving.
 	s.goConfigureBackups()
+	s.goCleanUpInterruptedRestores()
+	s.goSettleStoppedImports()
 
 	errCh := make(chan error, 1)
 	go func() {

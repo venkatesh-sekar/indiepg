@@ -176,7 +176,7 @@ func TestCompareRowCountsByTable_dotNamesDoNotCollide(t *testing.T) {
 	tgt := map[TableKey]int64{{Schema: "a", Name: "b.c"}: 50, {Schema: "a.b", Name: "c"}: 200}
 	diffs := compareRowCountsByTable(src, tgt)
 	require.Len(t, diffs, 1, "the per-pair comparison must catch the a/b.c mismatch")
-	require.Equal(t, "a.b.c", diffs[0].Table)
+	require.Equal(t, `a."b.c"`, diffs[0].Table)
 	require.Equal(t, int64(100), diffs[0].Source)
 	require.Equal(t, int64(50), diffs[0].Target)
 }
@@ -324,9 +324,9 @@ func TestImportFromDrop_happyPath(t *testing.T) {
 	require.Equal(t, map[string]int64{"public.users": 4}, rec.srcCounts)
 	require.Contains(t, rec.phases(), PhaseDownloading)
 	require.Equal(t, []Phase{PhaseValidating, PhaseDownloading, PhaseRestoring, PhaseVerifying}, rec.phases())
-	// The dump download is hard-capped at the single-PUT ceiling so a dump swapped
-	// huge after the StatObject pre-check cannot exhaust the disk.
-	require.Equal(t, MaxDropBytes, tr.downloadMax)
+	// The dump download is hard-capped at the size the disk was checked for, so a dump
+	// swapped huge after the StatObject pre-check cannot exhaust the disk.
+	require.Equal(t, int64(len(dump)), tr.downloadMax)
 	// On success the full DB at rest is removed.
 	require.Contains(t, tr.deletes, DropDumpKey("ABCDEF"))
 	require.Contains(t, tr.deletes, DropMetaKey("ABCDEF"))
@@ -370,14 +370,14 @@ func TestImportFromDrop_nonOverwriteRestoreFailurePreservesExistingTarget(t *tes
 
 	// exists:true => the DB pre-existed; prepareTarget creates nothing, so the
 	// failed restore must not drop it.
-	eng := &fakeEngine{exists: true, restoreErr: core.ExecError("pg_restore boom")}
+	eng := &fakeEngine{exists: true, lost: []string{"function public.f()"}, restoreErr: core.ExecError("pg_restore boom")}
 	rec := &fakeRecorder{}
 	o := newOrch(t, eng, nil, nil)
 	err := o.ImportFromDrop(context.Background(), tr, dropSpec("ABCDEF"), rec)
 	require.Error(t, err)
 	require.Empty(t, eng.dropped, "a pre-existing target the operator declined to overwrite is never dropped")
 	require.Empty(t, eng.created, "the pre-existing target is not (re)created")
-	require.Contains(t, err.Error(), "existed before this import")
+	require.Contains(t, err.Error(), "was here before this import")
 	require.Empty(t, tr.deletes, "the dump is kept in S3 for retry")
 }
 
@@ -412,6 +412,25 @@ func TestImportFromDrop_onTargetCreatedFiresWhenCreated(t *testing.T) {
 	require.Equal(t, []string{"appdb"}, eng.created)
 }
 
+// A replacement isn't reported as created. After a rollback the original has the name
+// again, and the cleanup at the next start drops what a stopped import reported.
+func TestImportFromDrop_onTargetCreatedSkippedWhenReplacing(t *testing.T) {
+	for _, trusted := range []bool{false, true} {
+		tr := newFakeDrop()
+		stageDrop(t, tr, "ABCDEF", []byte("PGDMP"), map[string]int64{})
+		eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app"}
+		o := newOrch(t, eng, nil, nil)
+		o.SetTrustedSource(trusted)
+		called := 0
+		spec := dropSpec("ABCDEF")
+		spec.Overwrite = !trusted // a trusted restore replaces an empty database as well
+		spec.OnTargetCreated = func(ctx context.Context) error { called++; return nil }
+		require.NoError(t, o.ImportFromDrop(context.Background(), tr, spec, &fakeRecorder{}))
+		require.NotEmpty(t, eng.renames, "the original was moved aside")
+		require.Zero(t, called)
+	}
+}
+
 // TestImportFromDrop_onTargetCreatedSkippedWhenPreExisting verifies the hook does NOT
 // fire for a pre-existing target (the import created nothing), so reconciliation never
 // drops a database the operator already had.
@@ -419,7 +438,7 @@ func TestImportFromDrop_onTargetCreatedSkippedWhenPreExisting(t *testing.T) {
 	tr := newFakeDrop()
 	stageDrop(t, tr, "ABCDEF", []byte("PGDMP"), map[string]int64{})
 
-	eng := &fakeEngine{exists: true, rowCounts: map[string]map[string]int64{"tgt:appdb": {}}}
+	eng := &fakeEngine{exists: true, lost: []string{"function public.f()"}, rowCounts: map[string]map[string]int64{"tgt:appdb": {}}}
 	rec := &fakeRecorder{}
 	o := newOrch(t, eng, nil, nil)
 	spec := dropSpec("ABCDEF")
@@ -504,9 +523,11 @@ func TestImportFromDrop_rowMismatch(t *testing.T) {
 	require.Contains(t, err.Error(), "verification failed")
 	require.False(t, rec.succeeded)
 	require.Empty(t, tr.deletes, "a verification failure keeps the S3 objects")
-	// The target PRE-EXISTED (exists:true), so a verification failure must never drop
-	// it (the operator may have created it with extensions/schemas).
-	require.Empty(t, eng.dropped, "a pre-existing target is never dropped on verification failure")
+	// The target PRE-EXISTED (exists:true) and was empty: it was set aside for the copy,
+	// and a verification failure drops the copy and brings it back.
+	require.Contains(t, err.Error(), `the original "appdb" was put back unchanged`)
+	require.Equal(t, [][2]string{{"appdb", ReplacedName("appdb")}, {ReplacedName("appdb"), "appdb"}}, eng.renames)
+	require.Equal(t, []string{"appdb"}, eng.dropped, "only the copy, which had the name then")
 }
 
 // TestImportFromDrop_verificationFailureDropsCreatedTarget pins finding #11: a

@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
 )
 
 // Phase is the finer-grained step within a migration that the UI surfaces in
@@ -75,12 +77,18 @@ type Job struct {
 	Target         ConnInfo
 	TargetDatabase string
 	Overwrite      bool
+	// ExistingRoles are roles of this server that a cluster migration may use as they
+	// are for the source's roles of the same name.
+	ExistingRoles []string
 	// Exclude lists tables to skip in the dump (single-db only) — passed through
 	// to DumpOpts.ExcludeTables.
 	Exclude []string
 	// ExcludeDatabases lists source databases a cluster migration skips entirely:
 	// they are never dumped, dropped, or restored (cluster only).
 	ExcludeDatabases []string
+	// PostgresAs is the name the source's database postgres gets here. Empty: it isn't
+	// imported, and the migration stops when it holds something and isn't excluded.
+	PostgresAs string
 }
 
 // Orchestrator runs the actual data movement for a migration job. It composes
@@ -108,6 +116,16 @@ type Orchestrator struct {
 	// journal persists overwrite swaps for crash recovery; bound from the
 	// Recorder at each import entry point (see bindJournal). Nil disables it.
 	journal SwapJournal
+	// ledger lists what imports made on this server; bound like the journal.
+	ledger MadeLedger
+	// source names the server this import reads from (see sourceKey).
+	source string
+	// trusted restores dumps with superuser rights (see SetTrustedSource).
+	trusted bool
+
+	// moreRights is set once a note names something that a login can do here and could not
+	// do on the source.
+	moreRights bool
 	// notes are the operator-facing remarks a run attaches to its record, whether
 	// it succeeds or fails (who owns the data, roles that lost SUPERUSER, a
 	// snapshot that could not be taken, a grant that failed). See NotesRecorder
@@ -116,6 +134,26 @@ type Orchestrator struct {
 	// unfrozen is set when source row counts could not be taken inside the dump's
 	// snapshot, so a mismatch may just mean the source was written to meanwhile.
 	unfrozen bool
+}
+
+// SetTrustedSource chooses how the dumps of this import are restored. The
+// default, false, uses a temporary role without superuser rights and refuses
+// what that role cannot restore. With true the dump is restored as the superuser:
+// anything in it runs with every right on this server, so it is only for a source
+// the operator trusts completely and chose explicitly.
+func (o *Orchestrator) SetTrustedSource(trusted bool) { o.trusted = trusted }
+
+// beginRestores clears what an interrupted import left on the target, where a
+// failure does not stop the import: leftovers cannot log in or be connected to.
+// It fails when the result of the import could not be counted.
+func (o *Orchestrator) beginRestores(ctx context.Context, tgt ConnInfo) error {
+	if o.trusted {
+		o.note("This import was run as a trusted source: the dump was restored with superuser rights, so everything it contains could run with full access to this server.")
+	}
+	if err := o.engine.CleanupRestores(ctx, tgt); err != nil {
+		o.log.Warn("could not remove the leftovers of an interrupted import", "error", err)
+	}
+	return o.engine.CheckTarget(ctx, tgt)
 }
 
 // NotesRecorder is an optional Recorder extension. When the Recorder implements
@@ -212,6 +250,10 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 	if err := o.checkVersions(ctx, srcVersion, job.Target); err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	if err := o.beginRestores(ctx, job.Target); err != nil {
+		return o.fail(ctx, rec, err)
+	}
+	o.source = o.sourceKey(ctx, job.Source)
 	if err := o.validateTargetOverwrite(ctx, job); err != nil {
 		return o.fail(ctx, rec, err)
 	}
@@ -222,6 +264,8 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 	if err := o.checkSingleRestoreSpace(ctx, job.Target, job.TargetDatabase, job.Overwrite, srcSize, srcSize); err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	ctx, unguard := o.guardDisk(ctx, job.Target)
+	defer func() { _, _ = unguard() }()
 
 	// --- dumping ---------------------------------------------------------
 	o.stage(ctx, rec, StatusImporting, PhaseDumping)
@@ -231,6 +275,7 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 	if err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	from := o.readSource(ctx, job.Source, job.Source.Database)
 	_ = rec.Progress(ctx, 0, 1, info.SizeBytes)
 
 	// --- restoring -------------------------------------------------------
@@ -243,15 +288,22 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 
 	// --- verifying -------------------------------------------------------
 	o.stage(ctx, rec, StatusImporting, PhaseVerifying)
-	tgtCounts, err := o.engine.RowCounts(ctx, job.Target, job.TargetDatabase)
+	tgtCounts, err := o.engine.CountTarget(ctx, job.Target, job.TargetDatabase)
 	if err != nil {
 		return o.fail(ctx, rec, o.rollbackTarget(ctx, job.Target, sw, err))
 	}
 	if diffs := CompareRowCounts(srcCounts, tgtCounts); len(diffs) > 0 {
 		return o.fail(ctx, rec, o.rollbackTarget(ctx, job.Target, sw, o.rowMismatchError(diffs)))
 	}
+	sw.from = from
+	if ctx, err = unguard(); err != nil { // the last look: once apps are let in, nothing is taken back
+		return o.fail(ctx, rec, o.rollbackTarget(ctx, job.Target, sw, err))
+	}
+	if err := o.openTarget(ctx, job.Target, sw); err != nil {
+		return o.fail(ctx, rec, o.rollbackTarget(ctx, job.Target, sw, err))
+	}
 	o.commitTarget(ctx, job.Target, sw)
-	if err := o.succeed(ctx, rec, srcCounts, tgtCounts); err != nil {
+	if err := o.succeed(ctx, rec, srcCounts, flattenRowCounts(tgtCounts)); err != nil {
 		return o.fail(ctx, rec, err)
 	}
 	return nil
@@ -273,14 +325,11 @@ func (o *Orchestrator) directSingle(ctx context.Context, job Job, rec Recorder) 
 // the local postgres superuser or the panel's own roles, no migrated role keeps
 // SUPERUSER / REPLICATION / BYPASSRLS / CREATEROLE, a membership in a predefined
 // pg_ role or a privilege on a server parameter, and the panel role hardening is
-// re-applied right after the replay. A source role
-// that already exists locally would have its password, attributes, and
-// memberships reset by the replay, so that is refused unless Overwrite is set.
+// re-applied right after the replay. A role that was here before is never changed,
+// also with Overwrite (see planRoles).
 //
 // Safety: every source database name is validated, and (without Overwrite) every
-// target that already holds user tables is refused, BEFORE anything is written.
-// A target that exists but is empty is restored into in place (no --create),
-// exactly like single-database mode. With Overwrite (the handler already
+// database that exists here is refused, BEFORE anything is written. With Overwrite (the handler already
 // required the typed sentinel), each existing target is swapped: renamed aside,
 // the copy restored and verified, and only then is the original dropped — a
 // failure puts the original back. Databases are verified one by one right after
@@ -296,11 +345,17 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 	if err := o.checkVersions(ctx, srcVersion, job.Target); err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	if err := o.beginRestores(ctx, job.Target); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	dbs, err := o.engine.ListDatabases(ctx, job.Source)
 	if err != nil {
 		return o.fail(ctx, rec, err)
 	}
 	dbs = withoutDatabases(dbs, job.ExcludeDatabases)
+	if dbs, err = o.addPostgres(ctx, job, dbs); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	total := int64(len(dbs))
 	_ = rec.Progress(ctx, 0, total, 0)
 	if o.hardenPanelRoles == nil {
@@ -314,22 +369,43 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 			return o.fail(ctx, rec, err)
 		}
 	}
+	if err := o.refuseTemporary(ctx, job.Source, dbs); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 
-	// Safety: refuse to write over a non-empty target database unless the
-	// operator opted into overwrite (the handler already required the typed
-	// sentinel confirmation for that). Mirrors directSingle's gate, and runs for
-	// every database BEFORE the globals replay so a refusal changes nothing.
-	if !job.Overwrite {
-		for _, db := range dbs {
-			nonEmpty, err := o.engine.DatabaseNonEmpty(ctx, job.Target, db.Name)
-			if err != nil {
-				return o.fail(ctx, rec, err)
-			}
-			if nonEmpty {
-				return o.fail(ctx, rec, core.RequireConfirmation(
-					"overwrite database "+db.Name, db.Name, ""))
-			}
+	// Without the operator's word a database that is here is never written to, not even
+	// an empty one: its owner, its functions and its default privileges were made for
+	// something else. All of them are checked before anything is written.
+	o.source = o.sourceKey(ctx, job.Source)
+	names := make([]string, len(dbs))
+	var here, finished []string
+	for i, db := range dbs {
+		names[i] = job.targetName(db.Name)
+		earlier, err := o.earlierCopy(ctx, job.Target, names[i])
+		if err != nil {
+			return o.fail(ctx, rec, err)
 		}
+		if job.Overwrite || earlier != nil && !earlier.Done {
+			continue
+		}
+		if earlier != nil {
+			finished = append(finished, core.QuoteIdent(names[i]))
+		}
+		exists, err := o.engine.DatabaseExists(ctx, job.Target, names[i])
+		if err != nil {
+			return o.fail(ctx, rec, err)
+		}
+		if exists {
+			here = append(here, core.QuoteIdent(names[i]))
+		}
+	}
+	if len(finished) > 0 && len(finished) == len(here) {
+		return o.fail(ctx, rec, core.ConflictError("an import that was stopped had already opened these databases to their logins, nothing was changed: %s", listUpTo(here, maxListedRoles)).
+			WithHint("leave them out to import the rest, or turn on Replace to import them once more"))
+	}
+	if len(here) > 0 {
+		return o.fail(ctx, rec, core.ConflictError("these databases of the source already exist on this server, nothing was changed: %s", listUpTo(here, maxListedRoles)).
+			WithHint("turn on Replace to replace them with the source's, drop them if they are empty, or leave them out of the import"))
 	}
 	// Dumps are written (and removed) one database at a time, so the largest one
 	// bounds the space needed.
@@ -345,10 +421,28 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 	if err := o.checkRestoreSpace(ctx, job.Target, "the cluster", largest, o.clusterRestorePeak(ctx, job, dbs), job.Overwrite); err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	whole := ctx
+	ctx, unguard := o.guardDisk(ctx, job.Target)
+	defer func() { _, _ = unguard() }()
+
+	// Every database is checked before the globals replay, so that one that needs
+	// superuser rights is refused while nothing has been changed.
+	for _, db := range dbs {
+		src := job.Source
+		src.Database = db.Name
+		if err := o.trial(ctx, job.Target, func(scratch string) error {
+			if o.trusted {
+				return o.engine.CheckLocale(ctx, src, job.Target, db.Name, scratch)
+			}
+			return o.engine.CheckSource(ctx, src, job.Target, o.workDir, scratch)
+		}); err != nil {
+			return o.fail(ctx, rec, withSuffix(err, "; database "+core.QuoteIdent(db.Name)))
+		}
+	}
 
 	// --- globals first ---------------------------------------------------
 	o.stage(ctx, rec, StatusImporting, PhaseDumping)
-	globalsPath := filepath.Join(o.workDir, "globals.sql")
+	globalsPath := filepath.Join(o.workDir, GlobalsFile)
 	gd, err := o.engine.DumpGlobals(ctx, job.Source, globalsPath)
 	if err != nil {
 		return o.fail(ctx, rec, err)
@@ -357,58 +451,83 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 		o.note("The source did not allow reading role passwords (normal on managed Postgres), so the migrated roles " +
 			"were created without one. Set a new password for each login role in Roles & Databases before your app connects.")
 	}
-	migratedRoles, err := o.prepareGlobals(ctx, job, globalsPath)
+	roles, err := o.prepareRoles(ctx, job, globalsPath, names)
 	if err != nil {
 		return o.fail(ctx, rec, err)
 	}
-	// Replay globals into the local target BEFORE per-database restores so the
-	// roles/grants the archives reference exist. The panel role hardening runs
-	// even when the replay reports an error, since a partial replay may still
-	// have applied statements.
+	// The roles come before the databases, which name them. The panel role hardening runs
+	// even when that fails, since a tablespace can fail after the roles were added.
 	o.stage(ctx, rec, StatusImporting, PhaseRestoring)
+	var done []string
+	var unlike differences
+	fail := func(err error) error {
+		o.noteDifferences(&unlike) // of the databases that stay
+		return o.fail(ctx, rec, o.rolesStay(ctx, job, roles, clusterProgress(diskCause(ctx, err), done)))
+	}
+	if err := o.recordRoles(ctx, job.Target, roles, rolesPlanned); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	restoreErr := o.engine.RestoreGlobals(ctx, job.Target, globalsPath)
-	hardenErr := o.hardenPanelRoles(ctx, migratedRoles)
+	if err := o.recordRoles(ctx, job.Target, roles, rolesAdded); err != nil && restoreErr == nil {
+		restoreErr = err
+	}
+	hardenErr := o.hardenPanelRoles(ctx, roles.made)
 	if restoreErr != nil {
-		return o.fail(ctx, rec, restoreErr)
+		return fail(restoreErr)
 	}
 	if hardenErr != nil {
-		return o.fail(ctx, rec, core.ExecError("re-applying panel role hardening after the globals replay failed").Wrap(hardenErr))
+		return fail(core.ExecError("re-applying panel role hardening after adding the source's roles failed").Wrap(hardenErr))
 	}
 
 	// --- per-database loop ----------------------------------------------
 	var bytesTotal int64
 	mergedSrc := map[string]int64{}
 	mergedTgt := map[string]int64{}
-	var done []string
 	for i, db := range dbs {
 		o.stage(ctx, rec, StatusImporting, PhaseDumping)
 		dumpPath := filepath.Join(o.workDir, "db_"+strconv.Itoa(i)+".dump")
 		info, srcCounts, err := o.dumpWithCounts(ctx, job.Source, db.Name, dumpPath, DumpOpts{})
 		if err != nil {
-			return o.fail(ctx, rec, clusterProgress(err, done))
+			return fail(err)
 		}
+		from := o.readSource(ctx, job.Source, db.Name)
 		bytesTotal += info.SizeBytes
 		_ = rec.Progress(ctx, int64(i), total, bytesTotal)
 
 		o.stage(ctx, rec, StatusImporting, PhaseRestoring)
+		name := names[i]
 		sw, err := o.restoreClusterDB(ctx, job, db.Name, dumpPath)
 		if err != nil {
-			return o.fail(ctx, rec, clusterProgress(err, done))
+			return fail(err)
 		}
-		o.grantPanelRead(ctx, job.Target, db.Name)
+		o.grantPanelRead(ctx, job.Target, name)
 
 		o.stage(ctx, rec, StatusImporting, PhaseVerifying)
-		tgtCounts, err := o.engine.RowCounts(ctx, job.Target, db.Name)
+		tgtCounts, err := o.engine.CountTarget(ctx, job.Target, name)
 		if err != nil {
-			return o.fail(ctx, rec, clusterProgress(o.rollbackTarget(ctx, job.Target, sw, err), done))
+			return fail(o.rollbackTarget(ctx, job.Target, sw, err))
 		}
 		if diffs := CompareRowCounts(srcCounts, tgtCounts); len(diffs) > 0 {
-			return o.fail(ctx, rec, clusterProgress(o.rollbackTarget(ctx, job.Target, sw, o.rowMismatchError(diffs)), done))
+			return fail(o.rollbackTarget(ctx, job.Target, sw, o.rowMismatchError(diffs)))
+		}
+		o.noteViews(ctx, job.Target, name, from)
+		here := o.readDetails(ctx, job.Target, name)
+		if sw.limit >= 0 {
+			if err := o.engine.LimitConnections(ctx, job.Target, name, sw.limit); err != nil {
+				return fail(o.rollbackTarget(ctx, job.Target, sw, carryStderr(core.ExecError("could not set the connection limit of %s", core.QuoteIdent(name)), err).Wrap(err)))
+			}
+		}
+		if err := diskCause(ctx, nil); err != nil {
+			return fail(o.rollbackTarget(ctx, job.Target, sw, err))
+		}
+		if err := o.openOwn(ctx, job.Target, sw, true); err != nil {
+			return fail(o.rollbackTarget(ctx, job.Target, sw, err))
 		}
 		o.commitTarget(ctx, job.Target, sw)
-		mergeCounts(mergedSrc, db.Name, srcCounts)
-		mergeCounts(mergedTgt, db.Name, tgtCounts)
-		done = append(done, db.Name)
+		unlike.add(name, from.details, nil, here, true, o.trusted)
+		mergeCounts(mergedSrc, name, srcCounts)
+		mergeCounts(mergedTgt, name, flattenRowCounts(tgtCounts))
+		done = append(done, name)
 
 		// Bound disk use across a large cluster; the workDir is also removed
 		// wholesale on return.
@@ -416,56 +535,122 @@ func (o *Orchestrator) directCluster(ctx context.Context, job Job, rec Recorder)
 		_ = rec.Progress(ctx, int64(i+1), total, bytesTotal)
 	}
 
-	if err := o.succeed(ctx, rec, mergedSrc, mergedTgt); err != nil {
-		return o.fail(ctx, rec, err)
+	// Every database is in place, and what is left needs no space.
+	_, _ = unguard()
+	ctx = whole
+	o.finishRoles(ctx, job.Target, roles)
+	o.noteOthers(ctx, job.Source, job.Target, roles.made, done)
+	if o.moreRights || len(unlike.opened)+len(unlike.unread) > 0 {
+		o.note("Apart from what is named here, no login can do more in any database than it could on the source.")
+	} else {
+		o.note("No login can do more in any database than it could on the source.")
 	}
+	o.noteDifferences(&unlike)
+	if err := o.succeed(ctx, rec, mergedSrc, mergedTgt); err != nil {
+		return o.fail(ctx, rec, withSuffix(clusterProgress(err, done), "; the roles of the source were added"))
+	}
+	o.importDone(ctx, job.Target)
 	return nil
 }
 
 // restoreClusterDB restores one cluster archive with its ownership preserved:
-//   - target absent: pg_restore --create builds it from the archive (owner,
-//     settings and database grants included); it is dropped again on failure.
-//   - target present + Overwrite: the original is renamed aside, then --create
+//   - target absent: the restore creates it (owner, settings and database grants
+//     included); it is dropped again on failure.
+//   - target present + Overwrite: the original is renamed aside, then created
 //     as above; on failure the partial copy is dropped and the original renamed
 //     back.
-//   - target present, no Overwrite (already proven to hold no tables): restored
-//     into in place without --create; never dropped, on failure it is left as is.
-func (o *Orchestrator) restoreClusterDB(ctx context.Context, job Job, name, dumpPath string) (*targetSwap, error) {
+func (o *Orchestrator) restoreClusterDB(ctx context.Context, job Job, database, dumpPath string) (*targetSwap, error) {
+	src, name := job.Source, job.targetName(database)
+	src.Database = database
+	facts, err := o.engine.DatabaseFacts(ctx, src, database)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.settleEarlier(ctx, job.Target, name); err != nil {
+		return nil, err
+	}
 	exists, err := o.engine.DatabaseExists(ctx, job.Target, name)
 	if err != nil {
 		return nil, err
 	}
-	sw := &targetSwap{name: name}
+	sw := &targetSwap{name: name, limit: facts.DB.Limit, opening: []string{}}
 	if exists && !job.Overwrite {
-		if err := o.engine.Restore(ctx, job.Target, dumpPath, name, RestoreOpts{}); err != nil {
-			return nil, o.rollbackTarget(ctx, job.Target, sw, err)
-		}
-		return sw, nil
+		return nil, core.ConflictError("database %s was created on this server during the import; it was left as it is", core.QuoteIdent(name))
 	}
 	if exists {
-		backup, err := o.moveAside(ctx, job.Target, name)
-		if err != nil {
+		if err := o.moveAside(ctx, job.Target, sw); err != nil {
 			return nil, err
 		}
-		sw.backup = backup
 	}
-	sw.created = true
-	// --create makes pg_restore issue CREATE DATABASE (and ALTER DATABASE ...
-	// OWNER) from the archive, connecting to the maintenance database first.
-	if err := o.engine.Restore(ctx, job.Target, dumpPath, "postgres", RestoreOpts{Create: true}); err != nil {
+	var off []string
+	var rights rightsChange
+	tmp, err := o.beginOwn(ctx, job.Target, sw)
+	if err == nil {
+		opts := RestoreOpts{Create: true, Source: &src, Trusted: o.trusted, CreateAs: tmp,
+			OnCreated: func(ctx context.Context) error { return o.nameOwn(ctx, job.Target, sw, tmp) }, Opening: &sw.opening, EventTriggersOff: &off, Rights: &rights}
+		if name != database {
+			opts.As = name
+		}
+		err = o.engine.Restore(ctx, job.Target, dumpPath, "postgres", opts)
+	}
+	if err != nil {
 		return nil, o.rollbackTarget(ctx, job.Target, sw, err)
 	}
-	// pg_restore created the database itself, so its OID is only known now: a
-	// crash mid-restore leaves a copy startup recovery cannot prove is this
-	// import's, and it then leaves both databases for the operator.
-	if err := o.journalSwapCreated(ctx, job.Target, sw); err != nil {
-		return nil, o.rollbackTarget(ctx, job.Target, sw, err)
-	}
+	o.noteEventTriggers(name, off)
+	o.noteRights(name, rights)
 	return sw, nil
 }
 
-// clusterProgress appends which databases a failed cluster run had already
-// migrated and verified, so the operator knows what state the server is in.
+// noteRights names every object that the owner of the database can do more with than on
+// the source, and the rights that were left out. The first list is never shortened: what it
+// doesn't name has the rights it had.
+func (o *Orchestrator) noteRights(database string, r rightsChange) {
+	db := core.QuoteIdent(database)
+	if len(r.Given) > 0 {
+		o.moreRights = true
+		also := ""
+		if len(r.Schemas) > 0 {
+			also = "It can also use, with what is open to everybody there, " + strings.Join(r.Schemas, ", ") + ". "
+		}
+		o.note(fmt.Sprintf("%s owns %s, so it and every member of it can now do everything with these objects, which superusers own on the source: %s. %s"+
+			"They bring code that must not run with the rights of a superuser here. Functions among them run with the rights of %s now. "+
+			"If that is too much, give these objects to another role.", core.QuoteIdent(r.Owner), db, strings.Join(r.Given, ", "), also, core.QuoteIdent(r.Owner)))
+	}
+	if len(r.Withheld) > 0 {
+		o.note(fmt.Sprintf("REFERENCES and TRIGGER on tables of superusers in %s were left out, because foreign keys and triggers can run code with the rights of the "+
+			"table's owner: %s. Give such a table to an ordinary role first if an app needs them.", db, listUpTo(r.Withheld, maxListedRoles)))
+	}
+}
+
+// noteOthers names the databases that were here before and let everybody connect, which
+// includes the logins that the import added.
+func (o *Orchestrator) noteOthers(ctx context.Context, src, tgt ConnInfo, made, imported []string) {
+	if len(made) == 0 {
+		return
+	}
+	open, logins, err := o.engine.OpenTo(ctx, tgt, made, imported)
+	var there []string
+	if err == nil {
+		there, _, err = o.engine.OpenTo(ctx, src, nil, nil)
+	}
+	open = slices.DeleteFunc(open, func(db string) bool { // every server has these
+		return (db == "postgres" || db == "template1") && slices.Contains(there, db)
+	})
+	if err != nil {
+		o.log.Warn("could not read which databases the new logins can use", "error", err)
+		o.moreRights = true
+		o.note("Which databases of this server the new logins can connect to could not be read. Check it under Roles & Databases.")
+		return
+	}
+	if len(open) > 0 && len(logins) > 0 {
+		o.moreRights = true
+		o.note(fmt.Sprintf("These databases were on this server before and let everybody in, so the new logins can use them too, as far as everybody can: %s. The new logins are %s. "+
+			"To keep them out, take the right to connect away from PUBLIC there.", strings.Join(open, ", "), strings.Join(logins, ", ")))
+	}
+}
+
+// clusterProgress appends what a cluster run that failed after the globals
+// replay had already changed, so the operator knows what state the server is in.
 func clusterProgress(err error, done []string) error {
 	if len(done) == 0 {
 		return err
@@ -477,60 +662,11 @@ func clusterProgress(err error, done []string) error {
 	return withSuffix(err, "; databases already migrated and verified: "+strings.Join(quoted, ", "))
 }
 
+// GlobalsFile is the file in a work directory with the roles of the source.
+const GlobalsFile = "globals.sql"
+
 // maxListedRoles bounds how many colliding role names an error message lists.
 const maxListedRoles = 10
-
-// prepareGlobals rewrites the dumped globals file in place with sanitizeGlobals
-// (dropping every statement that would redefine postgres or a panel role, or
-// that is not part of a roles-and-tablespaces dump, and every membership in a
-// predefined pg_ role or privilege on a server parameter; no migrated role keeps
-// SUPERUSER, REPLICATION, BYPASSRLS or CREATEROLE) and notes per role exactly
-// what was removed, then refuses — unless the job opted into overwrite — when any role
-// the source would create already exists locally, since the replay would reset
-// its password, attributes, and memberships. It returns the roles the filtered
-// script creates.
-func (o *Orchestrator) prepareGlobals(ctx context.Context, job Job, path string) ([]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, core.InternalError("cannot read globals dump").Wrap(err)
-	}
-	filtered, removed := sanitizeGlobals(string(raw))
-	// The file holds password hashes: keep it owner-only (WriteFile keeps the mode
-	// of an existing file, so set it explicitly too).
-	if err := os.WriteFile(path, []byte(filtered), 0o600); err != nil {
-		return nil, core.InternalError("cannot write filtered globals dump").Wrap(err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return nil, core.InternalError("cannot restrict filtered globals dump").Wrap(err)
-	}
-	if n := removed.note(); n != "" {
-		o.note(n)
-	}
-	created := globalsCreatedRoles(filtered)
-	if job.Overwrite {
-		return created, nil
-	}
-	local, err := o.engine.ListRoles(ctx, job.Target)
-	if err != nil {
-		return nil, err
-	}
-	exists := make(map[string]bool, len(local))
-	for _, r := range local {
-		exists[r] = true
-	}
-	var clash []string
-	for _, r := range created {
-		if exists[r] {
-			clash = append(clash, r)
-		}
-	}
-	if len(clash) == 0 {
-		return created, nil
-	}
-	return nil, core.NewSafetyError("overwrite existing roles", []string{"overwrite", "confirm"},
-		"%d source role(s) already exist on this server: %s; migrating would reset their passwords, attributes, and memberships to the source's (turn on overwrite to allow this)",
-		len(clash), quoteRoleList(clash))
-}
 
 // quoteRoleList renders up to maxListedRoles quoted role names.
 func quoteRoleList(roles []string) string {
@@ -699,6 +835,9 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 	if err := o.checkVersions(ctx, sess.SourcePGVersion, tgt); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
+	if err := o.beginRestores(ctx, tgt); err != nil {
+		return o.failSession(ctx, sess, rec, err)
+	}
 
 	// --- downloading -----------------------------------------------------
 	// Refuse an oversized dump before pulling it into memory (GetObject buffers
@@ -721,6 +860,8 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 	if err := o.checkSingleRestoreSpace(ctx, tgt, sess.Database, false, sess.DumpSize, sess.DumpSize); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
+	ctx, unguard := o.guardDisk(ctx, tgt)
+	defer func() { _, _ = unguard() }()
 	o.stage(ctx, rec, StatusImporting, PhaseDownloading)
 	data, err := o.os.GetObject(ctx, sess.DumpKey)
 	if err != nil {
@@ -769,17 +910,23 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 
 	// --- verifying -------------------------------------------------------
 	o.stage(ctx, rec, StatusImporting, PhaseVerifying)
-	tgtCounts, err := o.engine.RowCounts(ctx, tgt, targetDB)
+	tgtCounts, err := o.engine.CountTarget(ctx, tgt, targetDB)
 	if err != nil {
 		return o.failSession(ctx, sess, rec, o.rollbackTarget(ctx, tgt, sw, err))
 	}
 	if diffs := CompareRowCounts(sess.SourceRowCounts, tgtCounts); len(diffs) > 0 {
 		return o.failSession(ctx, sess, rec, o.rollbackTarget(ctx, tgt, sw, o.rowMismatchError(diffs)))
 	}
+	if ctx, err = unguard(); err != nil { // the last look: once apps are let in, nothing is taken back
+		return o.failSession(ctx, sess, rec, o.rollbackTarget(ctx, tgt, sw, err))
+	}
+	if err := o.openTarget(ctx, tgt, sw); err != nil {
+		return o.failSession(ctx, sess, rec, o.rollbackTarget(ctx, tgt, sw, err))
+	}
 	o.commitTarget(ctx, tgt, sw)
 
 	// Record target counts on the session and finish it.
-	sess.TargetRowCounts = tgtCounts
+	sess.TargetRowCounts = flattenRowCounts(tgtCounts)
 	if err := o.svc.UpdateSession(ctx, sess); err != nil {
 		return o.failSession(ctx, sess, rec, err)
 	}
@@ -790,7 +937,7 @@ func (o *Orchestrator) ImportFromSession(ctx context.Context, sess *MigrationSes
 	// shared bucket. The session document stays so the source panel still sees
 	// "completed"; the expiry sweep reclaims it (and this dump, if this delete fails).
 	o.deleteSessionDump(ctx, sess.Code)
-	if err := o.succeed(ctx, rec, sess.SourceRowCounts, tgtCounts); err != nil {
+	if err := o.succeed(ctx, rec, sess.SourceRowCounts, sess.TargetRowCounts); err != nil {
 		return o.fail(ctx, rec, err)
 	}
 	return nil
@@ -869,11 +1016,6 @@ func (o *Orchestrator) checkVersions(ctx context.Context, srcVersion string, tgt
 		srcMajor, tgtMajor).
 		WithHint(fmt.Sprintf("upgrade this server to PostgreSQL %d or newer first (PostgreSQL version page), then retry", srcMajor))
 }
-
-// minDiskHeadroom is the floor of the free space kept in reserve on top of a
-// dump's expected size, so a migration never fills the disk the live database
-// and the panel's state also live on.
-const minDiskHeadroom int64 = 256 << 20
 
 // checkDiskSpace refuses up front when the filesystem holding the work dir
 // (under /var/lib/indiepg, usually the same disk as the Postgres data) lacks room
@@ -962,8 +1104,9 @@ func (o *Orchestrator) clusterRestorePeak(ctx context.Context, job Job, dbs []Da
 			peak = running
 		}
 		if job.Overwrite {
-			if exists, err := o.engine.DatabaseExists(ctx, job.Target, db.Name); err == nil && exists {
-				if orig, err := o.engine.DatabaseSize(ctx, job.Target, db.Name); err == nil {
+			name := job.targetName(db.Name)
+			if exists, err := o.engine.DatabaseExists(ctx, job.Target, name); err == nil && exists {
+				if orig, err := o.engine.DatabaseSize(ctx, job.Target, name); err == nil {
 					running -= orig
 				}
 			}
@@ -1082,9 +1225,33 @@ type targetSwap struct {
 	// backup is the name the original database was renamed to, or "" when there
 	// was no original (or it was restored into in place).
 	backup string
-	// created is true when this import created the database called name; only
-	// then may a failure drop it.
+	// open is true when the original is known to have accepted connections.
+	open bool
+	// original is the object ID of the original that was moved aside.
+	original uint32
+	// created is true when this import created the database; only then may a failure
+	// drop it. oid is its object ID, 0 until that is known, current the name it has now,
+	// and made its entry in the list of what imports made.
 	created bool
+	// shut is true when the connection limit of the original is 0.
+	shut bool
+	// empty is true when nothing was in the original after it had been moved aside.
+	empty bool
+	// held has the relations of a database that is restored into in place from before.
+	held []string
+	// limit is the connection limit a whole-server import sets after the row counts.
+	limit int
+	// from is what a live source said when a single database was dumped.
+	from *sourceFacts
+	// opened is what the dump closes to everybody and is open here.
+	opened  []string
+	oid     uint32
+	current string
+	made    MadeObject
+	// opening are the statements that let the logins of the source in (server import).
+	opening []string
+	// unsure is true when PostgreSQL never said whether it let the logins in, see letIn.
+	unsure bool
 }
 
 // ReplacedName is the name an overwritten database is renamed to while its
@@ -1098,31 +1265,36 @@ func ReplacedName(name string) string {
 }
 
 // moveAside renames an existing target to ReplacedName(name) so its replacement
-// can be built under the real name while the original is kept intact.
-func (o *Orchestrator) moveAside(ctx context.Context, tgt ConnInfo, name string) (string, error) {
-	backup := ReplacedName(name)
+// can be built under the real name while the original is kept intact. It records
+// that in sw.
+func (o *Orchestrator) moveAside(ctx context.Context, tgt ConnInfo, sw *targetSwap) error {
+	name, backup := sw.name, ReplacedName(sw.name)
 	exists, err := o.engine.DatabaseExists(ctx, tgt, backup)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if exists {
-		return "", core.ConflictError(
+		return core.ConflictError(
 			"a previous interrupted migration left the original of %s as database %s; nothing was changed",
 			core.QuoteIdent(name), core.QuoteIdent(backup)).
-			WithHint(fmt.Sprintf("rename %s back to %s, or drop it if you no longer need it, then retry",
-				core.QuoteIdent(backup), core.QuoteIdent(name)))
+			WithHint(fmt.Sprintf("if you no longer need it, remove %s on the Migrate page and import again; to go back to it, drop %s and rename %s to %s",
+				core.QuoteIdent(backup), core.QuoteIdent(name), core.QuoteIdent(backup), core.QuoteIdent(name)))
 	}
-	journaled, err := o.journalSwapBegun(ctx, tgt, name, backup)
+	before, err := o.journalSwapBegun(ctx, tgt, name, backup)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if err := o.engine.RenameDatabase(ctx, tgt, name, backup); err != nil {
-		if journaled {
-			o.forgetUnmovedSwap(ctx, tgt, name)
+	if err := o.engine.RenameExact(ctx, tgt, name, backup, before.OID); err != nil {
+		if o.journal != nil && !o.forgetUnmovedSwap(ctx, tgt, name, before) {
+			return core.ExecError("moving database %s aside before replacing it failed, and its state could not be confirmed; "+
+				"no data was lost, but it may be named %s or refuse connections — restart the panel, which puts it back, "+
+				"or rename it back yourself if needed and run ALTER DATABASE %s ALLOW_CONNECTIONS true",
+				core.QuoteIdent(name), core.QuoteIdent(backup), core.QuoteIdent(name)).Wrap(err)
 		}
-		return "", core.ExecError("could not move database %s aside before replacing it; nothing was changed", core.QuoteIdent(name)).Wrap(err)
+		return core.ExecError("could not move database %s aside before replacing it; nothing was changed", core.QuoteIdent(name)).Wrap(err)
 	}
-	return backup, nil
+	sw.backup, sw.original, sw.open = backup, before.OID, !before.Closed
+	return nil
 }
 
 // restoreSingle prepares the target database and restores a single-database
@@ -1130,10 +1302,14 @@ func (o *Orchestrator) moveAside(ctx context.Context, tgt ConnInfo, name string)
 // then hands the restored objects to the database's owner and grants the panel
 // read access. Preparation:
 //   - overwrite + target exists: the original is renamed aside and a fresh
-//     database with the SAME owner is created in its place.
+//     database with the SAME owner is created in its place. openTarget gives it
+//     the original's access rules after verification.
+//   - trusted + target exists: the same, because a restore with superuser rights
+//     must not meet anything a login of the target made. Without overwrite the
+//     target has to be empty.
 //   - target absent: it is created (owned by postgres).
-//   - target exists, no overwrite (the caller proved it holds no tables): used
-//     in place.
+//   - target exists, no overwrite (the caller proved it holds no tables): replaced
+//     as well if it is as empty as a new database, else used in place.
 //
 // onCreated fires once the database this import created exists (the drop-off
 // worker persists that so a crash can be reconciled). A restore failure undoes
@@ -1141,70 +1317,235 @@ func (o *Orchestrator) moveAside(ctx context.Context, tgt ConnInfo, name string)
 // (commitTarget) after verification, or rolled back on a verification failure.
 func (o *Orchestrator) restoreSingle(ctx context.Context, tgt ConnInfo, name, dumpPath string, overwrite bool, onCreated func(context.Context)) (*targetSwap, error) {
 	sw := &targetSwap{name: name}
+	var off []string
+	opts := RestoreOpts{NoOwner: true, NoACL: true, Trusted: o.trusted, EventTriggersOff: &off}
+	if err := o.trial(ctx, tgt, func(scratch string) error {
+		check := opts
+		check.CreateAs = scratch
+		return o.engine.CheckRestore(ctx, tgt, dumpPath, check)
+	}); err != nil {
+		return nil, err
+	}
+	if err := o.settleEarlier(ctx, tgt, name); err != nil {
+		return nil, err
+	}
 	exists, err := o.engine.DatabaseExists(ctx, tgt, name)
 	if err != nil {
 		return nil, err
 	}
-	if !exists || overwrite {
-		owner := ""
+	swap := !exists || overwrite || o.trusted
+	if exists {
+		facts, err := o.engine.DatabaseFacts(ctx, tgt, name)
+		if err != nil {
+			return nil, err
+		}
+		// Nobody can log in here, and neither can the role that restores.
+		sw.shut = facts.DB.Limit == 0
+		if swap = swap || sw.shut; swap {
+			if err := o.trial(ctx, tgt, func(scratch string) error { return o.engine.CheckLocale(ctx, tgt, tgt, name, scratch) }); err != nil {
+				return nil, err
+			}
+		} else if swap, err = o.engine.LikeNew(ctx, tgt, name); err != nil {
+			// An untouched database is replaced too: a stop leaves the empty original then,
+			// and not a half-filled database. Its locale is the one of template1.
+			return nil, carryStderr(core.ExecError("could not check what database %s holds", core.QuoteIdent(name)), err).Wrap(err)
+		} else if !swap {
+			if sw.held, err = o.engine.Relations(ctx, tgt, name); err != nil {
+				return nil, carryStderr(core.ExecError("could not check what database %s holds", core.QuoteIdent(name)), err).Wrap(err)
+			}
+		}
+	}
+	owner, creator := "", ""
+	if swap {
 		if exists {
 			if owner, err = o.engine.DatabaseOwner(ctx, tgt, name); err != nil {
 				return nil, err
 			}
-			if sw.backup, err = o.moveAside(ctx, tgt, name); err != nil {
+			if creator = owner; o.trusted {
+				creator = "" // the owner gets it when the superuser's restore is done
+			}
+			if err := o.moveAside(ctx, tgt, sw); err != nil {
 				return nil, err
 			}
 		}
-		if err := o.engine.CreateDatabase(ctx, tgt, name, owner); err != nil {
+		create := func(tmp string) error { return o.engine.CreateDatabase(ctx, tgt, tmp, creator) }
+		if sw.backup != "" {
+			create = func(tmp string) error { return o.engine.CreateReplacement(ctx, tgt, sw.backup, tmp, creator) }
+		}
+		tmp, err := o.beginOwn(ctx, tgt, sw)
+		if err == nil {
+			err = create(tmp)
+		}
+		if err == nil {
+			err = o.nameOwn(ctx, tgt, sw, tmp)
+		}
+		if err != nil {
 			return nil, o.rollbackTarget(ctx, tgt, sw, err)
 		}
-		sw.created = true
-		if err := o.journalSwapCreated(ctx, tgt, sw); err != nil {
-			return nil, o.rollbackTarget(ctx, tgt, sw, err)
-		}
-		if onCreated != nil {
+		// A replacement has the journal of the swap. Were it also known as a database
+		// that this import made, a cleanup after a restart could drop the original,
+		// which has that name again by then.
+		if onCreated != nil && sw.backup == "" {
 			onCreated(ctx)
 		}
+	} else if err := o.beginFilling(ctx, tgt, sw); err != nil {
+		return nil, err
 	}
-	if err := o.engine.Restore(ctx, tgt, dumpPath, name, RestoreOpts{NoOwner: true, NoACL: true}); err != nil {
+	if sw.backup != "" {
+		if err := o.prepareReplacement(ctx, tgt, sw, overwrite); err != nil {
+			return nil, o.rollbackTarget(ctx, tgt, sw, err)
+		}
+	}
+	opts.Replaces = sw.backup
+	if err := o.engine.Restore(ctx, tgt, dumpPath, name, opts); err != nil {
 		return nil, o.rollbackTarget(ctx, tgt, sw, err)
 	}
-	o.handOverToOwner(ctx, tgt, name)
-	o.grantPanelRead(ctx, tgt, name)
+	if owner != creator {
+		if err := o.engine.SetDatabaseOwner(ctx, tgt, name, owner); err != nil {
+			return nil, o.rollbackTarget(ctx, tgt, sw, carryStderr(core.ExecError(
+				"could not give database %s back to its owner %s", core.QuoteIdent(name), core.QuoteIdent(owner)), err).Wrap(err))
+		}
+	}
+	if err := o.handOverToOwner(ctx, tgt, name); err != nil {
+		return nil, o.rollbackTarget(ctx, tgt, sw, err)
+	}
+	if err := o.engine.FillViews(ctx, tgt, name, dumpPath); err != nil {
+		if ctx.Err() != nil {
+			return nil, o.rollbackTarget(ctx, tgt, sw, err)
+		}
+		o.log.Warn("not all materialized views were filled as their owner", "database", name, "error", err)
+	}
+	o.noteEventTriggers(name, off)
+	opened, err := o.engine.ClosedInDump(ctx, tgt, dumpPath)
+	if err != nil {
+		return nil, o.rollbackTarget(ctx, tgt, sw, err)
+	}
+	sw.opened = opened
 	return sw, nil
 }
 
-// handOverToOwner gives the objects a --no-owner restore left owned by postgres
-// to the target database's owner, so an app role that owns the database can
-// read, alter and drop its tables in every schema. A database owned by postgres
-// (or by one of the panel's own roles) keeps postgres as the owner. Either way
-// the outcome is recorded as a note so the result says who owns the data. A
-// failure is a note, not a job failure: the data itself was restored.
-func (o *Orchestrator) handOverToOwner(ctx context.Context, tgt ConnInfo, name string) {
+// prepareReplacement gets the new database ready for the restore. Without the
+// operator's word that the original may go, nothing in it may be lost.
+func (o *Orchestrator) prepareReplacement(ctx context.Context, tgt ConnInfo, sw *targetSwap, overwrite bool) error {
+	name := core.QuoteIdent(sw.name)
+	if !overwrite {
+		lost, err := o.engine.ObjectsLost(ctx, tgt, sw.backup, sw.name)
+		if err != nil {
+			return carryStderr(core.ExecError("could not check what database %s holds", name), err).Wrap(err)
+		}
+		if len(lost) > 0 {
+			if !o.trusted && !sw.shut {
+				return core.ConflictError("database %s got %s during the import", name, listSome(lost)).
+					WithHint("start the import again; it keeps what the database holds")
+			}
+			if !o.trusted {
+				return core.ConflictError("database %s already holds %s, and its connection limit of 0 keeps the import out", name, listSome(lost)).
+					WithHint("choose Replace if the database may be replaced, or run ALTER DATABASE " + name + " CONNECTION LIMIT -1 for the time of the import")
+			}
+			return core.ConflictError("database %s already holds %s, and a dump marked as trusted is only restored into an empty database", name, listSome(lost)).
+				WithHint("choose Replace if the database may be replaced, or import without \"Trusted source\"")
+		}
+		sw.empty = true
+	}
+	if err := o.engine.PrepareReplacement(ctx, tgt, sw.backup, sw.name, o.trusted); err != nil {
+		return carryStderr(core.ExecError("could not prepare the replacement of database %s", name), err).Wrap(err)
+	}
+	return nil
+}
+
+// openTarget gives a replacement the access rules of the original, and the logins of
+// the target the access to the imported objects that access.go describes. It comes after
+// the row counts, so that neither the logins that come back nor the original's
+// connection limit get in the way of them. The result says who may use the data.
+func (o *Orchestrator) openTarget(ctx context.Context, tgt ConnInfo, sw *targetSwap) error {
+	if sw == nil {
+		return nil
+	}
+	o.noteViews(ctx, tgt, sw.name, sw.from)
+	name, original := core.QuoteIdent(sw.name), sw.backup
+	if original == "" {
+		original = sw.name
+	}
+	if !sw.created || sw.backup != "" { // a database that is new here has no logins yet
+		if err := o.letIn(ctx, tgt, sw, func() error { return o.engine.OpenReplacement(ctx, tgt, original, sw.name, sw.held, o.trusted) }); err != nil {
+			return carryStderr(core.ExecError("could not give the logins of database %s access to the imported data", name), err).Wrap(err)
+		}
+	}
+	if sw.created && sw.backup == "" {
+		o.note(fmt.Sprintf("%s is a new database, and a new database lets everybody connect and make temporary tables, whatever the source allowed. "+
+			"To keep others out, take these rights away from PUBLIC.", name))
+	}
+	o.grantPanelRead(ctx, tgt, sw.name) // last, because the step before resets what the superuser gives by default
+	if sw.backup != "" {
+		o.note(fmt.Sprintf("%s kept its owner, settings and connection limit, and its logins the rights they had on schemas, tables, "+
+			"columns, views, sequences, functions, types and languages of the same name. Rights on large objects and foreign servers "+
+			"have to be given again.", name))
+		o.noteFormerOwners(ctx, tgt, sw)
+	}
+	if sw.backup == "" { // OpenReplacement did it for a replacement
+		if err := o.openOwn(ctx, tgt, sw, false); err != nil {
+			return err
+		}
+	}
+	o.noteOutside(ctx, tgt, sw.name, sw.from)
+	var unlike differences
+	var before, there *Details
+	if sw.backup != "" {
+		before = o.readDetails(ctx, tgt, sw.backup)
+	}
+	if sw.from != nil {
+		there = sw.from.details
+	} else {
+		unlike.open(sw.name, sw.opened)
+	}
+	unlike.add(sw.name, there, before, o.readDetails(ctx, tgt, sw.name), false, o.trusted)
+	o.noteDifferences(&unlike)
+	a, err := o.engine.Access(ctx, tgt, sw.name)
+	if err != nil {
+		o.log.Warn("could not read who may use an imported database", "database", sw.name, "error", err)
+		o.note(fmt.Sprintf("Who may use the tables in %s could not be read. Check it under Roles & Databases.", name))
+		return nil
+	}
+	o.note(a.note(sw.name))
+	return nil
+}
+
+// handOverToOwner gives the objects a --no-owner restore with superuser rights left
+// owned by postgres to the target database's owner, so an app role that owns the
+// database can read, alter and drop its tables in every schema. A restore without those
+// rights did that itself, and what postgres owns there was not imported. The outcome is
+// recorded as a note so the result says who owns the data. A failure undoes the import:
+// whoever calls a function that postgres still owns acts as postgres.
+func (o *Orchestrator) handOverToOwner(ctx context.Context, tgt ConnInfo, name string) error {
 	owner, err := o.engine.DatabaseOwner(ctx, tgt, name)
 	if err != nil {
-		o.log.Warn("could not read the target database owner", "database", name, "error", err)
-		o.note(fmt.Sprintf("The imported objects in %s are owned by postgres (the database owner could not be read).", core.QuoteIdent(name)))
-		return
+		return err
 	}
-	if owner == "" || owner == "postgres" || protectedGlobalsRoles[owner] {
-		o.note(fmt.Sprintf("The imported objects in %s are owned by postgres, because the database is not owned by an app role. "+
+	if owner == "" {
+		owner = "postgres"
+	}
+	if o.trusted {
+		if err := o.engine.ReassignRestoredObjects(ctx, tgt, name, owner); err != nil {
+			return carryStderr(core.ExecError("could not hand the imported objects in %s to %s", core.QuoteIdent(name), core.QuoteIdent(owner)), err).Wrap(err)
+		}
+	}
+	if owner == "postgres" || protectedGlobalsRoles[owner] {
+		o.note(fmt.Sprintf("The imported objects in %s are owned by postgres, because the database is not owned by an app role "+
+			"(when they include functions or views: by pg_database_owner, which stands for whoever owns the database). "+
 			"To hand them to your app role, create the database in Roles & Databases with that role as owner before importing.", core.QuoteIdent(name)))
-		return
-	}
-	if err := o.engine.ReassignRestoredObjects(ctx, tgt, name, owner); err != nil {
-		o.log.Warn("could not hand restored objects to the database owner", "database", name, "owner", owner, "error", err)
-		o.note(fmt.Sprintf("The data was restored, but handing the imported objects in %s to its owner %s failed, so they are still owned by postgres: %v",
-			core.QuoteIdent(name), core.QuoteIdent(owner), err))
-		return
+		return nil
 	}
 	o.note(fmt.Sprintf("The imported objects in %s are owned by %s, the database owner.", core.QuoteIdent(name), core.QuoteIdent(owner)))
+	return nil
 }
 
 // grantPanelRead grants the panel's read-only role access to a restored
 // database. A failure is a note, not a job failure: the restore is good and the
 // grant can be re-applied from the Data page's repair action.
 func (o *Orchestrator) grantPanelRead(ctx context.Context, tgt ConnInfo, name string) {
+	if diskCause(ctx, nil) != nil {
+		return // the import ends here and takes the database with it
+	}
 	if err := o.engine.GrantPanelReadAccess(ctx, tgt, name); err != nil {
 		o.log.Warn("could not grant the panel read access to a migrated database", "database", name, "error", err)
 		o.note(fmt.Sprintf("The data in %s was restored, but granting the panel read access failed, so the Data page "+
@@ -1219,19 +1560,26 @@ const targetCleanupTimeout = 2 * time.Minute
 // with a sentence saying what state the target was left in:
 //   - a database this import created is dropped;
 //   - an original that was moved aside is renamed back;
-//   - a pre-existing database restored into in place is left untouched.
+//   - a pre-existing database restored into in place keeps what is in it by now.
 //
 // It runs on a context detached from the job's cancellation (a frequent cause of
 // failure is the job deadline itself), re-bounded by targetCleanupTimeout.
 func (o *Orchestrator) rollbackTarget(ctx context.Context, tgt ConnInfo, sw *targetSwap, cause error) error {
+	cause = diskCause(ctx, cause)
 	if sw == nil {
 		return cause
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), targetCleanupTimeout)
 	defer cancel()
 	name := core.QuoteIdent(sw.name)
+	if sw.unsure {
+		if _, id, err := o.engine.DatabaseByOID(ctx, tgt, sw.oid); err != nil || id.Open {
+			return withSuffix(cause, fmt.Sprintf("; PostgreSQL stopped answering while %s was opened to its logins, so apps may use the import already and nothing was undone. "+
+				"The panel looks at it again by itself: an import that is in use stays, one that isn't is removed, and an original is never dropped", name))
+		}
+	}
 	if sw.created {
-		if err := o.engine.DropDatabase(ctx, tgt, sw.name); err != nil {
+		if err := o.dropOwn(ctx, tgt, sw); err != nil {
 			o.log.Warn("could not drop the partially restored database", "database", sw.name, "error", err)
 			if sw.backup != "" {
 				return withSuffix(cause, fmt.Sprintf("; the partial copy of %s could not be dropped, and the original is kept as database %s — drop %s and rename %s back to it",
@@ -1239,12 +1587,28 @@ func (o *Orchestrator) rollbackTarget(ctx context.Context, tgt ConnInfo, sw *tar
 			}
 			return withSuffix(cause, fmt.Sprintf("; the partially restored database %s could not be dropped — drop it before retrying", name))
 		}
+		if id, err := o.engine.DatabaseIdentity(ctx, tgt, sw.name); err == nil && id.Exists {
+			other := fmt.Sprintf("; database %s is another one by now, which this import did not create, and was left as it is", name)
+			if sw.backup != "" {
+				other += fmt.Sprintf("; the original is kept as database %s", core.QuoteIdent(sw.backup))
+			}
+			return withSuffix(cause, other)
+		}
 	}
 	if sw.backup != "" {
-		if err := o.engine.RenameDatabase(ctx, tgt, sw.backup, sw.name); err != nil {
+		if err := o.engine.RenameExact(ctx, tgt, sw.backup, sw.name, sw.original); err != nil {
 			o.log.Error("could not rename the original database back", "database", sw.name, "backup", sw.backup, "error", err)
 			return withSuffix(cause, fmt.Sprintf("; the original database is safe but still named %s — rename it back to %s",
 				core.QuoteIdent(sw.backup), name))
+		}
+		if sw.open {
+			// Moving it aside may have left it refusing connections, and
+			// RenameDatabase keeps that as it finds it.
+			if err := o.engine.AllowConnections(ctx, tgt, sw.name); err != nil {
+				o.log.Error("could not allow connections to the original database again", "database", sw.name, "error", err)
+				return withSuffix(cause, fmt.Sprintf("; the original %s was put back, but it may refuse connections — restart the panel or run ALTER DATABASE %s ALLOW_CONNECTIONS true",
+					name, name))
+			}
 		}
 		o.journalSwapEnded(ctx, sw)
 		return withSuffix(cause, fmt.Sprintf("; the original %s was put back unchanged", name))
@@ -1252,25 +1616,37 @@ func (o *Orchestrator) rollbackTarget(ctx context.Context, tgt ConnInfo, sw *tar
 	if sw.created {
 		return withSuffix(cause, fmt.Sprintf("; the database %s this import created was removed", name))
 	}
-	return withSuffix(cause, fmt.Sprintf("; %s existed before this import so it was left as is — clear it (or choose Replace) before retrying", name))
+	o.forgetMade(ctx, sw.made)
+	return withSuffix(cause, "; "+FilledNote(sw.name))
 }
 
-// commitTarget finalises a verified swap by dropping the original that was moved
-// aside. A failure only leaves the old copy behind, which a note reports.
+// commitTarget finalises a verified swap by removing the original that was moved
+// aside (see dropOriginal). A failure only leaves the old copy behind, which a note reports.
 func (o *Orchestrator) commitTarget(ctx context.Context, tgt ConnInfo, sw *targetSwap) {
-	if sw == nil || sw.backup == "" {
+	if sw == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), targetCleanupTimeout)
 	defer cancel()
-	if err := o.engine.DropDatabase(ctx, tgt, sw.backup); err != nil {
-		o.log.Warn("could not drop the replaced database", "backup", sw.backup, "error", err)
-		o.note(fmt.Sprintf("The previous copy of %s is still on this server as database %s (dropping it failed); drop it when you no longer need it.",
-			core.QuoteIdent(sw.name), core.QuoteIdent(sw.backup)))
+	ended := true
+	if sw.backup != "" {
+		if err := o.dropOriginal(ctx, tgt, sw); err != nil {
+			o.log.Warn("could not drop the replaced database", "backup", sw.backup, "error", err)
+			if err := o.recordMade(ctx, MadeObject{Token: sw.backup, Kind: MadeOriginal, Name: sw.name, OID: sw.original, Cluster: sw.made.Cluster}); err != nil {
+				o.log.Warn("could not list the replaced database", "backup", sw.backup, "error", err)
+			}
+			o.note(fmt.Sprintf("The previous copy of %s is still on this server (dropping it failed), as database %s or under a name that begins with %s; remove it on the Migrate page when you no longer need it.",
+				core.QuoteIdent(sw.name), core.QuoteIdent(sw.backup), importDBPrefix))
+		}
+		// The verified copy stays either way, so the swap is over: recovery must
+		// never put a leftover original back over it.
+		ended = o.journalSwapEnded(ctx, sw)
 	}
-	// The verified copy stays either way, so the swap is over: recovery must
-	// never put a leftover original back over it.
-	o.journalSwapEnded(ctx, sw)
+	// A server import keeps it on the list until all of it is done. And as long as the swap
+	// is on record, the list is what tells the next start that the copy is in use.
+	if ended && !sw.made.Done {
+		o.forgetMade(ctx, sw.made)
+	}
 }
 
 // withSuffix appends text to an error's message, keeping its code, hint and
@@ -1279,7 +1655,12 @@ func withSuffix(err error, suffix string) error {
 	var pe *core.Error
 	if errors.As(err, &pe) && pe == err {
 		cp := *pe
-		cp.Message += suffix
+		// The reasons of a refused import are lines of their own at the end.
+		head, reasons, found := strings.Cut(cp.Message, reasonPrefix)
+		cp.Message = head + suffix
+		if found {
+			cp.Message += reasonPrefix + reasons
+		}
 		return &cp
 	}
 	return core.InternalError("%s", strings.TrimPrefix(suffix, "; ")).Wrap(err)
@@ -1289,6 +1670,10 @@ func withSuffix(err error, suffix string) error {
 // database already holds user tables and the job did not opt into overwrite,
 // refuse with a typed-name SafetyError so the UI can prompt for confirmation.
 func (o *Orchestrator) validateTargetOverwrite(ctx context.Context, job Job) error {
+	// What a stopped import left there is not somebody's data (see settleEarlier).
+	if earlier, err := o.earlierCopy(ctx, job.Target, job.TargetDatabase); err != nil || earlier != nil && !earlier.Done {
+		return err
+	}
 	if job.Overwrite {
 		return nil
 	}
@@ -1301,23 +1686,6 @@ func (o *Orchestrator) validateTargetOverwrite(ctx context.Context, job Job) err
 			"overwrite database "+job.TargetDatabase, job.TargetDatabase, "")
 	}
 	return nil
-}
-
-// verify pulls row counts from both sides and fails on any mismatch. It returns
-// the two count maps so the caller can record them on success.
-func (o *Orchestrator) verify(ctx context.Context, src ConnInfo, srcDB string, tgt ConnInfo, tgtDB string) (map[string]int64, map[string]int64, error) {
-	srcCounts, err := o.engine.RowCounts(ctx, src, srcDB)
-	if err != nil {
-		return nil, nil, err
-	}
-	tgtCounts, err := o.engine.RowCounts(ctx, tgt, tgtDB)
-	if err != nil {
-		return nil, nil, err
-	}
-	if diffs := CompareRowCounts(srcCounts, tgtCounts); len(diffs) > 0 {
-		return nil, nil, rowMismatchError(diffs)
-	}
-	return srcCounts, tgtCounts, nil
 }
 
 // note records an operator-facing remark for the job's record.
@@ -1342,6 +1710,7 @@ func (o *Orchestrator) stage(ctx context.Context, rec Recorder, status Status, p
 // can store them — and returns it unchanged so callers can `return o.fail(...)`.
 // A Recorder error is logged, never masking the cause.
 func (o *Orchestrator) fail(ctx context.Context, rec Recorder, cause error) error {
+	cause = diskCause(ctx, cause)
 	if nr, ok := rec.(FailNotesRecorder); ok && len(o.notes) > 0 {
 		if rerr := nr.FailWithNotes(ctx, cause, o.Notes()); rerr != nil {
 			o.log.Warn("migration recorder FailWithNotes failed", "error", rerr)
@@ -1353,6 +1722,9 @@ func (o *Orchestrator) fail(ctx context.Context, rec Recorder, cause error) erro
 	}
 	return cause
 }
+
+// sessionFailTimeout bounds what failSession does in the shared bucket.
+const sessionFailTimeout = 30 * time.Second
 
 // failSession marks the cross-panel S3 session failed (best-effort) AND records
 // the local failure. It is used by the ssh-less export/import paths for any
@@ -1369,14 +1741,19 @@ func (o *Orchestrator) fail(ctx context.Context, rec Recorder, cause error) erro
 // imported; it is deleted from the shared bucket best-effort (the expiry sweep
 // is the backstop).
 func (o *Orchestrator) failSession(ctx context.Context, sess *MigrationSession, rec Recorder, cause error) error {
+	cause = diskCause(ctx, cause)
+	// An import that was ended by its deadline or a full disk has to tell the other
+	// panel as well.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionFailTimeout)
+	defer cancel()
 	if sess != nil && o.svc != nil && CanTransition(sess.Status, StatusFailed) {
 		sess.Error = cause.Error()
-		if terr := o.svc.Transition(ctx, sess, StatusFailed); terr != nil {
+		if terr := o.svc.Transition(sctx, sess, StatusFailed); terr != nil {
 			o.log.Warn("could not transition session to failed", "code", sess.Code, "error", terr)
 		}
 	}
 	if sess != nil && o.svc != nil {
-		o.deleteSessionDump(ctx, sess.Code)
+		o.deleteSessionDump(sctx, sess.Code)
 	}
 	return o.fail(ctx, rec, cause)
 }
@@ -1471,6 +1848,35 @@ func withoutDatabases(dbs []DatabaseSize, exclude []string) []DatabaseSize {
 		}
 	}
 	return out
+}
+
+// refuseTemporary stops the import of a source whose own indiepg has an import or a
+// deletion under way, or one that was interrupted. Such a database may be a whole one
+// under another name, so it isn't left out silently, and under its present name it
+// would be hidden here and in the way of a later import.
+//
+// One with the name that an import gives for a moment (importDBPrefix) counts only while it
+// is shut, as the import makes it: the list that could prove it is on the source.
+func (o *Orchestrator) refuseTemporary(ctx context.Context, src ConnInfo, dbs []DatabaseSize) error {
+	var found []string
+	for _, db := range dbs {
+		own := admin.TemporaryDatabase(db.Name)
+		if !own && importDBRE.MatchString(db.Name) {
+			id, err := o.engine.DatabaseIdentity(ctx, src, db.Name)
+			if err != nil {
+				return err
+			}
+			own = id.Exists && !id.Open
+		}
+		if own {
+			found = append(found, core.QuoteIdent(db.Name))
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return core.ConflictError("the source has databases that its own indiepg renamed or made for an import or a deletion, nothing was changed: %s", listUpTo(found, maxListedRoles)).
+		WithHint("wait until that import or deletion is over, or restart indiepg on the source, which undoes an interrupted one; if they are not needed, leave them out of the import")
 }
 
 // mergeCounts folds a per-database count map into an aggregate map, prefixing

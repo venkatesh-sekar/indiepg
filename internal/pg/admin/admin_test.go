@@ -303,7 +303,7 @@ func TestDropDatabase(t *testing.T) {
 	t.Run("confirmed", func(t *testing.T) {
 		got, err := DropDatabase("appdb", "appdb")
 		require.NoError(t, err)
-		require.Equal(t, `DROP DATABASE "appdb";`, got)
+		require.Equal(t, `DROP DATABASE "appdb" WITH (FORCE);`, got)
 	})
 	t.Run("unconfirmed is a safety error", func(t *testing.T) {
 		_, err := DropDatabase("appdb", "nope")

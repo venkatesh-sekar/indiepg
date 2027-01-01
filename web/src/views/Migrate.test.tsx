@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import type { AsyncState } from "@/lib/hooks";
 import { ApiError, api } from "@/api/client";
 import type {
   CreateDropoffResult,
   DropoffSession,
+  ImportLeftover,
   MigrationRecord,
   MigrationSession,
 } from "@/api/types";
@@ -26,6 +27,7 @@ vi.mock("sonner", () => ({
 }));
 
 import {
+  ImportLeftovers,
   MigrationHistory,
   DirectJobProgress,
   DropoffPanel,
@@ -328,27 +330,20 @@ describe("Migrate mode tabs", () => {
   });
 });
 
-describe("Migrate — whole-cluster overwrite says it resets existing roles", () => {
+describe("Migrate — whole-cluster import and roles that are already here", () => {
   beforeEach(() => {
     pollState.current = state({});
   });
 
-  it("explains same-name roles before and in the typed OVERWRITE confirmation", () => {
+  it("says before and in the typed OVERWRITE confirmation that they are never changed", () => {
     render(<Migrate />);
     fireEvent.mouseDown(screen.getByRole("tab", { name: /whole cluster/i }), { button: 0 });
-
-    // Up front: roles that already exist here stop the migration unless overwrite is on.
-    expect(screen.getByText(/already exists here stops the migration/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/reset roles that already exist here/i)).toBeInTheDocument();
+    expect(screen.getByText(/roles that are already here are never changed.*stops before it writes anything/i)).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("Host"), { target: { value: "10.0.0.5" } });
-    fireEvent.click(screen.getByLabelText(/reset roles that already exist here/i));
+    fireEvent.click(screen.getByLabelText(/replace databases that already exist here/i));
     fireEvent.click(screen.getByRole("button", { name: /continue/i }));
-
-    // The confirmation names the role consequence, not just the database drop.
-    expect(
-      screen.getByText(/passwords, attributes, and memberships/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/replaced by the source.s copy.*roles are not replaced/i)).toBeInTheDocument();
   });
 });
 
@@ -358,8 +353,8 @@ describe("Migrate — 'Start another' readies the form for the next run", () => 
     vi.restoreAllMocks();
   });
 
-  // "Start another" keeps the reusable source connection (host/user/password) so
-  // pulling the next database off the same host needs no re-typing, but clears the
+  // "Start another" keeps the source server and user, for the next database off the
+  // same host. The password goes as soon as the job is accepted, and it clears the
   // per-run fields: the database to copy, the target name, and — safety-critical —
   // the destructive "overwrite" flag, which must never survive onto a new target.
   it("keeps the source connection but clears the database, target, and overwrite flag", async () => {
@@ -367,11 +362,17 @@ describe("Migrate — 'Start another' readies the form for the next run", () => 
     const { container } = render(<SingleDBForm />);
 
     const host = () => container.querySelector<HTMLInputElement>("#src-host")!;
+    const password = () => container.querySelector<HTMLInputElement>("#src-password")!;
     const db = () => container.querySelector<HTMLInputElement>("#src-database")!;
     const target = () => container.querySelector<HTMLInputElement>("#single-target")!;
     const overwrite = () => container.querySelector<HTMLButtonElement>("#single-overwrite")!;
 
     fireEvent.change(host(), { target: { value: "db.old" } });
+    fireEvent.change(password(), { target: { value: "first" } });
+    fireEvent.change(host(), { target: { value: "db.older" } });
+    expect(password().value).toBe(""); // it was the password of the other server
+    fireEvent.change(host(), { target: { value: "db.old" } });
+    fireEvent.change(password(), { target: { value: "second" } });
     fireEvent.change(db(), { target: { value: "shop" } });
     fireEvent.change(target(), { target: { value: "shop_copy" } });
     fireEvent.click(overwrite()); // arm the destructive replace
@@ -394,6 +395,7 @@ describe("Migrate — 'Start another' readies the form for the next run", () => 
 
     // The source host stays (cheap repeat from the same server)...
     expect(host().value).toBe("db.old");
+    expect(password().value).toBe("");
     // ...but the per-run fields and the destructive flag are cleared.
     expect(db().value).toBe("");
     expect(target().value).toBe("");
@@ -542,7 +544,20 @@ describe("Migrate — drop-off link mode", () => {
     const retry = screen.getByRole("button", { name: /retry import/i });
     fireEvent.click(retry);
     // A non-overwrite retry sends an empty confirm (no DROP to re-affirm).
-    expect(startSpy).toHaveBeenCalledWith("ABC123", "");
+    expect(startSpy).toHaveBeenCalledWith("ABC123", "", false);
+  });
+
+  it("uses the trusted-source option for one request, even if its answer is lost", async () => {
+    const startSpy = vi.spyOn(api, "startDropoff").mockRejectedValue(new Error("connection lost"));
+    pollState.current = state<DropoffSession>({ data: { ...DROP, status: "uploaded", byte_size: 1024 } });
+    render(<DropoffProgress {...mintedProps()} />);
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /start import/i }));
+    expect(startSpy).toHaveBeenLastCalledWith("ABC123", "", true);
+    await waitFor(() => expect(screen.getByRole("button", { name: /start import/i })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: /start import/i }));
+    expect(startSpy).toHaveBeenLastCalledWith("ABC123", "", false);
   });
 
   it("surfaces the S3-required mint error as a helpful, mode-named callout", async () => {
@@ -581,7 +596,7 @@ describe("Migrate — drop-off link mode", () => {
     // the server, which re-checks it (a direct API call cannot bypass this).
     fireEvent.change(screen.getByPlaceholderText("shop"), { target: { value: "shop" } });
     fireEvent.click(screen.getByRole("button", { name: /drop & import/i }));
-    expect(startSpy).toHaveBeenCalledWith("ABC123", "shop");
+    expect(startSpy).toHaveBeenCalledWith("ABC123", "shop", false);
   });
 
   it("a resumed session (no command) hides the one-time push command but still offers Start", () => {
@@ -605,5 +620,321 @@ describe("Migrate — drop-off link mode", () => {
     // ...but the recovery note and an enabled Start are present.
     expect(screen.getByText(/resumed an open drop-off/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /start import/i })).toBeEnabled();
+  });
+});
+
+describe("Migrate — trusted source is off unless ticked for this one import", () => {
+  beforeEach(() => {
+    pollState.current = state({});
+    vi.restoreAllMocks();
+  });
+
+  const option = () => screen.getByRole("checkbox", { name: /trusted source/i });
+  const failedJob = state<MigrationRecord>({ data: { ...JOB, status: "failed", error: "x" } });
+
+  function expectWarning() {
+    expect(option()).toHaveAccessibleDescription(
+      /full admin rights on this database server.*only tick this for a dump you made yourself or fully trust/i,
+    );
+  }
+
+  it("one database: off by default, sent when ticked, off again for the next import", async () => {
+    const spy = vi.spyOn(api, "migrateSingleDB").mockResolvedValue({ id: 7, status: "importing" });
+    const { container } = render(<SingleDBForm />);
+    const fill = () =>
+      fireEvent.change(container.querySelector("#src-database")!, { target: { value: "shop" } });
+    fireEvent.change(container.querySelector("#src-host")!, { target: { value: "db.example" } });
+    fill();
+    expect(option()).not.toBeChecked();
+    expectWarning();
+
+    pollState.current = failedJob;
+    fireEvent.click(option());
+    fireEvent.click(screen.getByRole("button", { name: /start migration/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /start another/i }));
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ trusted_source: true }));
+
+    expect(option()).not.toBeChecked();
+    fill();
+    fireEvent.click(screen.getByRole("button", { name: /start migration/i }));
+    await screen.findByRole("button", { name: /start another/i });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ trusted_source: false }));
+  });
+
+  it("whole cluster: off by default, sent when ticked, off again for the next import", async () => {
+    const spy = vi.spyOn(api, "migrateCluster").mockResolvedValue({ id: 7, status: "importing" });
+    const { container } = render(<ClusterForm />);
+    fireEvent.change(container.querySelector("#src-host")!, { target: { value: "db.example" } });
+    expect(option()).not.toBeChecked();
+    expectWarning();
+
+    pollState.current = failedJob;
+    fireEvent.click(option());
+    fireEvent.click(screen.getByRole("button", { name: /migrate cluster/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /start another/i }));
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ trusted_source: true }));
+
+    expect(option()).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /migrate cluster/i }));
+    await screen.findByRole("button", { name: /start another/i });
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ trusted_source: false }));
+  });
+
+  it("whole cluster: the source's postgres database gets a name, and names may hold a comma", async () => {
+    const spy = vi.spyOn(api, "migrateCluster").mockResolvedValue({ id: 7, status: "importing" });
+    const { container } = render(<ClusterForm />);
+    const set = (id: string, value: string) =>
+      fireEvent.change(container.querySelector(`#${id}`) as HTMLInputElement, { target: { value } });
+    set("src-host", "db.example");
+    set("cluster-postgres-as", " from_postgres ");
+    set("cluster-exclude", 'plain, "Sales, EU" ,"the ""old"" one",');
+    fireEvent.click(screen.getByRole("button", { name: /migrate cluster/i }));
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+    expect(spy.mock.calls[0][0]).toMatchObject({
+      postgres_as: "from_postgres",
+      exclude: ["plain", "Sales, EU", 'the "old" one'],
+    });
+  });
+
+  it("whole cluster: roles that are here are used only when named, for one import", async () => {
+    const spy = vi.spyOn(api, "migrateCluster").mockResolvedValue({ id: 7, status: "importing" });
+    const { container } = render(<ClusterForm />);
+    fireEvent.change(container.querySelector("#src-host")!, { target: { value: "db.example" } });
+    const roles = () => screen.getByLabelText(/existing roles to use as they are/i);
+    expect(roles()).toHaveAccessibleDescription(/keep their password and rights.*own/i);
+
+    pollState.current = failedJob;
+    fireEvent.change(roles(), { target: { value: "app, My Role," } });
+    fireEvent.click(screen.getByRole("button", { name: /migrate cluster/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /start another/i }));
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ use_existing_roles: ["app", "My Role"] }),
+    );
+
+    expect(roles()).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: /migrate cluster/i }));
+    await screen.findByRole("button", { name: /start another/i });
+    expect(spy.mock.lastCall![0].use_existing_roles).toBeUndefined();
+  });
+
+  it("cross-panel session: the receiving side chooses, off by default", async () => {
+    const spy = vi.spyOn(api, "createSession").mockResolvedValue(SESSION);
+    render(<Migrate />);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /cross-panel|two panels|session/i }), {
+      button: 0,
+    });
+    const name = () => screen.getByLabelText(/database to receive/i);
+    fireEvent.change(name(), { target: { value: "shop" } });
+    expect(option()).not.toBeChecked();
+    expectWarning();
+
+    pollState.current = state<MigrationSession>({ data: { ...SESSION, status: "failed" } });
+    fireEvent.click(option());
+    fireEvent.click(screen.getByRole("button", { name: /generate code/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /start another/i }));
+    expect(spy).toHaveBeenLastCalledWith({ database: "shop", trusted_source: true });
+    expect(option()).not.toBeChecked();
+
+    fireEvent.change(name(), { target: { value: "shop" } });
+    fireEvent.click(screen.getByRole("button", { name: /generate code/i }));
+    await screen.findByRole("button", { name: /start another/i });
+    expect(spy).toHaveBeenLastCalledWith({ database: "shop", trusted_source: false });
+  });
+
+  it("drop-off: asked for at Start, and a retry starts without it again", async () => {
+    const spy = vi
+      .spyOn(api, "startDropoff")
+      .mockResolvedValue({ id: 99, status: "importing" });
+    pollState.current = state({ data: { ...DROP, status: "uploaded", byte_size: 4096 } });
+    render(<DropoffProgress {...mintedProps()} />);
+    expect(option()).not.toBeChecked();
+    expectWarning();
+    fireEvent.click(option());
+
+    pollState.current = state({ data: { ...DROP, status: "failed", migration_id: 7, error: "x" } });
+    fireEvent.click(screen.getByRole("button", { name: /start import/i }));
+    const retry = await screen.findByRole("button", { name: /retry import/i });
+    expect(spy).toHaveBeenLastCalledWith("ABC123", "", true);
+
+    expect(option()).not.toBeChecked();
+    expectWarning();
+    fireEvent.click(retry);
+    expect(spy).toHaveBeenLastCalledWith("ABC123", "", false);
+  });
+
+  it("drop-off: a refused import can be retried as a trusted source", () => {
+    const spy = vi
+      .spyOn(api, "startDropoff")
+      .mockResolvedValue({ id: 99, status: "importing" });
+    pollState.current = state({ data: { ...DROP, status: "failed", migration_id: 7, error: "x" } });
+    render(<DropoffProgress {...mintedProps()} />);
+    fireEvent.click(option());
+    fireEvent.click(screen.getByRole("button", { name: /retry import/i }));
+    expect(spy).toHaveBeenLastCalledWith("ABC123", "", true);
+  });
+});
+
+describe("Migrate — a refused import lists its reasons", () => {
+  const REFUSED =
+    "validation: this database cannot be imported as it is without superuser rights; nothing was changed" +
+    '\n- event trigger "audit_ddl"\n- extension "dblink" is not on the list of allowed extensions';
+
+  const reasons = () =>
+    Array.from(screen.getByRole("list", { name: "Reasons" }).children).map((li) => li.textContent);
+  const LISTED = ['event trigger "audit_ddl"', 'extension "dblink" is not on the list of allowed extensions'];
+
+  it("in the result of a direct import, with what to do about it", () => {
+    pollState.current = state({ data: { ...JOB, status: "failed", error: REFUSED } });
+    render(<DirectJobProgress id={7} onReset={() => {}} />);
+    expect(reasons()).toEqual(LISTED);
+    expect(screen.getByText(/nothing was changed$/)).toBeInTheDocument();
+    expect(screen.getByText(/import again with “Trusted source” ticked/)).toBeInTheDocument();
+  });
+
+  it("in the result of a cross-panel session", () => {
+    pollState.current = state({ data: { ...SESSION, status: "failed", error: REFUSED } });
+    render(<SessionProgress code="XK7M2P" onReset={() => {}} />);
+    expect(reasons()).toEqual(LISTED);
+  });
+
+  it("in a failed drop-off", () => {
+    pollState.current = state({ data: { ...DROP, status: "failed", error: REFUSED } });
+    render(<DropoffProgress {...mintedProps()} />);
+    expect(reasons()).toEqual(LISTED);
+  });
+
+  it("in the history", () => {
+    pollState.current = state({ data: [{ ...JOB, status: "failed", error: REFUSED }] });
+    render(<MigrationHistory />);
+    expect(reasons()).toEqual(LISTED);
+  });
+
+  it("an import that a restart of the panel stopped says how to go on", () => {
+    const stopped = "interrupted by panel restart; roles of the source may be left";
+    pollState.current = state({ data: [{ ...JOB, status: "failed", error: stopped }] });
+    render(<MigrationHistory />);
+    expect(screen.getByText(stopped)).toBeInTheDocument();
+    expect(screen.getByText(/You can start it again\. If it left an unfinished copy/)).toBeInTheDocument();
+  });
+
+  it("any other error stays plain text without that advice", () => {
+    pollState.current = state({ data: { ...JOB, status: "failed", error: "pg_dump: connection lost" } });
+    render(<DirectJobProgress id={7} onReset={() => {}} />);
+    expect(screen.getByText(/pg_dump: connection lost/)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Reasons" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Trusted source/)).not.toBeInTheDocument();
+  });
+});
+
+describe("what stopped imports left", () => {
+  const COPY: ImportLeftover = {
+    oid: 51,
+    kind: "database",
+    database: "shop",
+    migration_id: 7,
+    target: "shop",
+    original: "indiepg_replaced_0123456789abcdef",
+  };
+  const ORIGINAL: ImportLeftover = {
+    oid: 52,
+    kind: "original",
+    database: "indiepg_replaced_fedcba9876543210",
+    migration_id: 8,
+    target: "blog",
+  };
+
+  it("says what an unfinished copy is, that nobody uses it, and where the original waits", () => {
+    pollState.current = state<ImportLeftover[]>({ data: [COPY] });
+    render(<ImportLeftovers />);
+    expect(screen.getByText(/import #7 stopped before the copy was checked/)).toBeInTheDocument();
+    expect(screen.getByText(/No app can connect to it/)).toBeInTheDocument();
+    expect(screen.getByText(/Start the same import again/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/original is safe as indiepg_replaced_0123456789abcdef/),
+    ).toBeInTheDocument();
+  });
+
+  it("says that an empty database an import replaced is not needed", () => {
+    const name = "indiepg_import_0123456789abcdef";
+    pollState.current = state<ImportLeftover[]>({
+      data: [{ oid: 54, kind: "empty", database: name, migration_id: 9, target: "shop" }],
+    });
+    render(<ImportLeftovers />);
+    expect(screen.getByText(/This was shop before import #9 replaced it/)).toBeInTheDocument();
+    expect(screen.queryByText(/unfinished|may be missing|import again/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: `Delete ${name}` }));
+    expect(screen.getByText("Delete the empty database")).toBeInTheDocument();
+    expect(screen.queryByText(/unfinished/i)).not.toBeInTheDocument();
+  });
+
+  it("doesn't call for a repeat because of a copy that only tried out the tables", () => {
+    const name = "indiepg_import_0123456789abcdef";
+    pollState.current = state<ImportLeftover[]>({
+      data: [{ oid: 53, kind: "check", database: name, migration_id: 9, target: name }],
+    });
+    render(<ImportLeftovers />);
+    expect(screen.getByText(/Import #9 made this to try out the tables/)).toBeInTheDocument();
+    expect(screen.getByText(/The panel removes it by itself/)).toBeInTheDocument();
+    expect(screen.queryByText(/unfinished|may be missing|import again/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: `Delete ${name}` }));
+    expect(screen.queryByText(/unfinished/i)).not.toBeInTheDocument();
+  });
+
+  it("never calls the original of a finished copy unfinished", () => {
+    pollState.current = state<ImportLeftover[]>({ data: [ORIGINAL] });
+    render(<ImportLeftovers />);
+    expect(screen.getByText(/This is what blog held before import #8/)).toBeInTheDocument();
+    expect(screen.queryByText(/unfinished/i)).not.toBeInTheDocument();
+  });
+
+  it("deletes exactly the shown database, only once its name is typed", async () => {
+    const remove = vi.spyOn(api, "removeImportLeftover").mockResolvedValue(undefined);
+    const reload = vi.fn();
+    pollState.current = state<ImportLeftover[]>({ data: [COPY, ORIGINAL], reload });
+    render(<ImportLeftovers />);
+    fireEvent.click(screen.getByRole("button", { name: `Delete ${ORIGINAL.database}` }));
+    const confirm = screen.getByRole("button", { name: "Delete database" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: ORIGINAL.database } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(52, ORIGINAL.database));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+  });
+
+  it("keeps the dialog open and says why when nothing was deleted", async () => {
+    vi.spyOn(api, "removeImportLeftover").mockRejectedValue(
+      new ApiError(404, {
+        code: "not_found",
+        message: "this is not left over from a stopped import any more; nothing was deleted",
+      }),
+    );
+    pollState.current = state<ImportLeftover[]>({ data: [COPY] });
+    render(<ImportLeftovers />);
+    fireEvent.click(screen.getByRole("button", { name: "Delete shop" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "shop" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete database" }));
+    expect(await screen.findByText(/nothing was deleted/)).toBeInTheDocument();
+  });
+
+  it("shows nothing while there is nothing to decide", () => {
+    pollState.current = state<ImportLeftover[]>({ data: [] });
+    const { container } = render(<ImportLeftovers />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows what the panel did after the stop beside the failed import", () => {
+    pollState.current = state<MigrationRecord[]>({
+      data: [
+        {
+          ...JOB,
+          status: "failed",
+          error: "the panel stopped during this import",
+          notes: ["startup recovery put the original shop back unchanged"],
+        },
+      ],
+    });
+    render(<MigrationHistory />);
+    expect(screen.getByText(/put the original shop back unchanged/)).toBeInTheDocument();
   });
 });

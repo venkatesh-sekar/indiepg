@@ -36,9 +36,13 @@ func pgUpgradeBinDir(major int) string { return fmt.Sprintf("/usr/lib/postgresql
 // the generic ten-minute command timeout from killing a healthy upgrade.
 const majorUpgradeCommandTimeout = 24 * time.Hour
 
+// clusterConfRoot is where Debian keeps the cluster configurations. A variable for
+// the tests.
+var clusterConfRoot = "/etc/postgresql"
+
 // clusterConfPath is the Debian cluster's postgresql.conf for a (major, "main").
 func clusterConfPath(major int) string {
-	return fmt.Sprintf("/etc/postgresql/%d/main/postgresql.conf", major)
+	return fmt.Sprintf("%s/%d/main/postgresql.conf", clusterConfRoot, major)
 }
 
 // pgCluster is one row of `pg_lsclusters`: a Debian-managed cluster.
@@ -268,6 +272,12 @@ type UpgradeClusterResult struct {
 	Steps      []string
 }
 
+// clusterReadTries and clusterReadPause bound the attempts to read the cluster list
+// after an upgrade.
+const clusterReadTries = 3
+
+var clusterReadPause = time.Second
+
 // UpgradeCluster runs Debian's pg_upgradecluster --method=upgrade <fromMajor>
 // main: it creates the new cluster, migrates postgresql.conf/pg_hba.conf, swaps
 // ports so the new cluster lands live on the original port, and leaves the old
@@ -295,6 +305,12 @@ func (m *Manager) UpgradeCluster(ctx context.Context, fromMajor, toMajor int) (U
 	// Read back where the old cluster was parked (its data dir is unchanged; its
 	// port was moved off the live port by pg_upgradecluster).
 	clusters, lerr := m.listClusters(ctx)
+	for i := 1; lerr != nil && i < clusterReadTries; i++ {
+		// The upgrade is done, so a caller that gave up must not cost the metadata
+		// a rollback needs.
+		time.Sleep(clusterReadPause)
+		clusters, lerr = m.listClusters(context.WithoutCancel(ctx))
+	}
 	if lerr != nil {
 		return out, core.InternalError("pg: upgrade completed but old-cluster metadata could not be read").Wrap(lerr)
 	}
@@ -385,15 +401,13 @@ func (m *Manager) UpdateAllExtensions(ctx context.Context) ([]string, error) {
 	}
 	var steps []string
 	for _, db := range dbs {
-		out, err := m.runPsql(ctx, db, "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'")
+		exts, err := m.addedExtensions(ctx, db)
 		if err != nil {
+			m.log.Warn("listing extensions failed", "database", db, "error", err.Error())
+			steps = append(steps, fmt.Sprintf("extensions of %q: not read (%s)", db, firstLine(err.Error())))
 			continue
 		}
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			ext := strings.TrimSpace(line)
-			if ext == "" {
-				continue
-			}
+		for _, ext := range exts {
 			stmt, berr := admin.AlterExtensionUpdate(ext)
 			if berr != nil {
 				continue
@@ -461,9 +475,6 @@ func (m *Manager) RollbackUpgrade(ctx context.Context, fromMajor, toMajor int, o
 	if m.runner == nil {
 		return nil, core.InternalError("pg: RollbackUpgrade requires a Runner")
 	}
-	if oldPort == "" {
-		return nil, core.InternalError("pg: rollback metadata does not contain the old cluster port")
-	}
 	steps := make([]string, 0, 4)
 
 	clusters, err := m.listClusters(ctx)
@@ -475,12 +486,23 @@ func (m *Manager) RollbackUpgrade(ctx context.Context, fromMajor, toMajor int, o
 	if !oldOK || !newOK {
 		return nil, core.ConflictError("rollback requires both PostgreSQL %d/main and %d/main clusters", fromMajor, toMajor)
 	}
+	// The recorded port can be missing when the cluster list was unreadable right
+	// after the upgrade. The clusters themselves still tell it, as long as they are
+	// arranged the way the upgrade leaves them.
+	if oldPort == "" && old.Port != "5432" && newCluster.Port == "5432" {
+		oldPort = old.Port
+	}
+	if oldPort == "" {
+		return nil, core.InternalError("pg: rollback metadata does not contain the old cluster port")
+	}
 	// Idempotent retry after the port swap and start completed but clearing the
 	// durable pending state failed.
 	if old.Port == "5432" && old.Status == "online" && newCluster.Port == oldPort && newCluster.Status != "online" {
 		return []string{fmt.Sprintf("PostgreSQL %d/main is already restored on port 5432", fromMajor)}, nil
 	}
-	if old.Port != oldPort || old.Status == "online" || newCluster.Port != "5432" || newCluster.Status != "online" {
+	// A new cluster that is down is a reason to roll back, not a reason to refuse.
+	newDown := newCluster.Status == "down"
+	if old.Port != oldPort || old.Status == "online" || newCluster.Port != "5432" || (newCluster.Status != "online" && !newDown) {
 		return nil, core.ConflictError(
 			"cluster state changed outside indiepg; refusing rollback (old %d/main: port %s status %s; new %d/main: port %s status %s)",
 			fromMajor, old.Port, old.Status, toMajor, newCluster.Port, newCluster.Status).
@@ -524,13 +546,16 @@ func (m *Manager) RollbackUpgrade(ctx context.Context, fromMajor, toMajor int, o
 		return cause
 	}
 
-	// 1. Stop the new cluster so it releases the live port.
-	if _, err := m.runner.Run(ctx, exec.RunSpec{
-		Name: "pg_ctlcluster", Args: []string{strconv.Itoa(toMajor), "main", "stop", "--force"}, Timeout: commandTimeout,
-	}); err != nil {
-		return steps, recoverNew(core.ExecError("pg: stopping the new cluster (%d) for rollback failed", toMajor).Wrap(err))
+	// 1. Stop the new cluster so it releases the live port. pg_ctlcluster fails when
+	// there is nothing to stop.
+	if !newDown {
+		if _, err := m.runner.Run(ctx, exec.RunSpec{
+			Name: "pg_ctlcluster", Args: []string{strconv.Itoa(toMajor), "main", "stop", "--force"}, Timeout: commandTimeout,
+		}); err != nil {
+			return steps, recoverNew(core.ExecError("pg: stopping the new cluster (%d) for rollback failed", toMajor).Wrap(err))
+		}
+		steps = append(steps, fmt.Sprintf("pg_ctlcluster %d main stop", toMajor))
 	}
-	steps = append(steps, fmt.Sprintf("pg_ctlcluster %d main stop", toMajor))
 
 	// 2. Park the new cluster on the old cluster's moved port and move the old
 	// cluster back onto the live port.

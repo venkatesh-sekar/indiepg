@@ -10,6 +10,7 @@ import (
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/migrate"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
 
@@ -37,6 +38,9 @@ type createDropoffRequest struct {
 // handler; a non-overwrite Start may omit the body entirely.
 type startDropoffRequest struct {
 	Confirm string `json:"confirm"`
+	// TrustedSource restores the uploaded dump with superuser rights. It is asked
+	// for at every start, not when the link is made: only then is the dump there.
+	TrustedSource trustedFlag `json:"trusted_source"`
 }
 
 // createDropoffResponse is returned ONCE at mint. It is the only place the
@@ -144,6 +148,11 @@ func (s *Server) handleCreateDropoff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.admitImportTarget(ctx, req.TargetDatabase); err != nil {
+		s.audit(ctx, "migrate_dropoff_create", req.TargetDatabase, "failure", "target refused", core.CodeOf(err))
+		writeError(w, err)
+		return
+	}
 	// A destructive overwrite must be authorized by re-typing the target database
 	// name server-side; a bare boolean is never sufficient (mirrors single-db).
 	if req.Overwrite {
@@ -171,10 +180,10 @@ func (s *Server) handleCreateDropoff(w http.ResponseWriter, r *http.Request) {
 			s.log.Warn("drop-off mint: could not reach local Postgres for the overwrite pre-check; deferring to the import-time gate", "err", terr)
 		} else if nonEmpty, nerr := s.migrateEngine.DatabaseNonEmpty(checkCtx, tgt, req.TargetDatabase); nerr != nil {
 			s.log.Warn("drop-off mint: could not check whether the target is empty; deferring to the import-time gate", "database", req.TargetDatabase, "err", nerr)
-		} else if nonEmpty {
-			// req.Confirm is empty in the non-overwrite path, so this yields a CodeSafety
-			// RequireConfirmation the SPA turns into "tick Replace and type the name".
-			se := core.RequireConfirmation("overwrite database "+req.TargetDatabase, req.TargetDatabase, req.Confirm)
+		} else if nonEmpty && !s.isLeftover(checkCtx, req.TargetDatabase) {
+			// A confirmation without overwrite does not count, so this is always the
+			// CodeSafety error the SPA turns into "tick Replace and type the name".
+			se := core.RequireConfirmation("overwrite database "+req.TargetDatabase, req.TargetDatabase, "")
 			se.Err.Hint = "a database named " + req.TargetDatabase + " already exists and is not empty here — enable Replace and re-type its name to overwrite it on import"
 			s.audit(ctx, "migrate_dropoff_create", req.TargetDatabase, "failure", "target non-empty; overwrite not confirmed", core.CodeOf(se))
 			writeError(w, se)
@@ -378,6 +387,12 @@ func (s *Server) handleStartDropoff(w http.ResponseWriter, r *http.Request) {
 			WithHint("direct-pull streams the dump and has no size limit"))
 		return
 	}
+	// The import is for this upload, see approvedUpload.
+	meta, err := drops.GetObjectLimited(ctx, rec.MetaKey, migrate.MaxDropMetaBytes)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 
 	// Process-local admission gate: refuse to start a SECOND import into a target that
 	// another worker is already restoring into — a different drop-off code, or a
@@ -386,8 +401,25 @@ func (s *Server) handleStartDropoff(w http.ResponseWriter, r *http.Request) {
 	// below only guards THIS code; this guards the target across codes and modes.
 	// Claimed before that flip (so a busy-target refusal leaves the session
 	// re-startable), released by the worker when it exits.
+	unlock, err := s.lockWholeServer(ctx) // until the import is recorded, see startDirectJob
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer unlock()
+	allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, 0) // until the import ends
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	workerStarted := false
+	defer func() {
+		if !workerStarted {
+			allowUpdates()
+		}
+	}()
 	if err := s.claimImport(ctx, rec.TargetDatabase, rec.TargetDatabase); err != nil {
-		s.audit(ctx, "migrate_dropoff_start", code, "failure", "target busy", core.CodeOf(err))
+		s.audit(ctx, "migrate_dropoff_start", code, "failure", "target busy or refused", core.CodeOf(err))
 		writeError(w, err)
 		return
 	}
@@ -416,6 +448,7 @@ func (s *Server) handleStartDropoff(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mrec := dropoffMigrationRecord(code, rec.TargetDatabase, rec.Overwrite)
+	mrec.SourceSummary = startReq.TrustedSource.describe(mrec.SourceSummary)
 	id, err := s.store.InsertMigration(ctx, mrec)
 	if err != nil {
 		// Roll back the claim so the session isn't wedged 'importing' with no
@@ -443,11 +476,14 @@ func (s *Server) handleStartDropoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go s.runDropImportWorker(id, code, rec.TargetDatabase)
-	targetClaimHeld = false // the worker now owns the claim
+	go func() {
+		defer allowUpdates()
+		s.runDropImportWorker(id, code, rec.TargetDatabase, meta, startReq.TrustedSource)
+	}()
+	targetClaimHeld, workerStarted = false, true // the worker now owns the claim and the lock
 
 	s.audit(ctx, "migrate_dropoff_start", code, "success",
-		migrationSummaryFor(migrate.ModeDropOff, "drop-off "+code), "")
+		startReq.TrustedSource.describe(migrationSummaryFor(migrate.ModeDropOff, "drop-off "+code)), "")
 	writeData(w, http.StatusAccepted, migrateStartedResponse{ID: id, Status: string(migrate.StatusImporting)})
 }
 
@@ -546,7 +582,7 @@ func (s *Server) refreshDropoff(ctx context.Context, drops migrate.DropTransport
 	}
 	// meta.json is uploaded LAST by the push script, so its presence means the dump
 	// upload completed and the session is ready to import.
-	size, exists, err := drops.StatObject(ctx, rec.MetaKey)
+	_, exists, err := drops.StatObject(ctx, rec.MetaKey)
 	if err != nil {
 		s.log.Warn("could not stat drop-off metadata on read", "code", rec.Code, "err", err)
 		return rec
@@ -554,14 +590,18 @@ func (s *Server) refreshDropoff(ctx context.Context, drops migrate.DropTransport
 	if !exists {
 		return rec
 	}
-	_ = size // meta size itself is not surfaced; the dump size is.
-	rec.Status = string(migrate.DropUploaded)
 	if dumpSize, dumpExists, derr := drops.StatObject(ctx, rec.DumpKey); derr == nil && dumpExists {
 		rec.ByteSize = dumpSize
 	}
-	if uerr := s.store.UpdateDropoff(ctx, *rec); uerr != nil {
-		s.log.Warn("could not flip drop-off to uploaded on read", "code", rec.Code, "err", uerr)
+	marked, err := s.store.MarkDropoffUploaded(ctx, rec.Code, rec.ByteSize)
+	if err != nil {
+		s.log.Warn("could not flip drop-off to uploaded on read", "code", rec.Code, "err", err)
+	} else if !marked { // started or cancelled while S3 answered
+		if now, gerr := s.store.GetDropoffByCode(ctx, rec.Code); gerr == nil {
+			return now
+		}
 	}
+	rec.Status = string(migrate.DropUploaded)
 	return rec
 }
 

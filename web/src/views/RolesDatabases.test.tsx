@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, within, waitFor } from "@testing-library/react";
 import { RolesDatabases } from "./RolesDatabases";
-import { api } from "@/api/client";
-import type { DatabaseInfo, RoleInfo } from "@/api/types";
+import { ApiError, api } from "@/api/client";
+import type { DatabaseDeletion, DatabaseInfo, RoleInfo } from "@/api/types";
 import { toast } from "sonner";
 
 vi.mock("sonner", () => ({
@@ -142,23 +142,134 @@ describe("RolesDatabases", () => {
     await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(warning));
   });
 
-  it("requires typing the database name before the destructive drop confirms", async () => {
-    stub({ dbs: [db("myapp")] });
-    render(<RolesDatabases />);
-    await screen.findByText("myapp");
+  describe("deleting a database", () => {
+    const plan = (over: Partial<DatabaseDeletion> = {}): DatabaseDeletion => ({
+      database: "myapp", exists: true, oid: 16384, connections: [], delete_logins: ["myapp_app", "myapp_owner"], keep_logins: [], pooled: false, ...over,
+    });
+    const open = async (...plans: (DatabaseDeletion | ApiError)[]) => {
+      const load = vi.spyOn(api, "getDeletion");
+      for (const p of plans) {
+        if (p instanceof ApiError) load.mockRejectedValueOnce(p);
+        else load.mockResolvedValueOnce(p);
+      }
+      stub({ dbs: [db("myapp")] });
+      render(<RolesDatabases />);
+      const row = (await screen.findByText("myapp")).closest("tr")!;
+      fireEvent.click(within(row).getByRole("button", { name: /delete/i }));
+      const dialog = await screen.findByRole("alertdialog");
+      return { dialog, confirm: () => within(dialog).getByRole("button", { name: /delete permanently/i }) };
+    };
+    const typeName = (dialog: HTMLElement) => fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "myapp" } });
 
-    const row = screen.getAllByText("myapp").find((el) => el.closest("tr"))!.closest("tr")!;
-    fireEvent.click(within(row).getByRole("button", { name: /delete/i }));
+    it("needs the exact name, and states the consequence first", async () => {
+      const { dialog, confirm } = await open(plan());
+      expect(within(dialog).getByText("Delete database")).toBeInTheDocument();
+      expect(within(dialog).getByText(/permanently deleted/i)).toBeInTheDocument();
+      await within(dialog).findByText("myapp_app, myapp_owner");
+      expect(confirm()).toBeDisabled();
+      typeName(dialog);
+      expect(confirm()).toBeEnabled();
+    });
 
-    const dialog = await screen.findByRole("alertdialog");
-    expect(within(dialog).getByText("Delete database")).toBeInTheDocument();
-    // It states the consequence before the operator acts.
-    expect(
-      within(dialog).getByText(/permanently deleted/i),
-    ).toBeInTheDocument();
-    // The confirm action is gated until the exact name is typed.
-    const confirm = within(dialog).getByRole("button", { name: /delete permanently/i });
-    expect(confirm).toBeDisabled();
+    it("cannot be confirmed before the connections are known", async () => {
+      const { dialog, confirm } = await open(new ApiError(500, { code: "internal", message: "Postgres is down" }));
+      typeName(dialog);
+      expect(await within(dialog).findByText("Postgres is down")).toBeInTheDocument();
+      expect(confirm()).toBeDisabled();
+    });
+
+    it("shows who is connected and ends nobody's connection without a tick", async () => {
+      const drop = vi.spyOn(api, "dropDatabase").mockResolvedValue({ ok: true, message: "dropped" });
+      const { dialog, confirm } = await open(plan({ connections: [{ login: "myapp_app", count: 3 }, { login: "reports", count: 1 }], pooled: true }));
+      expect(await within(dialog).findByText("In use: 4 open connections")).toBeInTheDocument();
+      expect(within(dialog).getByText(/myapp_app \(3\), reports \(1\)/)).toBeInTheDocument();
+      expect(within(dialog).getByText(/pooler keeps a few open/)).toBeInTheDocument();
+      typeName(dialog);
+      expect(confirm()).toBeDisabled();
+      fireEvent.click(within(dialog).getByRole("checkbox", { name: "End these connections" }));
+      fireEvent.click(confirm());
+      await waitFor(() => expect(drop).toHaveBeenCalledWith("myapp", {
+        confirm: "myapp", end_connections: ["myapp_app", "reports"], delete_logins: ["myapp_app", "myapp_owner"], oid: 16384,
+      }));
+    });
+
+    it("names the logins that go and that stay, and lets the first stay too", async () => {
+      const warning = "These logins still exist: myapp_app (was not chosen).";
+      const drop = vi.spyOn(api, "dropDatabase").mockResolvedValue({ ok: true, message: "dropped", data: { warning } });
+      const { dialog, confirm } = await open(plan({ keep_logins: [{ name: "reports", reason: "has rights outside this database" }] }));
+      expect((await within(dialog).findByText("reports")).closest("li")).toHaveTextContent("reports has rights outside this database");
+      fireEvent.click(within(dialog).getByRole("checkbox", { name: /also delete the logins/i }));
+      typeName(dialog);
+      fireEvent.click(confirm());
+      await waitFor(() => expect(drop).toHaveBeenCalledWith("myapp", { confirm: "myapp", end_connections: [], delete_logins: [], oid: 16384 }));
+      await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(warning));
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
+
+    it("asks again when somebody else is connected by then", async () => {
+      vi.spyOn(api, "dropDatabase").mockRejectedValue(new ApiError(409, { code: "conflict", message: "there are new connections, from reports" }));
+      const { dialog, confirm } = await open(plan({ connections: [{ login: "myapp_app", count: 1 }] }),
+        plan({ connections: [{ login: "myapp_app", count: 1 }, { login: "reports", count: 2 }] }));
+      typeName(dialog);
+      fireEvent.click(await within(dialog).findByRole("checkbox", { name: "End these connections" }));
+      fireEvent.click(confirm());
+      expect(await within(dialog).findByText("there are new connections, from reports")).toBeInTheDocument();
+      expect(await within(dialog).findByText("In use: 3 open connections")).toBeInTheDocument();
+      expect(within(dialog).getByRole("checkbox", { name: "End these connections" })).not.toBeChecked();
+      expect(confirm()).toBeDisabled();
+    });
+
+    it("finishes a deletion that stopped halfway with the same button", async () => {
+      const drop = vi.spyOn(api, "dropDatabase")
+        .mockRejectedValueOnce(new ApiError(500, { code: "partial", message: 'database "myapp" is deleted, but not yet the logins myapp_app', hint: "run it again" }))
+        .mockResolvedValueOnce({ ok: true, message: "dropped" });
+      const { dialog, confirm } = await open(plan(), plan({ exists: false, oid: 0, delete_logins: ["myapp_app"] }));
+      await within(dialog).findByText("myapp_app, myapp_owner");
+      typeName(dialog);
+      fireEvent.click(confirm());
+      expect(await within(dialog).findByText(/is deleted, but not yet/)).toBeInTheDocument();
+      expect(await within(dialog).findByText(/already deleted/)).toBeInTheDocument();
+      await waitFor(() => expect(confirm()).toBeEnabled());
+      fireEvent.click(confirm());
+      await waitFor(() => expect(drop).toHaveBeenLastCalledWith("myapp", { confirm: "myapp", end_connections: [], delete_logins: ["myapp_app"], oid: 16384 }));
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    });
+
+    it("offers to finish a deletion that an earlier visit left unfinished", async () => {
+      vi.spyOn(api, "getDeletion").mockResolvedValue(plan({ database: "gone", exists: false, oid: 0, delete_logins: ["gone_app"] }));
+      const drop = vi.spyOn(api, "dropDatabase").mockResolvedValue({ ok: true, message: "dropped" });
+      stub({ roles: [role("gone_app", { unfinished_deletion: "gone" }), role("gone_owner", { unfinished_deletion: "gone", can_login: false })], dbs: [] });
+      render(<RolesDatabases />);
+      fireEvent.click(await screen.findByRole("button", { name: "Finish deleting gone" }));
+      const dialog = await screen.findByRole("alertdialog");
+      await within(dialog).findByText("gone_app");
+      fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "gone" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: /delete permanently/i }));
+      await waitFor(() => expect(drop).toHaveBeenCalledWith("gone", { confirm: "gone", end_connections: [], delete_logins: ["gone_app"], oid: 0 }));
+    });
+
+    it("does not delete a database that got the name in the meantime", async () => {
+      const drop = vi.spyOn(api, "dropDatabase").mockRejectedValue(new ApiError(500, { code: "partial", message: "the logins are left" }));
+      const { dialog, confirm } = await open(plan(), plan({ oid: 16999, connections: [{ login: "myapp_app", count: 1 }] }));
+      await within(dialog).findByText("myapp_app, myapp_owner");
+      typeName(dialog);
+      fireEvent.click(confirm());
+      expect(await within(dialog).findByText("There is a new database named myapp")).toBeInTheDocument();
+      expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument();
+      expect(confirm()).toBeDisabled();
+      expect(drop).toHaveBeenCalledTimes(1);
+      expect(drop).toHaveBeenCalledWith("myapp", expect.objectContaining({ oid: 16384 }));
+    });
+
+    it("notices that a lost answer was a success", async () => {
+      vi.spyOn(api, "dropDatabase").mockRejectedValue(new Error("network"));
+      const { dialog, confirm } = await open(plan(), new ApiError(404, { code: "not_found", message: "there is no database" }));
+      await within(dialog).findByText("myapp_app, myapp_owner");
+      typeName(dialog);
+      fireEvent.click(confirm());
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Removed database myapp."));
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    });
   });
 
   it("confirms before rotating a password — the API only fires after the user agrees", async () => {
@@ -211,13 +322,32 @@ describe("RolesDatabases", () => {
     fireEvent.change(within(dialog).getByLabelText("User name"), {
       target: { value: "report_reader" },
     });
+    expect(within(dialog).queryByLabelText("Future object creator")).toBeNull();
+    fireEvent.change(within(dialog).getByLabelText("Schema"), { target: { value: "sales" } });
     expect(within(dialog).getByLabelText("Future object creator")).toHaveTextContent("app_writer");
     fireEvent.click(within(dialog).getByRole("button", { name: "Create read-only user" }));
     await waitFor(() => expect(create).toHaveBeenCalledWith({
       username: "report_reader",
       database: "myapp",
-      schema: "public",
+      schema: "sales",
       creator: "app_writer",
+    }));
+  });
+
+  it("creates a read-only user for the whole database unless a schema is given", async () => {
+    const create = vi.spyOn(api, "createReadonlyUser").mockResolvedValue({
+      result: { ok: true, message: "created" },
+      secrets: { report_reader: "generated" },
+    });
+    stub({ dbs: [db("myapp", { owner: "myapp_owner" })], roles: [role("myapp_owner")] });
+    render(<RolesDatabases />);
+    await screen.findByRole("button", { name: /configure access/i });
+    fireEvent.click(screen.getByRole("button", { name: /read-only user/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("User name"), { target: { value: "report_reader" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create read-only user" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith({
+      username: "report_reader", database: "myapp", schema: "", creator: "",
     }));
   });
 

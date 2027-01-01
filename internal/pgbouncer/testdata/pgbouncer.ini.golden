@@ -1,0 +1,23 @@
+# managed by indiepg — regenerated from panel config; do not edit by hand
+# Edit pool settings and the workload profile in the indiepg panel, not here.
+
+[databases]
+myapp = host=127.0.0.1 port=5432
+other = host=127.0.0.1 port=5432
+
+[pgbouncer]
+listen_addr = 10.0.0.5,127.0.0.1
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+pidfile = /var/run/pgbouncer/pgbouncer.pid
+admin_users = postgres
+stats_users = postgres
+pool_mode = transaction
+server_reset_query = DISCARD ALL
+max_client_conn = 660
+default_pool_size = 33
+max_db_connections = 47
+min_pool_size = 8
+reserve_pool_size = 6
+server_idle_timeout = 300

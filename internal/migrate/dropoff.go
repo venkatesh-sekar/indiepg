@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -141,6 +142,9 @@ type DropMeta struct {
 	CreatedAt     string      `json:"created_at"`
 	Tables        []DropTable `json:"tables"`
 	TotalRows     int64       `json:"total_rows"`
+	// DatabaseSize is pg_database_size on the source. Push scripts before v0.21.0
+	// leave it out. It only serves as an estimate: the source can claim anything.
+	DatabaseSize int64 `json:"database_size,omitempty"`
 }
 
 // SourceRowCounts projects the meta tables into the flattened "schema.table" ->
@@ -150,7 +154,7 @@ type DropMeta struct {
 func (m DropMeta) SourceRowCounts() map[string]int64 {
 	out := make(map[string]int64, len(m.Tables))
 	for _, t := range m.Tables {
-		out[t.Schema+"."+t.Name] = t.Rows
+		out[TableKey{Schema: t.Schema, Name: t.Name}.flat()] = t.Rows
 	}
 	return out
 }
@@ -167,14 +171,24 @@ func (m DropMeta) sourceRowCountsByTable() map[TableKey]int64 {
 	return out
 }
 
-// flattenRowCounts collapses a structured (schema, name) -> count map into the
-// flattened "schema.name" -> count shape the success record/History store. It is
-// only used after verification has matched every pair, so a (pathological) dot-name
-// collision here cannot hide a mismatch — both colliding tables hold equal counts.
+// flat is the "schema.name" form row counts are stored and shown in. A part that
+// contains a dot or a quote is quoted, so that two tables never share a key.
+func (k TableKey) flat() string {
+	part := func(s string) string {
+		if strings.ContainsAny(s, `."`) {
+			return core.QuoteIdent(s)
+		}
+		return s
+	}
+	return part(k.Schema) + "." + part(k.Name)
+}
+
+// flattenRowCounts turns a structured (schema, name) -> count map into the shape
+// the success record and the session document store.
 func flattenRowCounts(counts map[TableKey]int64) map[string]int64 {
 	out := make(map[string]int64, len(counts))
 	for k, n := range counts {
-		out[k.Schema+"."+k.Name] = n
+		out[k.flat()] = n
 	}
 	return out
 }
@@ -207,7 +221,7 @@ func compareRowCountsByTable(source, target map[TableKey]int64) []RowCountDiff {
 		// the counts of a table present on both sides.
 		if inSource != inTarget || s != t {
 			diffs = append(diffs, RowCountDiff{
-				Table:         k.Schema + "." + k.Name,
+				Table:         k.flat(),
 				Source:        s,
 				Target:        t,
 				SourceMissing: !inSource,
@@ -218,6 +232,9 @@ func compareRowCountsByTable(source, target map[TableKey]int64) []RowCountDiff {
 	sort.Slice(diffs, func(i, j int) bool { return diffs[i].Table < diffs[j].Table })
 	return diffs
 }
+
+// maxDatabaseSize is the largest size a drop-off may claim for its database (1 PiB).
+const maxDatabaseSize = 1 << 50
 
 // parseDropMeta unmarshals and minimally validates a meta.json document.
 func parseDropMeta(data []byte) (DropMeta, error) {
@@ -237,6 +254,10 @@ func parseDropMeta(data []byte) (DropMeta, error) {
 	}
 	if m.SHA256 == "" {
 		return DropMeta{}, core.ValidationError("drop-off metadata is missing a checksum").
+			WithHint("re-run the push command on the source")
+	}
+	if m.DatabaseSize < 0 || m.DatabaseSize > maxDatabaseSize {
+		return DropMeta{}, core.ValidationError("drop-off metadata has an implausible database size (%d bytes)", m.DatabaseSize).
 			WithHint("re-run the push command on the source")
 	}
 	// Reject a duplicate (schema, name) pair: the verification compares per pair, so a
@@ -337,6 +358,9 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	// Overwrite-safety gate (identical to direct single-db): refuse a non-empty
 	// target unless overwrite was authorized.
 	job := Job{Target: spec.Target, TargetDatabase: spec.TargetDatabase, Overwrite: spec.Overwrite}
+	if err := o.beginRestores(ctx, job.Target); err != nil {
+		return o.fail(ctx, rec, err)
+	}
 	if err := o.validateTargetOverwrite(ctx, job); err != nil {
 		return o.fail(ctx, rec, err)
 	}
@@ -368,14 +392,17 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if err := o.checkDiskSpace(dumpSize, "downloaded dump"); err != nil {
 		return o.fail(ctx, rec, err)
 	}
-	// The source's database size is not known here, so the dump size (a lower
-	// bound) or, when replacing, the original's size is the estimate.
-	if err := o.checkSingleRestoreSpace(ctx, spec.Target, spec.TargetDatabase, spec.Overwrite, dumpSize, dumpSize); err != nil {
+	// The estimate is what the source says about the size of its database. An older
+	// push script says nothing; then it is the dump size (a lower bound) or, when
+	// replacing, the original's size. guardDisk is there for when it is wrong.
+	if err := o.checkSingleRestoreSpace(ctx, spec.Target, spec.TargetDatabase, spec.Overwrite, dumpSize, max(dumpSize, meta.DatabaseSize)); err != nil {
 		return o.fail(ctx, rec, err)
 	}
+	ctx, unguard := o.guardDisk(ctx, spec.Target)
+	defer func() { _, _ = unguard() }()
 
-	// --- downloading (streamed to disk; bounded by the single-PUT ceiling) ---
-	// The download is hard-capped at MaxDropBytes, not merely pre-checked by the
+	// --- downloading (streamed to disk; bounded by the size checked above) ---
+	// The download is hard-capped at the size the disk was checked for, not merely pre-checked by the
 	// StatObject above (a TOCTOU): a holder of the dump-key presigned PUT could swap
 	// a much larger object in after the stat, and DownloadToFile would otherwise
 	// write it whole and exhaust the disk before the SHA-256 mismatch ever rejected
@@ -388,7 +415,7 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if err := createPrivateFile(dumpPath); err != nil {
 		return o.fail(ctx, rec, core.InternalError("cannot create the drop-off dump file").Wrap(err))
 	}
-	if err := tr.DownloadToFile(ctx, spec.DumpKey, dumpPath, MaxDropBytes); err != nil {
+	if err := tr.DownloadToFile(ctx, spec.DumpKey, dumpPath, dumpSize); err != nil {
 		return o.fail(ctx, rec, core.InternalError("failed to download drop-off dump for %s", spec.Code).Wrap(err))
 	}
 	// A dump is the full plaintext database; hand it to the postgres restore user
@@ -452,7 +479,7 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	if err != nil {
 		o.log.Error("drop-off restore failed; the dump is kept in S3 for retry",
 			"database", job.TargetDatabase, "code", spec.Code)
-		return o.fail(ctx, rec, withSuffix(err, "; the dump is kept in S3 for retry"))
+		return o.fail(ctx, rec, withSuffix(diskCause(ctx, err), "; the dump is kept in S3 for retry"))
 	}
 	_ = rec.Progress(ctx, 1, 1, st.Size())
 
@@ -472,16 +499,20 @@ func (o *Orchestrator) ImportFromDrop(ctx context.Context, tr DropTransport, spe
 	// per-table mismatch be overwritten and pass. parseDropMeta has already rejected
 	// duplicate pairs in the claimed counts.
 	srcByTable := meta.sourceRowCountsByTable()
-	tgtByTable, err := o.engine.RowCountsByTable(ctx, job.Target, job.TargetDatabase)
+	tgtByTable, err := o.engine.CountTarget(ctx, job.Target, job.TargetDatabase)
 	if err != nil {
 		return verifyFail(err)
 	}
 	if diffs := compareRowCountsByTable(srcByTable, tgtByTable); len(diffs) > 0 {
 		return verifyFail(rowMismatchError(diffs))
 	}
+	if ctx, err = unguard(); err != nil { // the last look: once apps are let in, nothing is taken back
+		return verifyFail(err)
+	}
+	if err := o.openTarget(ctx, job.Target, sw); err != nil {
+		return verifyFail(err)
+	}
 	o.commitTarget(ctx, job.Target, sw)
-	// The verified counts are recorded in the flattened shape for History/display,
-	// where the (harmless on a verified match) collision is acceptable.
 	srcCounts := meta.SourceRowCounts()
 	tgtCounts := flattenRowCounts(tgtByTable)
 

@@ -136,6 +136,12 @@ func Install(ctx context.Context, opts InstallOptions) error {
 		if statePath == "" {
 			statePath = fallbackStatePath
 		}
+		// Everything is stored. Let go of the state file before the service opens
+		// it: the last process to close it holds it locked while its writes go to
+		// the disk, and a panel that starts in that moment finds it locked.
+		if err := opts.Store.Close(); err != nil {
+			log.Warn("close the state file before the service starts", "err", err)
+		}
 		runner := exec.NewOSRunner(log, false)
 		if err := installSystemdService(ctx, runner, log, resolveExecPath(), statePath); err != nil {
 			showGeneratedPassword()

@@ -64,8 +64,8 @@ priority 0 — fix it first.
 
 ### Mode A — Prove behavior & test (the core mode)
 For a risky, under-tested code path: figure out its **intended contract** (from
-the code, `AGENTS.md`, `DEFAULTS.md`, and the real `sm` source at
-`/primary01/git/server-management/src/sm/` when relevant). Write a test that
+the code, `AGENTS.md`, `DEFAULTS.md`, and the real source of the
+`sm` CLI, the predecessor, when you have it). Write a test that
 drives the **real** path and asserts what it *should* do.
 - If the test reveals a **bug** (it doesn't do what it claims), **fix the bug**
   in the same commit and keep the test as the guard.

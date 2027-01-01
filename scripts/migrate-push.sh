@@ -210,37 +210,74 @@ if [ -z "$CONTAINER" ] && [ -z "${PGPASSWORD:-}" ]; then
 fi
 
 # --- source command wrappers ----------------------------------------------
+# libpq reads a -d value that contains "=" or starts with postgres:// as a whole
+# connection string. Written as dbname='...' the name is only ever a name. The x
+# keeps the shell from dropping line breaks at its end.
+DB_ARG=$(printf '%sx' "$DB" | sed "s/[\\\\']/\\\\&/g")
+DB_ARG="dbname='${DB_ARG%x}'"
+
 # run_pg_dump writes a custom-format (-Fc) dump of $DB to stdout. -U is passed in
 # docker mode too: `docker exec` on the standard postgres image runs as root, and
 # without -U libpq would default the role to the OS user 'root' (which is not a
 # Postgres role) and fail with `role "root" does not exist`. USER_NAME defaults to
-# 'postgres'.
+# 'postgres'. pg_dump reads nothing, so docker gets no -i: with it, docker would
+# swallow the rest of this script when the shell reads it from stdin.
 run_pg_dump() {
 	if [ -n "$CONTAINER" ]; then
 		if [ -n "${PGPASSWORD:-}" ]; then
-			docker exec -i -e PGPASSWORD "$CONTAINER" pg_dump -Fc -U "$USER_NAME" -d "$DB"
+			docker exec -e PGPASSWORD "$CONTAINER" pg_dump -Fc -U "$USER_NAME" -d "$DB_ARG"
 		else
-			docker exec -i "$CONTAINER" pg_dump -Fc -U "$USER_NAME" -d "$DB"
+			docker exec "$CONTAINER" pg_dump -Fc -U "$USER_NAME" -d "$DB_ARG"
 		fi
 	else
-		pg_dump -Fc -h "$HOST" -p "$PORT" -U "$USER_NAME" -d "$DB"
+		pg_dump -Fc -h "$HOST" -p "$PORT" -U "$USER_NAME" -d "$DB_ARG"
 	fi
 }
 
-# run_psql runs the SQL in $1 against $DB with tuples-only/unaligned output. The
-# SQL is static (no user interpolation); $DB rides in -d (argv value position).
-run_psql() {
-	_sql="$1"
+# run_psql_script runs the psql script on stdin against $DB with tuples-only/
+# unaligned output and stops at the first error. The scripts are built from static
+# text and numbers this script counted.
+run_psql_script() {
 	if [ -n "$CONTAINER" ]; then
 		if [ -n "${PGPASSWORD:-}" ]; then
-			docker exec -i -e PGPASSWORD "$CONTAINER" psql -tAqX -v ON_ERROR_STOP=1 -U "$USER_NAME" -d "$DB" -c "$_sql"
+			docker exec -i -e PGPASSWORD "$CONTAINER" psql -tAqX -v ON_ERROR_STOP=1 -U "$USER_NAME" -d "$DB_ARG"
 		else
-			docker exec -i "$CONTAINER" psql -tAqX -v ON_ERROR_STOP=1 -U "$USER_NAME" -d "$DB" -c "$_sql"
+			docker exec -i "$CONTAINER" psql -tAqX -v ON_ERROR_STOP=1 -U "$USER_NAME" -d "$DB_ARG"
 		fi
 	else
-		psql -tAqX -v ON_ERROR_STOP=1 -h "$HOST" -p "$PORT" -U "$USER_NAME" -d "$DB" -c "$_sql"
+		psql -tAqX -v ON_ERROR_STOP=1 -h "$HOST" -p "$PORT" -U "$USER_NAME" -d "$DB_ARG"
 	fi
 }
+
+# Ask psql for the one feature the row counts need before the dump is made, not
+# after it.
+printf '%s\n' "SELECT 'SELECT 1' \\gexec" | run_psql_script >/dev/null ||
+	die "could not query database '$DB' (see the error above); this needs psql 9.6 or newer${CONTAINER:+ in the container}"
+
+# The user tables, for the check below and for the row counts further down.
+USER_TABLES="c.relkind IN ('r', 'p') AND c.relpersistence <> 't'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+  AND (pg_has_role(c.relowner, 'USAGE')
+    OR has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+    OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))"
+
+# pg_dump stops at a table whose rows row level security may hide from the login.
+# Say so before the dump, and say what helps: PostgreSQL's own hint, to lift FORCE
+# ROW LEVEL SECURITY, would create the tables without it in the copy.
+RLS_SQL="BEGIN READ ONLY;
+SET LOCAL client_encoding = 'UTF8';
+SET LOCAL search_path = pg_catalog, pg_temp;
+SELECT string_agg(CASE WHEN i <= 5 THEN name ELSE 'and more' END, ', ' ORDER BY i)
+FROM (SELECT row_number() OVER (ORDER BY n.nspname, c.relname) AS i, format('%I.%I', n.nspname, c.relname) AS name
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind = 'r' AND row_security_active(c.oid) AND ${USER_TABLES}) filtered
+WHERE i <= 6;
+COMMIT;"
+FILTERED="$(printf '%s\n' "$RLS_SQL" | run_psql_script)" ||
+	die "could not check the tables of database '$DB' (see the error above)"
+[ -z "$FILTERED" ] || die "row level security applies to the login '$USER_NAME' on $FILTERED, so it cannot read all rows. \
+Use --user with a superuser, or with a separate login that has BYPASSRLS and can read every table. \
+Do not turn row level security off on the tables for this: the copy would not have it either"
 
 # --- temp files (0600, removed on exit) -----------------------------------
 # The ENTIRE dump is staged on disk here before upload (to checksum it and learn
@@ -302,49 +339,87 @@ fi
 
 # --- 3. source metadata (Postgres emits the JSON for correct escaping) -----
 # Exact per-table counts of every user BASE TABLE (the SAME set the panel counts
-# for verification), plus pg_version and total_rows. A pg_temp PL/pgSQL function
-# loops those tables and runs count(*) per table via dynamic SQL, assembling the
-# JSON object server-side so identifiers and the version string are escaped
-# correctly. This deliberately avoids query_to_xml, which only works on a Postgres
-# built with libxml2 — absent on minimal/custom builds, where it would error ONLY
-# AFTER the costly multi-GB dump had already been staged. count(*) and json_*()
-# need no build-time options, so the common docker/native paths AND a no-libxml2
-# build all work. psql -c returns only the LAST statement's result, so the CREATE
-# FUNCTION is silent and we read back just the JSON. pg_temp is the session-local
-# temp schema (auto-dropped at disconnect; creating there needs only the TEMP
-# privilege PUBLIC holds by default). The $indiepg$ dollar-quote tags are
-# backslash-escaped so this double-quoted shell string does not expand them.
-META_SQL="CREATE FUNCTION pg_temp.indiepg_meta() RETURNS text AS \$indiepg\$
-DECLARE
-  r record;
-  n bigint;
-  tbls json[] := '{}';
-  total bigint := 0;
-BEGIN
-  FOR r IN
-    SELECT table_schema AS schema, table_name AS name
-    FROM information_schema.tables
-    WHERE table_type = 'BASE TABLE'
-      AND table_schema NOT IN ('pg_catalog','information_schema')
-    ORDER BY table_schema, table_name
-  LOOP
-    EXECUTE format('SELECT count(*) FROM %I.%I', r.schema, r.name) INTO n;
-    tbls := tbls || json_build_object('schema', r.schema, 'name', r.name, 'rows', n);
-    total := total + n;
-  END LOOP;
-  RETURN json_build_object(
-    'schema_version', 1,
-    'source_db', current_database(),
-    'pg_version', current_setting('server_version'),
-    'tables', coalesce(array_to_json(tbls), '[]'::json),
-    'total_rows', total
-  )::text;
-END;
-\$indiepg\$ LANGUAGE plpgsql;
-SELECT pg_temp.indiepg_meta();"
+# for verification), plus pg_version and total_rows, in two steps:
+#
+#  1. psql reads one column of every table with COPY and awk counts the lines.
+#     This script may connect as a superuser to tables that belong to somebody
+#     else, so it reads them the way pg_dump does: COPY returns the rows of a
+#     plain table as they are, while a SELECT is planned with everything the
+#     table's owner attached to it. COPY writes one line per row and always
+#     doubles a backslash inside a value, so the "\. <table oid>" lines printed
+#     between the tables cannot be mistaken for a row.
+#  2. A query on the catalog alone turns the counts into the JSON object, so
+#     identifiers and the version string are escaped correctly. Like count(*),
+#     the count of a table includes its partitions and the tables inheriting
+#     from it.
+#
+# Both sessions look names up in pg_catalog only and exchange them as UTF-8,
+# whatever search_path and client encoding the database is set to; the rows are
+# read without converting them. The settings are local to the transaction, so a connection
+# pooler never hands them to another client.
+COUNT_SQL="BEGIN READ ONLY;
+SET LOCAL client_encoding = 'UTF8';
+SET LOCAL search_path = pg_catalog, pg_temp;
+SET LOCAL row_security = off;
+SET LOCAL statement_timeout = 0;
+SET LOCAL standard_conforming_strings = on;
+SELECT format('SELECT %L', '\\. ' || c.oid::bigint),
+  format('COPY %I.%I%s TO STDOUT WITH (ENCODING %L)', n.nspname, c.relname, coalesce(
+    (SELECT format(' (%I)', a.attname) FROM pg_attribute a
+     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+       AND attgenerated = ''
+     ORDER BY CASE WHEN a.attlen > 0 THEN a.attlen ELSE 32767 END, a.attnum LIMIT 1), ''), 'SQL_ASCII')
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  CROSS JOIN (SELECT ''::\"char\" AS attgenerated) pre12
+WHERE c.relkind = 'r' AND ${USER_TABLES}
+ORDER BY n.nspname, c.relname
+\\gexec
+SELECT '\\. end';
+COMMIT;"
 
 say "collecting source row counts..."
-SOURCE_META="$(run_psql "$META_SQL")" || die "could not read source row counts from the database"
+# {"<table oid>":<rows>,...}. psql stops at the first error and then never prints
+# the end line, which makes awk fail.
+COUNTS="$(printf '%s\n' "$COUNT_SQL" | run_psql_script | LC_ALL=C awk '
+	$0 == "\\. end"            { done = 1; next }
+	/^\\\. [0-9]+$/            { oid = substr($0, 4); rows[oid] = 0; next }
+	                           { rows[oid]++ }
+	END {
+		if (!done) exit 1
+		sep = ""
+		printf "{"
+		for (oid in rows) { printf "%s\"%s\":%.0f", sep, oid, rows[oid]; sep = "," }
+		printf "}"
+	}')" || die "could not read source row counts from the database"
+
+META_SQL="BEGIN READ ONLY;
+SET LOCAL client_encoding = 'UTF8';
+SET LOCAL search_path = pg_catalog, pg_temp;
+SET LOCAL standard_conforming_strings = on;
+WITH RECURSIVE counted AS (
+  SELECT key::oid AS oid, value::bigint AS n FROM json_each_text('${COUNTS}'::json)
+), tree(root, oid) AS (
+  SELECT c.oid, c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${USER_TABLES}
+  UNION
+  SELECT t.root, i.inhrelid FROM tree t JOIN pg_inherits i ON i.inhparent = t.oid
+), tables AS (
+  SELECT n.nspname AS schema, c.relname AS name, r.n
+  FROM (SELECT t.root, coalesce(sum(k.n), 0)::bigint AS n
+        FROM tree t LEFT JOIN counted k ON k.oid = t.oid GROUP BY t.root) r
+  JOIN pg_class c ON c.oid = r.root JOIN pg_namespace n ON n.oid = c.relnamespace
+)
+SELECT json_build_object(
+  'schema_version', 1,
+  'source_db', current_database(),
+  'pg_version', current_setting('server_version'),
+  'database_size', pg_database_size(current_database()),
+  'tables', coalesce(json_agg(json_build_object('schema', schema, 'name', name, 'rows', n)
+    ORDER BY schema, name), '[]'::json),
+  'total_rows', coalesce(sum(n), 0)::bigint
+) FROM tables;
+COMMIT;"
+
+SOURCE_META="$(printf '%s\n' "$META_SQL" | run_psql_script)" || die "could not read source row counts from the database"
 case "$SOURCE_META" in
 	'{'*'}') : ;;
 	*) die "unexpected metadata from the source database (is --db correct?)" ;;
@@ -358,6 +433,12 @@ INNER="${SOURCE_META#\{}"
 INNER="${INNER%\}}"
 printf '{"sha256":"%s","byte_size":%s,"created_at":"%s",%s}' \
 	"$SHA" "$SIZE" "$CREATED" "$INNER" > "$META_FILE"
+
+# The panel reads at most 1 MiB of metadata.
+META_SIZE="$(wc -c < "$META_FILE" | tr -d ' ')"
+if [ "$META_SIZE" -gt 1048576 ]; then
+	die "the list of tables is ${META_SIZE} bytes, over the panel's 1 MiB limit for drop-offs — use the direct-pull migration instead"
+fi
 
 # --- 4. upload the dump FIRST, then meta.json (presence == verifiable) ----
 # curl -f fails on any HTTP error; -H 'Expect:' avoids the 100-continue some S3

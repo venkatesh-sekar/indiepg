@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/auth"
 	"github.com/venkatesh-sekar/indiepg/internal/config"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/exec"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
 
@@ -41,9 +44,13 @@ func newTestServer(t *testing.T) (*Server, *store.Store) {
 		CreatedAt:    time.Now().UTC(),
 	}))
 
+	// Neither commands nor a Postgres on this machine may be reached.
 	cfg := config.Default()
-	srv, err := newServer(cfg, st, core.Discard(), authn, testDist(), defaultSessionTTL)
+	cfg.PGSocketDir = t.TempDir()
+	runner := exec.NewFakeRunner().On("", exec.FakeResponse{Err: core.ExecError("no commands in tests")})
+	srv, err := newServerWithRunner(runner, cfg, st, core.Discard(), authn, testDist(), defaultSessionTTL)
 	require.NoError(t, err)
+	srv.lockPath = oplock.Path(filepath.Join(t.TempDir(), "state.db"))
 	return srv, st
 }
 

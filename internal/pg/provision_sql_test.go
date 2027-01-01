@@ -65,6 +65,21 @@ func TestProvisionSQL(t *testing.T) {
 	require.NotContains(t, joined, ReadOnlyRole+" SUPERUSER")
 }
 
+// Every statement runs with search_path pinned to pg_catalog, where nothing can
+// be created: an extension without a schema would make a fresh install fail.
+func TestProvisionSQL_extensionsNameTheirSchema(t *testing.T) {
+	stmts, err := provisionSQL()
+	require.NoError(t, err)
+	found := 0
+	for _, stmt := range stmts {
+		if strings.Contains(stmt, "CREATE EXTENSION") {
+			found++
+			require.Contains(t, stmt, " SCHEMA public")
+		}
+	}
+	require.Positive(t, found)
+}
+
 func TestProvisionSQL_RolesAreValidIdentifiers(t *testing.T) {
 	require.True(t, core.IsValidIdentifier(ReadOnlyRole))
 	require.True(t, core.IsValidIdentifier(AdminRole))

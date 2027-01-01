@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,11 @@ func TestInstallFromScratch(t *testing.T) {
 	// The panel must come up and report ready.
 	env.AwaitReady(90 * time.Second)
 	require.NoError(t, env.Panel.Readyz(), "/readyz must report ok")
+	// systemd would start a panel again that ended right after its start, for example
+	// because the installer still had the state file open. The first start has to work.
+	restarts, err := env.Exec("systemctl", "show", "--property=NRestarts", "--value", "indiepg")
+	require.NoError(t, err)
+	require.Equal(t, "0", strings.TrimSpace(restarts), "the panel's first start must not fail")
 	// The panel's first start enables WAL archiving in the background, which
 	// restarts Postgres once; let that settle before the ground-truth queries.
 	env.AwaitBackupSelfHeal()

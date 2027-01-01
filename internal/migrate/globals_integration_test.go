@@ -57,7 +57,7 @@ func TestGlobalsEscalationIntegration(t *testing.T) {
 	execAll(t, admin, `DROP OWNED BY esc_app`, `DROP ROLE esc_app`)
 
 	o := env.orch(t)
-	_, err = o.prepareGlobals(ctx, Job{Overwrite: true}, path)
+	_, err = o.prepareRoles(ctx, Job{Source: ConnInfo{Host: "src"}, Target: pg15}, path, nil)
 	require.NoError(t, err)
 	require.NoError(t, eng.RestoreGlobals(ctx, pg15, path))
 	require.True(t, notesContain(o.Notes(), `"esc_app": CREATEROLE, membership in "pg_execute_server_program"`), o.Notes())

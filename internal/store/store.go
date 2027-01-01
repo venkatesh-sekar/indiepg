@@ -10,13 +10,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
 	"time"
 
 	// Pure-Go SQLite driver, registered as "sqlite".
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
@@ -26,6 +27,20 @@ import (
 type Store struct {
 	db *sql.DB
 }
+
+// openLockWait bounds how long Open waits for a state file that another process
+// has locked. The process that closes the file last, such as an install that has
+// just started the service, holds it until its writes are on the disk.
+const openLockWait = time.Minute
+
+// isLocked reports whether err is SQLite's SQLITE_BUSY, in any of its variants.
+func isLocked(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqliteBusy
+}
+
+// sqliteBusy is SQLITE_BUSY, see https://www.sqlite.org/rescode.html#busy.
+const sqliteBusy = 5
 
 // Open opens (creating if necessary) the SQLite database at path, applies the
 // connection pragmas and the idempotent schema, and returns a ready Store. Use
@@ -50,7 +65,11 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
+	err = s.migrate()
+	for deadline := time.Now().Add(openLockWait); isLocked(err) && time.Now().Before(deadline); err = s.migrate() {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}

@@ -2,7 +2,7 @@ package migrate
 
 import (
 	"context"
-	"encoding/json"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -104,26 +104,30 @@ func (s *pgxSnapshot) ID() string { return s.id }
 // RowCounts lists and counts the user BASE TABLEs inside the exported snapshot,
 // using the same table set as engine.RowCountsByTable.
 func (s *pgxSnapshot) RowCounts(ctx context.Context) (map[string]int64, error) {
+	for _, stmt := range []string{pinEncodingSQL, pinLocalSQL, rowSecurityOffSQL} {
+		if _, err := s.tx.Exec(ctx, stmt); err != nil {
+			return nil, core.ExecError("preparing the source snapshot for counting failed").Wrap(err)
+		}
+	}
 	var raw string
-	if err := s.tx.QueryRow(ctx, rowCountListSQL).Scan(&raw); err != nil {
+	if err := s.tx.QueryRow(ctx, tableListSQL).Scan(&raw); err != nil {
 		return nil, core.ExecError("listing tables in the source snapshot failed").Wrap(err)
 	}
-	var listed []struct {
-		Schema string `json:"schema"`
-		Name   string `json:"name"`
+	listed, err := parseTableList(raw)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
-		return nil, core.InternalError("malformed table listing from the source snapshot").Wrap(err)
-	}
-	counts := make(map[string]int64, len(listed))
-	for _, t := range listed {
-		var n int64
-		if err := s.tx.QueryRow(ctx, "SELECT count(*) FROM "+core.QuoteQualified(t.Schema, t.Name)).Scan(&n); err != nil {
-			return nil, core.ExecError("counting %s.%s in the source snapshot failed", t.Schema, t.Name).Wrap(err)
+	byTable, err := countTables(listed, func(t listedTable) (int64, error) {
+		tag, err := s.conn.PgConn().CopyTo(ctx, io.Discard, "COPY "+copyTarget(t)+" TO STDOUT "+copyAsStored)
+		if err != nil {
+			return 0, core.ExecError("counting %s.%s in the source snapshot failed", t.Schema, t.Name).Wrap(err)
 		}
-		counts[t.Schema+"."+t.Name] = n
+		return tag.RowsAffected(), nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return counts, nil
+	return flattenRowCounts(byTable), nil
 }
 
 // Close rolls the read-only transaction back and closes the connection on a

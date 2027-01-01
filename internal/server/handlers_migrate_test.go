@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -184,6 +185,45 @@ func TestMigrateClusterRejectsInvalidExcludeName(t *testing.T) {
 	require.Empty(t, recs, "an invalid exclude list must not start a job")
 }
 
+// Every server has a database "postgres", so the source's comes in only under a name given here.
+func TestMigrateClusterPostgresAs(t *testing.T) {
+	var req clusterRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"postgres_as":"From-Postgres"}`), &req))
+	require.Equal(t, "From-Postgres", req.job(migrate.ConnInfo{Host: "10.0.0.5"}).PostgresAs)
+
+	srv, st := newTestServer(t)
+	rec := authedRequest(t, srv, http.MethodPost, "/api/migrate/cluster", login(t, srv, testPassword), map[string]any{
+		"source":      map[string]any{"host": "10.0.0.5"},
+		"postgres_as": "bad\x01name",
+	})
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+	recs, err := st.ListMigrations(context.Background(), 50)
+	require.NoError(t, err)
+	require.Empty(t, recs)
+}
+
+// The roles of this server that an import may use are a choice of the request, per import.
+func TestMigrateClusterUseExistingRoles(t *testing.T) {
+	var req clusterRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"use_existing_roles":["app","My Role"],"overwrite":true,"exclude":["old"]}`), &req))
+	job := req.job(migrate.ConnInfo{Host: "10.0.0.5"})
+	require.Equal(t, []string{"app", "My Role"}, job.ExistingRoles)
+	require.Equal(t, []string{"old"}, job.ExcludeDatabases)
+	require.True(t, job.Overwrite)
+	require.Empty(t, clusterRequest{Overwrite: true}.job(migrate.ConnInfo{}).ExistingRoles, "replacing databases says nothing about roles")
+	require.Empty(t, job.PostgresAs)
+
+	srv, st := newTestServer(t)
+	rec := authedRequest(t, srv, http.MethodPost, "/api/migrate/cluster", login(t, srv, testPassword), map[string]any{
+		"source":             map[string]any{"host": "10.0.0.5"},
+		"use_existing_roles": []string{"app", "bad\x01name"},
+	})
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+	recs, err := st.ListMigrations(context.Background(), 50)
+	require.NoError(t, err)
+	require.Empty(t, recs)
+}
+
 // TestMigrateSingleDBRejectsMissingSourceHost verifies input validation: a direct
 // pull with no source host is a CodeValidation error, not a job.
 func TestMigrateSingleDBRejectsMissingSourceHost(t *testing.T) {
@@ -354,6 +394,11 @@ func TestValidateDirectSource(t *testing.T) {
 		name string
 		in   migrate.ConnInfo
 	}{
+		{"URL as host", with(func(c *migrate.ConnInfo) { c.Host = "postgres://reader:hunter2@db.example.com/app" })},
+		{"user and password before the host", with(func(c *migrate.ConnInfo) { c.Host = "reader:hunter2@db.example.com" })},
+		{"connection string as host", with(func(c *migrate.ConnInfo) { c.Host = "host=db.example.com password=hunter2" })},
+		{"URL as user", with(func(c *migrate.ConnInfo) { c.User = "postgres://reader:hunter2@db.example.com" })},
+		{"URL as database", with(func(c *migrate.ConnInfo) { c.Database = "postgres://reader:hunter2@db.example.com" })},
 		{"non-numeric port", with(func(c *migrate.ConnInfo) { c.Port = "abc" })},
 		{"port with space", with(func(c *migrate.ConnInfo) { c.Port = "54 32" })},
 		{"negative port", with(func(c *migrate.ConnInfo) { c.Port = "-5" })},
@@ -374,8 +419,25 @@ func TestValidateDirectSource(t *testing.T) {
 			var ce *core.Error
 			require.ErrorAs(t, err, &ce)
 			require.Equal(t, core.CodeValidation, ce.Code)
+			require.NotContains(t, ce.Message+ce.Hint, "hunter2", "the message must not repeat a password")
 		})
 	}
+}
+
+// A source that is refused leaves no trace of what was typed as its host.
+func TestRefusedSourceIsNotStored(t *testing.T) {
+	srv, _ := newTestServer(t)
+	token := login(t, srv, testPassword)
+	body := `{"source":{"host":"postgres://reader:hunter2@db.example.com/app","database":"app"},"target_database":"app"}`
+	for _, path := range []string{"/api/migrate/single-db", "/api/migrate/cluster"} {
+		rec := rawRequest(t, srv, http.MethodPost, path, token, body)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", path, rec.Body)
+		require.NotContains(t, rec.Body.String(), "hunter2", path)
+	}
+	entries, err := srv.store.ListAudit(t.Context(), 100, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+	require.NotContains(t, fmt.Sprintf("%+v", entries), "hunter2")
 }
 
 // TestClaimImportTarget_clusterConflictsWithPerDatabase pins finding #1: a

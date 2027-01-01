@@ -88,8 +88,8 @@ Never commit with a red gate, and never leave the tracked tree dirty.
   overrides are optional and clearly labeled with their effect. The trusted
   Postgres / PgBouncer / pgBackRest defaults are in
   [`scripts/ralph/DEFAULTS.md`](scripts/ralph/DEFAULTS.md) (ported from the `sm`
-  CLI at `/primary01/git/server-management/src/sm/`) — match them unless there's
-  a documented reason to deviate.
+  CLI, the panel's predecessor) — match them unless there's a documented reason
+  to deviate.
 - **Secrets never logged**, never weakened: S3 creds, Pushover tokens, and the
   admin hash live in the state DB (`0600`) and must stay out of logs.
 - **Atomic config writes** with preserved ownership; back up a config before

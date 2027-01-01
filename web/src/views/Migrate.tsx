@@ -10,12 +10,13 @@
 // direct jobs by id (GET /migrate/{id}); the session by code. Destructive
 // overwrites require typing the database name (or OVERWRITE for a cluster).
 
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { ApiError, api } from "@/api/client";
 import { bytes, count, dateTime, duration, ago } from "@/lib/format";
 import { usePolling } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 import { Modal } from "@/components/Modal";
+import { TypedConfirmDialog } from "@/components/ConfirmDialog";
 import { toast } from "sonner";
 import {
   Badge,
@@ -41,6 +42,7 @@ import { Spinner as InlineSpinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Field,
+  FieldContent,
   FieldDescription,
   FieldError,
   FieldGroup,
@@ -61,6 +63,7 @@ import {
   type CreateDropoffResult,
   type DropoffSession,
   type DropoffStatus,
+  type ImportLeftover,
   type MigrationMode,
   type MigrationPhase,
   type MigrationRecord,
@@ -107,6 +110,7 @@ export function Migrate() {
         </TabsContent>
       </Tabs>
 
+      <ImportLeftovers />
       <MigrationHistory />
     </div>
   );
@@ -165,6 +169,8 @@ function SourceFields({
   showDatabase?: boolean;
 }) {
   const upd = (patch: Partial<ConnState>) => set({ ...conn, ...patch });
+  // A password belongs to one server and user; it must not be sent to another.
+  const updServer = (patch: Partial<ConnState>) => set({ ...conn, ...patch, password: "" });
   return (
     <FieldSet className="rounded-md border p-4">
       <FieldLegend>Source Postgres</FieldLegend>
@@ -178,7 +184,7 @@ function SourceFields({
               placeholder="db.old-server or 10.0.0.5"
               autoComplete="off"
               spellCheck={false}
-              onChange={(e) => upd({ host: e.target.value })}
+              onChange={(e) => updServer({ host: e.target.value })}
             />
           </Field>
           <Field>
@@ -187,7 +193,7 @@ function SourceFields({
               id="src-port"
               value={conn.port}
               placeholder="5432"
-              onChange={(e) => upd({ port: e.target.value })}
+              onChange={(e) => updServer({ port: e.target.value })}
             />
           </Field>
         </FieldGroup>
@@ -200,7 +206,7 @@ function SourceFields({
               placeholder="postgres"
               autoComplete="off"
               spellCheck={false}
-              onChange={(e) => upd({ user: e.target.value })}
+              onChange={(e) => updServer({ user: e.target.value })}
             />
           </Field>
           <Field>
@@ -229,7 +235,8 @@ function SourceFields({
           </Field>
         ) : null}
         <FieldDescription>
-          The password is used once to run the copy and is never stored or logged.
+          The password is used once to run the copy and is never stored or logged. Changing the
+          host, port or user clears it.
         </FieldDescription>
       </FieldGroup>
     </FieldSet>
@@ -240,10 +247,89 @@ function SourceFields({
 // Mode 1: Direct pull — one database
 // ---------------------------------------------------------------------------
 
+/** The option to restore one import with superuser rights. Every form keeps it
+ *  off until it is ticked and switches it off again once an import has started. */
+function TrustedSourceField({
+  id,
+  checked,
+  onChange,
+}: {
+  id: string;
+  checked: boolean;
+  onChange: (trusted: boolean) => void;
+}) {
+  return (
+    <Field orientation="horizontal">
+      <Checkbox
+        id={id}
+        checked={checked}
+        aria-describedby={`${id}-warning`}
+        onCheckedChange={(c) => onChange(c === true)}
+      />
+      <FieldContent>
+        <FieldLabel htmlFor={id} className="font-normal">
+          Trusted source: restore with full admin rights
+        </FieldLabel>
+        <FieldDescription id={`${id}-warning`}>
+          While this import runs, the code in the dump runs with full admin rights on this database
+          server, as a PostgreSQL superuser: it can read, change or delete every database here, and
+          run commands on the machine as the user postgres. Only tick this for a dump you made
+          yourself or fully trust. The import itself leaves no login these rights: the imported code
+          belongs to ordinary roles, and event triggers arrive switched off. Without this option the
+          import runs with limited rights; a dump that needs more is refused, with the reasons.
+        </FieldDescription>
+      </FieldContent>
+    </Field>
+  );
+}
+
+/** Splits a refused import's error into its message and the listed reasons: the
+ *  server puts every reason on a line of its own that starts with "- ". */
+function splitReasons(error: string): { message: string; reasons: string[] } {
+  const [message = "", ...reasons] = error.split("\n- ");
+  return { message, reasons: reasons.map((r) => r.trim()).filter(Boolean) };
+}
+
+/** A failed import's error. When the server refused the dump, the reasons are
+ *  shown as a list; `guidance` adds what to do about them. After a restart of the panel
+ *  it says how to go on. */
+function ImportError({ error, guidance = false }: { error: string; guidance?: boolean }) {
+  const { message, reasons } = splitReasons(error);
+  if (error.startsWith("interrupted by panel restart")) {
+    return (
+      <>
+        <p>{error}</p>
+        <p className="mt-1.5">
+          You can start it again. If it left an unfinished copy, that is listed under “Left over
+          from stopped imports”.
+        </p>
+      </>
+    );
+  }
+  if (reasons.length === 0) return <>{error}</>;
+  return (
+    <>
+      <p>{message}</p>
+      <ul aria-label="Reasons" className="my-1.5 list-disc pl-5 break-words">
+        {reasons.map((reason, i) => (
+          <li key={i}>{reason}</li>
+        ))}
+      </ul>
+      {guidance ? (
+        <p>
+          Change or remove these on the source and import again. Only if you made this dump yourself
+          or fully trust everyone who could change it: import again with “Trusted source” ticked.
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 export function SingleDBForm() {
   const [conn, setConn] = useState<ConnState>(emptyConn);
   const [target, setTarget] = useState("");
   const [overwrite, setOverwrite] = useState(false);
+  const [trusted, setTrusted] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
@@ -263,10 +349,13 @@ export function SingleDBForm() {
         target_database: effectiveTarget,
         overwrite,
         confirm: overwrite ? confirm.trim() : "",
+        trusted_source: trusted,
       });
       toast.success("Migration started.");
       setConfirmOpen(false);
       setConfirm("");
+      setTrusted(false);
+      setConn((c) => ({ ...c, password: "" }));
       setJobId(res.id);
     } catch (err) {
       setError(asApiError(err));
@@ -281,8 +370,8 @@ export function SingleDBForm() {
     else void start();
   };
 
-  // "Start another" keeps the source connection (so the common case — pulling the
-  // next database off the same host — needs no re-typing) but clears the per-run
+  // "Start another" keeps the source server and user (the common case is the next
+  // database off the same host) but not the password, and clears the per-run
   // fields: the database to copy, the target name, and crucially the destructive
   // overwrite flag, so a leftover "replace" can't carry onto a different target.
   const reset = () => {
@@ -340,6 +429,7 @@ export function SingleDBForm() {
             Replace <code>{effectiveTarget || "the target"}</code> if it already exists (destructive)
           </FieldLabel>
         </Field>
+        <TrustedSourceField id="single-trusted" checked={trusted} onChange={setTrusted} />
         <Button type="submit" className="self-start" disabled={!ready || busy}>
           {busy ? (
             <>
@@ -420,10 +510,23 @@ export function SingleDBForm() {
 // Mode 2: Direct pull — whole cluster
 // ---------------------------------------------------------------------------
 
+/** Comma-separated names. A name with a comma goes in double quotes, as in SQL. */
+function splitNames(list: string): string[] | undefined {
+  const parts = list.match(/(?:"(?:[^"]|"")*"|[^,])+/g) ?? [];
+  const out = parts
+    .map((s) => s.trim())
+    .map((s) => (/^".*"$/.test(s) ? s.slice(1, -1).replaceAll('""', '"') : s))
+    .filter(Boolean);
+  return out.length ? out : undefined;
+}
+
 export function ClusterForm() {
   const [conn, setConn] = useState<ConnState>(emptyConn);
   const [exclude, setExclude] = useState("");
+  const [postgresAs, setPostgresAs] = useState("");
+  const [useRoles, setUseRoles] = useState("");
   const [overwrite, setOverwrite] = useState(false);
+  const [trusted, setTrusted] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
@@ -436,19 +539,20 @@ export function ClusterForm() {
     setBusy(true);
     setError(null);
     try {
-      const excludeList = exclude
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
       const res = await api.migrateCluster({
         source: toSourceConn(conn, false),
         overwrite,
-        exclude: excludeList.length ? excludeList : undefined,
+        exclude: splitNames(exclude),
+        postgres_as: postgresAs.trim() || undefined,
+        use_existing_roles: splitNames(useRoles),
         confirm: overwrite ? confirm.trim() : "",
+        trusted_source: trusted,
       });
       toast.success("Cluster migration started.");
       setConfirmOpen(false);
       setConfirm("");
+      setTrusted(false);
+      setConn((c) => ({ ...c, password: "" }));
       setJobId(res.id);
     } catch (err) {
       setError(asApiError(err));
@@ -463,11 +567,13 @@ export function ClusterForm() {
     else void start();
   };
 
-  // "Start another" keeps the source connection (see SingleDBForm) but clears the
-  // per-run fields — exclude list and, crucially, the destructive overwrite flag,
-  // so a leftover "replace" can't carry into the next run.
+  // "Start another" keeps the source server and user (see SingleDBForm) but clears the
+  // per-run fields — exclude list, the name for "postgres", the roles to use and, crucially, the destructive
+  // overwrite flag, so a leftover choice can't carry into the next run.
   const reset = () => {
     setExclude("");
+    setPostgresAs("");
+    setUseRoles("");
     setOverwrite(false);
     setConfirm("");
     setError(null);
@@ -488,13 +594,14 @@ export function ClusterForm() {
       <CardContent>
       <p className="text-muted-foreground">
         Brings over <strong>every database</strong> plus the shared <strong>roles and grants</strong>{" "}
-        (globals) from the source. Use this when you&apos;re replacing a whole server.
+        (globals) from the source, except templates and the source&apos;s own <code>postgres</code>{" "}
+        database, which needs another name here. Use this when you&apos;re replacing a whole server.
       </p>
       <Callout tone="warn">
         This is a big operation. With overwrite on, it replaces every matching database on this
-        server. Make sure this is the right target. A source role that already exists here stops the
-        migration unless overwrite is on, because copying it resets that role&apos;s password. This
-        server&apos;s <code>postgres</code> and panel roles are never changed.
+        server. Make sure this is the right target. Roles that are already here are never changed.
+        If the source has a role with the same name, the migration stops before it writes anything
+        and tells you what differs, so you can decide.
       </Callout>
       <Callout tone="info" title="What the migrated roles and data look like here">
         Tables, schemas and databases keep the owners they had on the source, so your app roles can
@@ -504,8 +611,8 @@ export function ClusterForm() {
         server setting — on this server they are ordinary roles that stay inside their own
         databases. The result lists exactly what was removed from each role. If the source user
         can&apos;t read role passwords (normal on managed Postgres), the roles arrive without a
-        password and you set new ones in Roles &amp; Databases. An empty database that already exists
-        here is filled in place.
+        password and you set new ones in Roles &amp; Databases. A database that already
+        exists here stops the migration too, unless you choose to replace it.
       </Callout>
       <SourceIdleNote />
       <form className="mt-3 max-w-xl" onSubmit={submit}>
@@ -520,9 +627,49 @@ export function ClusterForm() {
             placeholder="analytics, scratch"
             autoComplete="off"
             spellCheck={false}
+            aria-describedby="cluster-exclude-hint"
             onChange={(e) => setExclude(e.target.value)}
           />
-          <FieldDescription>Comma-separated names to skip.</FieldDescription>
+          <FieldDescription id="cluster-exclude-hint">
+            Comma-separated names to skip. Put a name that contains a comma in double quotes.
+          </FieldDescription>
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="cluster-postgres-as">
+            Import the database <code>postgres</code> as (optional)
+          </FieldLabel>
+          <Input
+            id="cluster-postgres-as"
+            value={postgresAs}
+            placeholder="from_postgres"
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="cluster-postgres-as-hint"
+            onChange={(e) => setPostgresAs(e.target.value)}
+          />
+          <FieldDescription id="cluster-postgres-as-hint">
+            Every server has a database called <code>postgres</code>, so the source&apos;s own one
+            is imported only under another name. If it holds anything and you leave this empty, the
+            migration stops before it writes anything and lists what is in there. To leave it
+            behind, exclude <code>postgres</code> above.
+          </FieldDescription>
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="cluster-roles">Existing roles to use as they are (optional)</FieldLabel>
+          <Input
+            id="cluster-roles"
+            value={useRoles}
+            placeholder="app, reporting"
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="cluster-roles-hint"
+            onChange={(e) => setUseRoles(e.target.value)}
+          />
+          <FieldDescription id="cluster-roles-hint">
+            Comma-separated roles of this server that are the same app or person as on the source.
+            They keep their password and rights here, and also get what the source&apos;s role of
+            that name owns and may use in the imported databases.
+          </FieldDescription>
         </Field>
         <Field orientation="horizontal">
           <Checkbox
@@ -531,9 +678,10 @@ export function ClusterForm() {
             onCheckedChange={(c) => setOverwrite(c === true)}
           />
           <FieldLabel htmlFor="cluster-overwrite" className="font-normal">
-            Replace databases and reset roles that already exist here (destructive)
+            Replace databases that already exist here (destructive)
           </FieldLabel>
         </Field>
+        <TrustedSourceField id="cluster-trusted" checked={trusted} onChange={setTrusted} />
         <Button type="submit" className="self-start" disabled={!ready || busy}>
           {busy ? (
             <>
@@ -581,8 +729,7 @@ export function ClusterForm() {
         <Callout tone="danger" title="This replaces databases on this server">
           Every matching database on this server will be replaced by the source&apos;s copy. Each
           original is kept under a temporary name until its copy is verified, then dropped for good.
-          Every role that exists on both servers gets the source&apos;s passwords, attributes, and
-          memberships, so apps on this server that log in as those roles may stop working.
+          Roles are not replaced: the ones that are already here keep their password and rights.
         </Callout>
         <Field className="mt-4" data-invalid={confirm.length > 0 && !overwriteMatches}>
           <FieldLabel htmlFor="cluster-confirm">
@@ -632,6 +779,7 @@ export function DirectJobProgress({
   id,
   onReset,
   onRetry,
+  retryOptions,
 }: {
   id: number;
   onReset: () => void;
@@ -639,6 +787,8 @@ export function DirectJobProgress({
   // alongside "Start another". Drop-off uses this to re-run the import from the
   // dump it keeps in S3 on failure, without re-pushing from the source.
   onRetry?: () => void;
+  // Choices for that retry, shown below the error.
+  retryOptions?: ReactNode;
 }) {
   const { data: job, error } = usePolling<MigrationRecord>(
     (signal) => api.getMigration(id, signal),
@@ -679,7 +829,7 @@ export function DirectJobProgress({
       ) : job.status === "failed" ? (
         <>
           <Callout tone="danger" title="Migration failed">
-            {job.error || "The migration could not complete."}
+            <ImportError error={job.error || "The migration could not complete."} guidance />
             <div className="text-muted-foreground">
               {job.overwrite ? (
                 <>
@@ -696,6 +846,7 @@ export function DirectJobProgress({
             </div>
           </Callout>
           <MigrationNotes notes={job.notes} />
+          {onRetry && retryOptions ? <div className="mt-4 max-w-xl">{retryOptions}</div> : null}
         </>
       ) : job.status === "completed" ? (
         <CompletedView job={job} verification={verification} />
@@ -746,8 +897,8 @@ function CompletedView({
 
 // MigrationNotes lists what a migration did that the operator should know —
 // who owns the data, what was removed from migrated roles — whether the job
-// completed or failed part-way (a failed cluster run may already have changed
-// roles and databases).
+// completed or failed part-way (a failed cluster run may already have added roles
+// and databases).
 function MigrationNotes({ notes }: { notes?: string[] }) {
   if (!notes || notes.length === 0) return null;
   return (
@@ -844,6 +995,7 @@ const STATUS_LABELS: Record<MigrationStatus, string> = {
 
 function SessionReceive() {
   const [database, setDatabase] = useState("");
+  const [trusted, setTrusted] = useState(false);
   const [code, setCode] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
@@ -853,7 +1005,11 @@ function SessionReceive() {
     setCreating(true);
     setError(null);
     try {
-      const session = await api.createSession({ database: database.trim() });
+      const session = await api.createSession({
+        database: database.trim(),
+        trusted_source: trusted,
+      });
+      setTrusted(false);
       setCode(session.code);
     } catch (err) {
       setError(asApiError(err));
@@ -894,6 +1050,7 @@ function SessionReceive() {
         <FieldDescription>The name this database will have on this server.</FieldDescription>
       </Field>
       <OwnershipNote target={database.trim()} />
+      <TrustedSourceField id="receive-trusted" checked={trusted} onChange={setTrusted} />
       <Button type="submit" className="self-start" disabled={creating || !database.trim()}>
         {creating ? (
           <>
@@ -1035,7 +1192,7 @@ export function SessionProgress({ code, onReset }: { code: string; onReset: () =
 
           {status === "failed" ? (
             <Callout tone="danger" title="Migration failed">
-              {session.error || "The migration could not complete."}
+              <ImportError error={session.error || "The migration could not complete."} guidance />
             </Callout>
           ) : status === "expired" ? (
             <Callout tone="warn" title="Session expired">
@@ -1100,6 +1257,7 @@ function SessionSend() {
         database: conn.database.trim(),
       });
       toast.success("Export started.");
+      setConn((c) => ({ ...c, password: "" }));
       setJobId(res.id);
     } catch (err) {
       setError(asApiError(err));
@@ -1109,7 +1267,7 @@ function SessionSend() {
   };
 
   // "Start another" clears the one-time session code (so a stale code can't be
-  // re-submitted) but keeps the source connection for sending the next database
+  // re-submitted) but keeps the source server and user for sending the next database
   // off the same host.
   const reset = () => {
     setCode("");
@@ -1511,6 +1669,7 @@ export function DropoffProgress({
     2500,
   );
   const [startedId, setStartedId] = useState<number | null>(null);
+  const [trusted, setTrusted] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelBusy, setCancelBusy] = useState(false);
@@ -1531,8 +1690,12 @@ export function DropoffProgress({
   // import sends an empty confirm.
   const doStart = async (confirmValue: string) => {
     setStarting(true);
+    // The option holds for one request. If its answer is lost, the next one starts
+    // without it.
+    const trustedNow = trusted;
+    setTrusted(false);
     try {
-      const res = await api.startDropoff(code, confirmValue);
+      const res = await api.startDropoff(code, confirmValue, trustedNow);
       toast.success("Import started.");
       setStartConfirmOpen(false);
       setStartConfirm("");
@@ -1640,6 +1803,9 @@ export function DropoffProgress({
           id={migrationId}
           onReset={onReset}
           onRetry={status === "expired" ? undefined : retryImport}
+          retryOptions={
+            <TrustedSourceField id="drop-retry-trusted" checked={trusted} onChange={setTrusted} />
+          }
         />
         {startConfirmModal}
       </>
@@ -1708,7 +1874,7 @@ export function DropoffProgress({
         </Callout>
       ) : status === "failed" ? (
         <Callout tone="danger" title="Drop-off failed">
-          {drop?.error || "The drop-off could not complete."}
+          <ImportError error={drop?.error || "The drop-off could not complete."} guidance />
         </Callout>
       ) : commands ? (
         <>
@@ -1737,6 +1903,12 @@ export function DropoffProgress({
             : "Waiting for the source to finish uploading. The one-time push command isn’t shown again for security — if you still need to run it on the source, cancel this and create a new link."}
         </Callout>
       )}
+
+      {status === "uploaded" ? (
+        <div className="mt-4 max-w-xl">
+          <TrustedSourceField id="drop-trusted" checked={trusted} onChange={setTrusted} />
+        </div>
+      ) : null}
 
       {!terminal ? (
         <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -2168,6 +2340,139 @@ function useCountdown(iso: string): number {
 }
 
 // ---------------------------------------------------------------------------
+// What stopped imports left
+// ---------------------------------------------------------------------------
+
+/** Lists the databases a stopped import left, says what each one is, and removes
+ *  it once its name is typed. Shows nothing while there is nothing to decide. */
+export function ImportLeftovers() {
+  const { data, error, reload } = usePolling<ImportLeftover[]>(
+    (signal) => api.listImportLeftovers(signal),
+    10000,
+  );
+  const [removing, setRemoving] = useState<ImportLeftover | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<ApiError | null>(null);
+
+  async function remove(typed: string) {
+    if (!removing) return;
+    setBusy(true);
+    setFailed(null);
+    try {
+      await api.removeImportLeftover(removing.oid, typed);
+      toast.success(`Database ${removing.database} was deleted.`);
+      setRemoving(null);
+      reload();
+    } catch (err) {
+      setFailed(asApiError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!data) return error ? <ErrorNotice error={error} /> : null;
+  if (data.length === 0) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Left over from stopped imports</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {error ? <StaleBanner error={error} /> : null}
+        <ul className="flex flex-col gap-4">
+          {data.map((l) => (
+            <li key={l.oid} className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 max-w-2xl text-sm">
+                <p className="font-medium break-all">{l.database}</p>
+                <LeftoverText left={l} />
+              </div>
+              <Button
+                variant="destructive"
+                size="sm"
+                aria-label={`Delete ${l.database}`}
+                onClick={() => {
+                  setFailed(null);
+                  setRemoving(l);
+                }}
+              >
+                Delete
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+      <TypedConfirmDialog
+        open={removing !== null}
+        title={
+          removing?.kind === "original"
+            ? "Delete the previous database"
+            : removing?.kind === "check"
+              ? "Delete the trial copy"
+              : removing?.kind === "empty"
+                ? "Delete the empty database"
+                : "Delete the unfinished copy"
+        }
+        objectName={removing?.database ?? ""}
+        objectKind="database"
+        consequence={
+          removing?.kind === "original"
+            ? `This is what ${removing.target} held before the import. It can't be undone.`
+            : removing?.kind === "empty"
+              ? "There is nothing in this database, and nothing uses it."
+              : "Only this copy is deleted. The source and all other databases stay as they are."
+        }
+        confirmLabel="Delete database"
+        busy={busy}
+        onConfirm={(typed) => void remove(typed)}
+        onCancel={() => setRemoving(null)}
+      >
+        {failed ? <ErrorNotice error={failed} /> : null}
+      </TypedConfirmDialog>
+    </Card>
+  );
+}
+
+function LeftoverText({ left }: { left: ImportLeftover }) {
+  if (left.kind === "original") {
+    return (
+      <p className="text-muted-foreground">
+        This is what {left.target} held before import #{left.migration_id} replaced it. Check{" "}
+        {left.target} first, then delete this when you no longer need it. The notes of import #
+        {left.migration_id} below say why it is still here.
+      </p>
+    );
+  }
+  if (left.kind === "check") {
+    return (
+      <p className="text-muted-foreground">
+        Import #{left.migration_id} made this to try out the tables before it wrote anything, and
+        did not get to remove it. It has no rows in it, no app can connect to it, and nothing needs
+        it. The panel removes it by itself, or delete it now. How the import went is listed below.
+      </p>
+    );
+  }
+  if (left.kind === "empty") {
+    return (
+      <p className="text-muted-foreground">
+        This was {left.target} before import #{left.migration_id} replaced it. There is nothing in
+        it, and nothing uses it. The panel removes it by itself, but could not do so yet. You can
+        also delete it now.
+      </p>
+    );
+  }
+  return (
+    <p className="text-muted-foreground">
+      An unfinished copy{left.database === left.target ? "" : ` of ${left.target}`}: import #
+      {left.migration_id} stopped before the copy was checked, so data may be missing. No app can
+      connect to it. Start the same import again and it is made anew, or delete it.
+      {left.original
+        ? ` The original is safe as ${left.original}, and the panel puts it back by itself.`
+        : null}
+    </p>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // History
 // ---------------------------------------------------------------------------
 
@@ -2194,6 +2499,7 @@ export function MigrationHistory() {
         <Table>
           <TableHeader>
             <TableRow>
+              <TableHead>#</TableHead>
               <TableHead>When</TableHead>
               <TableHead>Mode</TableHead>
               <TableHead>Source / target</TableHead>
@@ -2203,6 +2509,7 @@ export function MigrationHistory() {
           <TableBody>
             {data.map((m) => (
               <TableRow key={m.id}>
+                <TableCell className="text-muted-foreground">{m.id}</TableCell>
                 <TableCell title={dateTime(m.created_at)}>{ago(m.created_at)}</TableCell>
                 <TableCell>{MODE_LABELS[m.mode] ?? m.mode}</TableCell>
                 <TableCell className="text-sm text-muted-foreground">
@@ -2211,7 +2518,16 @@ export function MigrationHistory() {
                 <TableCell>
                   <StatusBadge status={m.status} phase={m.phase} />
                   {m.status === "failed" && m.error ? (
-                    <div className="text-sm text-muted-foreground">{m.error}</div>
+                    <div className="max-w-xl text-sm whitespace-normal text-muted-foreground">
+                      <ImportError error={m.error} />
+                      {m.notes && m.notes.length > 0 ? (
+                        <ul aria-label="Notes" className="mt-1.5 list-disc pl-5 break-words">
+                          {m.notes.map((n) => (
+                            <li key={n}>{n}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
                   ) : null}
                 </TableCell>
               </TableRow>

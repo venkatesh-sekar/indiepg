@@ -26,7 +26,8 @@ func (s *Server) handleGetNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateNetwork(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, packageTimeout)
+	defer cancel()
 	var req networkUpdateRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
 		writeError(w, err)
@@ -48,6 +49,12 @@ func (s *Server) handleUpdateNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, core.ValidationError("unknown database network mode %q", req.Mode))
 		return
 	}
+	unlock, err := s.lockPostgresSettings(ctx) // it may restart Postgres
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer unlock()
 	result, err := s.pg.ConfigureNetwork(ctx, req.Mode)
 	if err != nil {
 		s.audit(ctx, "configure_database_network", req.Mode, "failure", "database network change failed", core.CodeOf(err))

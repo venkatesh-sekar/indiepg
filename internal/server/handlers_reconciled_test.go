@@ -277,6 +277,17 @@ func TestDropDatabaseConfirmationEmitsExpected(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ae))
 	require.Equal(t, core.CodeSafety, ae.Code)
 	require.Equal(t, "orders", ae.Expected, "the confirm value must be surfaced as `expected`")
+
+	// The page also says which database it showed.
+	rec = authedRequest(t, srv, http.MethodDelete, "/api/databases/orders", token,
+		map[string]any{"confirm": "wrong", "oid": 16384})
+	require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
+
+	// A page of an older version does not.
+	rec = authedRequest(t, srv, http.MethodDelete, "/api/databases/orders", token,
+		map[string]any{"confirm": "orders"})
+	require.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+	require.Contains(t, rec.Body.String(), "reload the page")
 }
 
 // TestQueryRejectsWrites verifies the guard blocks a non-read statement before

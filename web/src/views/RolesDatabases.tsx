@@ -8,6 +8,7 @@ import { bytes } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
 import { Modal } from "@/components/Modal";
 import { ConfirmDialog, TypedConfirmDialog } from "@/components/ConfirmDialog";
+import { DeleteDatabaseDialog } from "@/components/DeleteDatabaseDialog";
 import { toast } from "sonner";
 import {
   Badge,
@@ -82,6 +83,8 @@ export function RolesDatabases() {
   const [rotateBusy, setRotateBusy] = useState(false);
   const [accessTarget, setAccessTarget] = useState<RoleInfo | null>(null);
 
+  const unfinished = [...new Set((roles.data ?? []).flatMap((role) => role.unfinished_deletion || []))];
+
   const reloadAll = () => {
     roles.reload();
     dbs.reload();
@@ -101,13 +104,8 @@ export function RolesDatabases() {
     if (!dropTarget) return;
     setDropBusy(true);
     try {
-      if (dropTarget.kind === "role") {
-        await api.dropRole(dropTarget.name, { confirm: typed });
-        toast.success(`Removed user ${dropTarget.name}.`);
-      } else {
-        await api.dropDatabase(dropTarget.name, { confirm: typed });
-        toast.success(`Removed database ${dropTarget.name}.`);
-      }
+      await api.dropRole(dropTarget.name, { confirm: typed });
+      toast.success(`Removed user ${dropTarget.name}.`);
       setDropTarget(null);
       reloadAll();
     } catch (err) {
@@ -165,6 +163,14 @@ export function RolesDatabases() {
           </CardAction>
         </CardHeader>
         <CardContent>
+        {unfinished.map((name) => (
+          <Callout key={name} tone="warn" title={`The deletion of ${name} was interrupted`}>
+            <p>The database is gone, but not yet the logins that were to go with it.</p>
+            <Button variant="outline" size="sm" disabled={dropBusy} onClick={() => setDropTarget({ kind: "database", name })}>
+              Finish deleting {name}
+            </Button>
+          </Callout>
+        ))}
         {dbs.loading ? (
           <Spinner />
         ) : dbs.error ? (
@@ -353,19 +359,28 @@ export function RolesDatabases() {
 
       {/* Drop confirmation */}
       <TypedConfirmDialog
-        open={dropTarget !== null}
-        title={dropTarget?.kind === "database" ? "Delete database" : "Delete user"}
-        objectName={dropTarget?.name ?? ""}
-        objectKind={dropTarget?.kind === "database" ? "database" : "user"}
-        consequence={
-          dropTarget?.kind === "database"
-            ? "Every table and row in this database will be permanently deleted."
-            : "Any application using this user will immediately lose access."
-        }
+        open={dropTarget?.kind === "role"}
+        title="Delete user"
+        objectName={dropTarget?.kind === "role" ? dropTarget.name : ""}
+        objectKind="user"
+        consequence="Any application using this user will immediately lose access."
         busy={dropBusy}
         onConfirm={doDrop}
         onCancel={() => setDropTarget(null)}
       />
+      {dropTarget?.kind === "database" ? (
+        <DeleteDatabaseDialog
+          name={dropTarget.name}
+          onChanged={reloadAll}
+          onDeleted={(result) => {
+            toast.success(`Removed database ${dropTarget.name}.`);
+            if (result) showWarning(result);
+            setDropTarget(null);
+            reloadAll();
+          }}
+          onCancel={() => setDropTarget(null)}
+        />
+      ) : null}
 
       {/* Rotate confirmation — rotating is not data loss (so no typed gate), but it
           breaks live connections, so it gets the same "are you sure?" the page
@@ -649,7 +664,7 @@ function ConfigureAccessModal({
         creator: level === "owner" ? "" : creator,
       };
       if (action === "grant") {
-        warnIfPanelReadMissing(await api.grant(req));
+        showWarning(await api.grant(req));
       } else {
         await api.revoke(req);
       }
@@ -823,9 +838,10 @@ function ConfigureAccessModal({
 /**
  * The panel grants itself read access to every database it creates. If that
  * grant fails the database still exists, so the create succeeds and the server
- * returns a warning naming the repair; surface it rather than dropping it.
+ * returns a warning naming the repair; surface it rather than dropping it. A
+ * deletion uses the same field for what it left on the server.
  */
-function warnIfPanelReadMissing(res: Result) {
+function showWarning(res: Result) {
   const warning = res.data?.warning;
   if (typeof warning === "string" && warning) toast.warning(warning);
 }
@@ -899,7 +915,7 @@ function CreateReadonlyModal({
   const creators = useMemo(() => roles.filter((role) => !role.is_superuser), [roles]);
   const [username, setUsername] = useState("");
   const [database, setDatabase] = useState(databases[0]?.name ?? "");
-  const [schema, setSchema] = useState("public");
+  const [schema, setSchema] = useState("");
   const [creator, setCreator] = useState(
     creators.some((role) => role.name === databases[0]?.owner)
       ? databases[0]?.owner ?? ""
@@ -930,8 +946,8 @@ function CreateReadonlyModal({
       const creds = await api.createReadonlyUser({
         username: username.trim(),
         database,
-        schema: schema === "" ? "public" : schema,
-        creator,
+        schema,
+        creator: schema === "" ? "" : creator,
       });
       onCreated(creds);
     } catch (err) {
@@ -951,13 +967,14 @@ function CreateReadonlyModal({
           onClose={onClose}
           busy={busy}
           submitLabel="Create read-only user"
-          disabled={!username.trim() || !database || !creator}
+          disabled={!username.trim() || !database || (schema !== "" && !creator)}
         />
       }
     >
       <p className="text-muted-foreground">
-        This creates a user that can <strong>read but never change</strong> your data. We also set
-        it up to automatically read <em>future</em> tables made by the creator role you select.
+        This creates a user that can <strong>read but not change</strong> your tables, including
+        tables made later. It can still run your database&apos;s functions; the result names any
+        function that runs with its owner&apos;s rights and so could write.
       </p>
       <form id="create-form" onSubmit={submit} className="mt-4">
         <FieldGroup className="gap-5">
@@ -1001,8 +1018,15 @@ function CreateReadonlyModal({
               <FieldDescription id="ro-database-hint">No databases — create one first.</FieldDescription>
             ) : null}
           </Field>
-          <CatalogNameField id="ro-schema" label="Schema" value={schema} onChange={setSchema} placeholder="public" />
-          <Field>
+          <CatalogNameField
+            id="ro-schema"
+            label="Schema"
+            value={schema}
+            onChange={setSchema}
+            placeholder="All schemas"
+            description="Leave this empty to let the user read the whole database, or enter the exact name of one schema."
+          />
+          {schema === "" ? null : <Field>
             <FieldLabel htmlFor="ro-creator">Future object creator</FieldLabel>
             <Select value={creator} onValueChange={setCreator} disabled={creators.length === 0 || busy}>
               <SelectTrigger id="ro-creator" className="w-full" aria-describedby="ro-creator-hint">
@@ -1019,7 +1043,7 @@ function CreateReadonlyModal({
             <FieldDescription id="ro-creator-hint">
               Future-table access follows this creator&apos;s PostgreSQL default privileges.
             </FieldDescription>
-          </Field>
+          </Field>}
         </FieldGroup>
       </form>
     </Modal>
@@ -1048,7 +1072,7 @@ function CreateDatabaseModal({
     try {
       const res = await api.createDatabase({ name: name.trim(), owner });
       toast.success(`Created database ${name.trim()}.`);
-      warnIfPanelReadMissing(res);
+      showWarning(res);
       onCreated();
     } catch (err) {
       capture(err);
@@ -1126,7 +1150,7 @@ function CreateSchemaModal({
     clear();
     try {
       const res = await api.createSchema(database, { name: name.trim(), owner });
-      warnIfPanelReadMissing(res);
+      showWarning(res);
       onCreated();
     } catch (err) {
       capture(err);
@@ -1198,7 +1222,7 @@ function NewAppModal({
     clear();
     try {
       const creds = await api.createNewApp({ database: database.trim() });
-      warnIfPanelReadMissing(creds.result);
+      showWarning(creds.result);
       onCreated(creds);
     } catch (err) {
       capture(err);
@@ -1318,12 +1342,14 @@ function CatalogNameField({
   value,
   onChange,
   placeholder,
+  description = "Enter the exact name of an existing schema; quoted names with spaces or punctuation are supported.",
 }: {
   id: string;
   label: string;
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
+  description?: string;
 }) {
   return (
     <Field>
@@ -1338,7 +1364,7 @@ function CatalogNameField({
         onChange={(event) => onChange(event.target.value)}
       />
       <FieldDescription>
-        Enter the exact name of an existing schema; quoted names with spaces or punctuation are supported.
+        {description}
       </FieldDescription>
     </Field>
   );

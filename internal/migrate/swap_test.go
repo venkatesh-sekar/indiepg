@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -70,7 +71,10 @@ func (f *fakeEngine) dbState() *fakeEngine {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := &fakeEngine{exists: f.exists, nextOID: f.nextOID,
-		existing: map[string]bool{}, oids: map[string]uint32{}, invalid: map[string]bool{}}
+		existing: map[string]bool{}, oids: map[string]uint32{}, invalid: map[string]bool{}, closed: map[string]bool{}}
+	for k, v := range f.closed {
+		c.closed[k] = v
+	}
 	for k, v := range f.existing {
 		c.existing[k] = v
 	}
@@ -115,6 +119,9 @@ func crashOnCall(t *testing.T, op, name string) (crash, uint32) {
 	eng, rec, o, job, origOID := overwriteFixture(t)
 	var got *crash
 	eng.onCall = func(o, n string) {
+		if importDBRE.MatchString(n) {
+			n = "appdb" // the copy, before it has its name
+		}
 		if got == nil && o == op && n == name {
 			r, ok := rec.record("appdb")
 			require.True(t, ok, "the swap is journaled before %s %s", op, name)
@@ -174,6 +181,98 @@ func TestSwapJournal_failedRollbackKeepsTheEntry(t *testing.T) {
 	require.NotContains(t, rec.events, "ended:appdb")
 }
 
+// A rename that failed after it closed the original: the entry is only forgotten
+// once the original accepts connections again, as it did before.
+func TestSwapJournal_failedMoveLeavesTheOriginalOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		closed, cannot   bool
+		allowed          []string
+		closedAfter, end bool
+	}{
+		{name: "opened again", allowed: []string{"appdb"}, end: true},
+		{name: "cannot be opened now", cannot: true, allowed: []string{"appdb"}, closedAfter: true},
+		{name: "was closed before", closed: true, closedAfter: true, end: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, rec, o, job, origOID := overwriteFixture(t)
+			if tc.closed {
+				eng.close("appdb")
+			}
+			if tc.cannot {
+				eng.allowErr = errors.New("connection refused")
+			}
+			eng.onCall = func(op, name string) {
+				if op == "rename" {
+					eng.close(name)
+					eng.renameErr = errors.New("connection lost")
+				}
+			}
+			err := o.Direct(context.Background(), job, rec)
+			require.Error(t, err)
+			require.Equal(t, tc.allowed, eng.allowed)
+			require.Equal(t, tc.closedAfter, eng.closed["appdb"])
+			r, kept := rec.record("appdb")
+			require.Equal(t, tc.end, !kept)
+			if tc.end {
+				require.Contains(t, err.Error(), "nothing was changed")
+				return
+			}
+			require.NotContains(t, err.Error(), "nothing was changed")
+			require.Contains(t, err.Error(), "ALLOW_CONNECTIONS true")
+			require.Equal(t, origOID, r.OriginalOID)
+
+			// The next start opens it.
+			eng.allowErr = nil
+			require.True(t, RecoverSwap(context.Background(), eng, tgtConn(), r).Done)
+			require.False(t, eng.closed["appdb"])
+		})
+	}
+}
+
+// The rename went through but its answer was lost: the original is safe under
+// the other name, and the job must not claim that nothing was changed.
+func TestSwapJournal_lostAnswerOfTheMove(t *testing.T) {
+	eng, rec, o, job, _ := overwriteFixture(t)
+	eng.onCall = func(op, name string) {
+		if op == "rename" && name == "appdb" {
+			eng.onCall = nil
+			require.NoError(t, eng.RenameDatabase(context.Background(), tgtConn(), name, ReplacedName(name)))
+			eng.renameErr = errors.New("connection lost")
+		}
+	}
+	err := o.Direct(context.Background(), job, rec)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "nothing was changed")
+	require.Contains(t, err.Error(), ReplacedName("appdb"))
+	_, kept := rec.record("appdb")
+	require.True(t, kept, "the next start puts it back")
+}
+
+// An original that stayed closed when it was moved aside is open again after the
+// rollback, or the entry is kept so that the next start opens it.
+func TestSwapJournal_rollbackOpensTheOriginal(t *testing.T) {
+	for _, cannot := range []bool{false, true} {
+		eng, rec, o, job, _ := overwriteFixture(t)
+		eng.restoreErr = core.ExecError("pg_restore error: boom")
+		eng.onCall = func(op, name string) {
+			if op == "rename" && name == "appdb" {
+				eng.close(name)
+			}
+		}
+		if cannot {
+			eng.allowErr = errors.New("connection refused")
+		}
+		err := o.Direct(context.Background(), job, rec)
+		require.Error(t, err)
+		require.Equal(t, []string{"appdb"}, eng.allowed)
+		require.Equal(t, cannot, eng.closed["appdb"])
+		_, kept := rec.record("appdb")
+		require.Equal(t, cannot, kept)
+		require.Equal(t, cannot, strings.Contains(err.Error(), "ALLOW_CONNECTIONS true"), err.Error())
+	}
+}
+
 func TestSwapJournal_unrecordableSwapChangesNothing(t *testing.T) {
 	eng, rec, o, job, _ := overwriteFixture(t)
 	rec.beginErr = errors.New("disk full")
@@ -190,7 +289,8 @@ func TestSwapJournal_unrecordableCreateRollsBack(t *testing.T) {
 	err := o.Direct(context.Background(), job, rec)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "put back unchanged")
-	require.Equal(t, []string{"appdb"}, eng.dropped)
+	require.Len(t, eng.dropped, 1)
+	require.Regexp(t, importDBRE, eng.dropped[0], "the copy never had the name of the original")
 	require.Equal(t, origOID, eng.oidOf("appdb"))
 	require.Empty(t, eng.restores, "nothing is restored into an unrecorded copy")
 	require.Equal(t, []string{"begun:appdb", "created:appdb", "ended:appdb"}, rec.events)
@@ -201,15 +301,6 @@ func TestSwapJournal_clusterRecordsEachCreatedDatabase(t *testing.T) {
 		databases: []DatabaseSize{{Name: "appdb"}, {Name: "analytics"}},
 		dumpInfo:  DumpInfo{SizeBytes: 1},
 		existing:  map[string]bool{"appdb": true, "analytics": true},
-	}
-	i := 0
-	eng.restoreHook = func(_ string, opts RestoreOpts) error {
-		require.True(t, opts.Create)
-		eng.mu.Lock()
-		eng.setExisting(eng.databases[i].Name, true) // pg_restore --create made it
-		eng.mu.Unlock()
-		i++
-		return nil
 	}
 	rec := &journalRecorder{}
 	o := newOrch(t, eng, nil, nil)
@@ -353,9 +444,32 @@ func TestRecoverSwap_ambiguousTargetIsLeftAlone(t *testing.T) {
 	require.Equal(t, origOID, c.eng.oidOf(ReplacedName("appdb")))
 }
 
-// A cluster copy is only on record once pg_restore --create finished, so a
-// crash mid-restore is ambiguous and both databases are kept.
-func TestRecoverSwap_clusterCrashMidRestoreIsAmbiguous(t *testing.T) {
+// A restore that reports the database it made is recovered after a crash: what
+// it left is replaced by the original.
+func TestRecoverSwap_clusterCrashAfterCreationRestoresTheOriginal(t *testing.T) {
+	eng := &fakeEngine{databases: []DatabaseSize{{Name: "appdb"}}, dumpInfo: DumpInfo{SizeBytes: 1},
+		existing: map[string]bool{"appdb": true}}
+	rec := &journalRecorder{}
+	var c crash
+	eng.restoreHook = func(_ string, opts RestoreOpts) error {
+		require.NoError(t, eng.createFrom(opts))
+		r, _ := rec.record("appdb")
+		c = crash{eng: eng.dbState(), rec: r}
+		return errors.New("killed")
+	}
+	o := newOrch(t, eng, nil, nil)
+	_ = o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: true}, rec)
+
+	require.NotZero(t, c.rec.CreatedOID)
+	out := RecoverSwap(context.Background(), c.eng, tgtConn(), c.rec)
+	require.True(t, out.Done)
+	require.True(t, out.Restored)
+	require.Equal(t, []string{"appdb"}, c.eng.dropped)
+}
+
+// Somebody took the name while the copy did not exist yet: nothing says that this is the
+// import's, so both databases are kept.
+func TestRecoverSwap_clusterNameTakenBySomebodyElse(t *testing.T) {
 	eng := &fakeEngine{databases: []DatabaseSize{{Name: "appdb"}}, dumpInfo: DumpInfo{SizeBytes: 1},
 		existing: map[string]bool{"appdb": true}}
 	rec := &journalRecorder{}

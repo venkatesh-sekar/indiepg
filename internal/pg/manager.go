@@ -84,6 +84,12 @@ type Manager struct {
 	// means use detectHostTuning (real /proc/meminfo + runtime CPU); tests set
 	// it to pin RAM/CPU so the apply decision is deterministic.
 	detectTuning func(WorkloadProfile) (TuningRecommendation, bool)
+
+	// afterAppStep lets tests interrupt EnsureApp after a step.
+	afterAppStep func(step string) error
+
+	// leftoverWait bounds awaitLeftover; tests shorten it.
+	leftoverWait time.Duration
 }
 
 // hostTuning returns the host-sized recommendation for a profile, via the
@@ -118,6 +124,7 @@ func New(opts Options) *Manager {
 		cfg:          opts.Config,
 		log:          log,
 		installMajor: opts.PGMajor,
+		leftoverWait: defaultLeftoverWait,
 	}
 }
 
@@ -384,10 +391,15 @@ func (m *Manager) HardenPanelRoles(ctx context.Context, migratedRoles []string) 
 }
 
 func (m *Manager) runPsql(ctx context.Context, database, sql string) (string, error) {
+	// Both settings come before the statement, whatever it is: the server reads a
+	// whole -c string with the settings in force when it arrives. Extension DDL
+	// names its schema, so it does not depend on the search_path either.
+	args := []string{"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", core.LibpqDBName(database),
+		"-c", pinEncoding, "-c", pinSearchPath}
 	res, err := m.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    "postgres",
-		Args:      []string{"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", core.LibpqDBName(database), "-c", sql},
+		Args:      append(args, "-c", sql),
 		Timeout:   commandTimeout,
 		Sensitive: statementHasSecret(sql),
 	})
@@ -418,12 +430,59 @@ func (m *Manager) runPsqlStmtsTx(ctx context.Context, database string, stmts []s
 	if len(stmts) == 0 {
 		return nil, nil
 	}
+	_, err := m.runPsqlScript(ctx, database, append([]string{readWrite, pinSearchPathLocal}, stmts...), "--single-transaction")
+	if err != nil {
+		return nil, err
+	}
+	return redactStatements(stmts), nil
+}
 
-	script := strings.Join(stmts, "\n") + "\n"
+// runPsqlTx is runPsqlStmtsTx for statements that must never be applied in part.
+// psql --single-transaction commits whatever it has read when its input ends
+// early; here the script itself says when to commit, and its last line proves
+// that it got there.
+func (m *Manager) runPsqlTx(ctx context.Context, database string, stmts []string) ([]string, error) {
+	if m.runner == nil {
+		return nil, core.InternalError("pg: admin transaction requires a Runner")
+	}
+	lines := append([]string{"BEGIN;", readWrite, pinSearchPathLocal}, stmts...)
+	out, err := m.runPsqlScript(ctx, database, append(lines, "COMMIT;", `\echo `+committed))
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(out, committed) {
+		return nil, core.ExecError("admin transaction ended early; it was rolled back")
+	}
+	return redactStatements(stmts), nil
+}
+
+const (
+	// Statements are UTF-8. The owner of a database can set another client
+	// encoding for it, and both psql and the server would then read the names in
+	// them differently from how they were quoted.
+	pinEncoding = "SET client_encoding = 'UTF8'"
+	// The owner of a database can set its search_path, and these scripts run as a
+	// superuser: names in them must always mean the built-in ones.
+	pinSearchPath      = "SET search_path = pg_catalog"
+	pinSearchPathLocal = "SET LOCAL search_path = pg_catalog;"
+	// A database can be set to read-only by default (default_transaction_read_only).
+	// That is a default for its apps; a change to its access asked for here still
+	// goes through.
+	readWrite = "SET TRANSACTION READ WRITE;"
+	committed = "indiepg-committed"
+)
+
+func (m *Manager) runPsqlScript(ctx context.Context, database string, lines []string, flags ...string) (string, error) {
+	if name := sessionName(ctx); name != "" {
+		lines = append([]string{"SET application_name = " + core.QuoteLiteral(name) + ";"}, lines...)
+	}
+	lines = append([]string{pinEncoding + ";"}, lines...)
+	script := strings.Join(lines, "\n") + "\n"
+	args := append([]string{"-v", "ON_ERROR_STOP=1", "-qX"}, flags...)
 	res, err := m.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    "postgres",
-		Args:      []string{"-v", "ON_ERROR_STOP=1", "-qX", "--single-transaction", "-d", core.LibpqDBName(database), "--file=-"},
+		Args:      append(args, "-d", core.LibpqDBName(database), "--file=-"),
 		Stdin:     script,
 		Timeout:   commandTimeout,
 		Sensitive: statementHasSecret(script),
@@ -434,22 +493,25 @@ func (m *Manager) runPsqlStmtsTx(ctx context.Context, database string, stmts []s
 		if message == "" {
 			message = firstLine(redactPasswordLiteral(err.Error()))
 		}
-		return nil, core.ExecError("admin statement failed: %s", message).
+		return "", core.ExecError("admin statement failed: %s", message).
 			WithDetail("stderr", stderr).Wrap(err)
 	}
+	return res.Stdout, nil
+}
 
+func redactStatements(stmts []string) []string {
 	recorded := make([]string, len(stmts))
 	for i, stmt := range stmts {
 		recorded[i] = redactPasswordLiteral(stmt)
 	}
-	return recorded, nil
+	return recorded
 }
 
 // passwordLiteralRe matches a SQL PASSWORD literal: the PASSWORD keyword (any
 // case) followed by an optional E string-escape prefix and a single-quoted
-// literal whose body may contain doubled ” escapes. It deliberately does not
-// span newlines so it only consumes the literal itself.
-var passwordLiteralRe = regexp.MustCompile(`(?i)(PASSWORD\s+)E?'(?:[^']|'')*'`)
+// literal whose body may contain doubled quotes. A literal without its closing
+// quote counts too, in case a message quotes only the start of a statement.
+var passwordLiteralRe = regexp.MustCompile(`(?i)(PASSWORD\s+)E?'(?:[^']|'')*(?:'|\z)`)
 
 // statementHasSecret reports whether sql contains a PASSWORD literal, i.e. a
 // value that must not be logged or persisted in cleartext.

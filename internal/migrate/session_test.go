@@ -185,63 +185,52 @@ func TestValidateForImport(t *testing.T) {
 }
 
 func TestCompareRowCounts(t *testing.T) {
+	public := func(name string) TableKey { return TableKey{Schema: "public", Name: name} }
 	tests := []struct {
-		name           string
-		source, target map[string]int64
-		want           []RowCountDiff
+		name   string
+		source map[string]int64
+		target map[TableKey]int64
+		want   []RowCountDiff
 	}{
 		{
 			name:   "all match",
-			source: map[string]int64{"users": 10, "orders": 5},
-			target: map[string]int64{"users": 10, "orders": 5},
-			want:   nil,
+			source: map[string]int64{"public.users": 10, "public.orders": 5},
+			target: map[TableKey]int64{public("users"): 10, public("orders"): 5},
+		},
+		{name: "both empty"},
+		{
+			name:   "sorted mismatches",
+			source: map[string]int64{"public.zeta": 1, "public.alpha": 1, "public.mid": 2},
+			target: map[TableKey]int64{public("zeta"): 0, public("alpha"): 1, public("mid"): 3},
+			want:   []RowCountDiff{{Table: "public.mid", Source: 2, Target: 3}, {Table: "public.zeta", Source: 1}},
 		},
 		{
-			name:   "both empty",
-			source: map[string]int64{},
-			target: map[string]int64{},
-			want:   nil,
+			name:   "a table missing in the target, also an empty one",
+			source: map[string]int64{"public.users": 10, "public.orders": 5, "public.empty": 0},
+			target: map[TableKey]int64{public("users"): 10},
+			want:   []RowCountDiff{{Table: "public.empty", TargetMissing: true}, {Table: "public.orders", Source: 5, TargetMissing: true}},
 		},
 		{
-			name:   "single mismatch",
-			source: map[string]int64{"users": 10, "orders": 5},
-			target: map[string]int64{"users": 9, "orders": 5},
-			want:   []RowCountDiff{{Table: "users", Source: 10, Target: 9}},
+			name:   "a table only the target has",
+			source: map[string]int64{"public.users": 10},
+			target: map[TableKey]int64{public("users"): 10, public("audit"): 3, public("empty"): 0},
+			want:   []RowCountDiff{{Table: "public.audit", Target: 3, SourceMissing: true}},
 		},
 		{
-			name:   "missing in target",
-			source: map[string]int64{"users": 10, "orders": 5},
-			target: map[string]int64{"users": 10},
-			want:   []RowCountDiff{{Table: "orders", Source: 5, Target: 0}},
+			name:   "names with dots keep their own counts",
+			source: flattenRowCounts(map[TableKey]int64{{Schema: "a", Name: "b.c"}: 1, {Schema: "a.b", Name: "c"}: 2}),
+			target: map[TableKey]int64{{Schema: "a", Name: "b.c"}: 1, {Schema: "a.b", Name: "c"}: 3},
+			want:   []RowCountDiff{{Table: `"a.b".c`, Source: 2, Target: 3}},
 		},
 		{
-			name:   "missing in source",
-			source: map[string]int64{"users": 10},
-			target: map[string]int64{"users": 10, "audit": 3},
-			want:   []RowCountDiff{{Table: "audit", Source: 0, Target: 3}},
-		},
-		{
-			name:   "sorted output",
-			source: map[string]int64{"zeta": 1, "alpha": 1, "mid": 2},
-			target: map[string]int64{"zeta": 0, "alpha": 0, "mid": 0},
-			want: []RowCountDiff{
-				{Table: "alpha", Source: 1, Target: 0},
-				{Table: "mid", Source: 2, Target: 0},
-				{Table: "zeta", Source: 1, Target: 0},
-			},
+			name:   "a session of an older version, with unquoted names",
+			source: map[string]int64{"a.b.c": 1},
+			target: map[TableKey]int64{{Schema: "a", Name: "b.c"}: 1},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := CompareRowCounts(tt.source, tt.target)
-			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.want, CompareRowCounts(tt.source, tt.target))
 		})
 	}
-}
-
-func TestCompareRowCounts_verifiedMeansEmpty(t *testing.T) {
-	// The design's "verified: N rows matched" badge is driven by an empty diff.
-	src := map[string]int64{"a": 100, "b": 200, "c": 300}
-	tgt := map[string]int64{"a": 100, "b": 200, "c": 300}
-	require.Empty(t, CompareRowCounts(src, tgt))
 }

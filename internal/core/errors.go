@@ -25,6 +25,7 @@ const (
 	CodeExec       Code = "exec"       // an external command failed
 	CodeAuth       Code = "auth"       // authentication / session failure
 	CodeLocked     Code = "locked"     // account locked out
+	CodePartial    Code = "partial"    // some steps are done, a later one failed; safe to repeat
 	CodeInternal   Code = "internal"   // unexpected internal error
 )
 
@@ -119,6 +120,12 @@ func ConflictError(format string, args ...any) *Error {
 // ExecError reports a failed external command.
 func ExecError(format string, args ...any) *Error {
 	return newError(CodeExec, format, args...)
+}
+
+// PartialError reports an operation that stopped after some of its steps took
+// effect. Repeating the same operation finishes it.
+func PartialError(format string, args ...any) *Error {
+	return newError(CodePartial, format, args...)
 }
 
 // AuthError reports an authentication or session failure.

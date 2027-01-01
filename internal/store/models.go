@@ -182,13 +182,16 @@ type DropoffRecord struct {
 	// CreatedTarget records that THIS import created the target database (vs restoring
 	// into a pre-existing one). Startup reconciliation of an interrupted import drops a
 	// partially-restored target it created so a non-overwrite retry is not blocked.
-	CreatedTarget bool      `json:"created_target"`
-	Status        string    `json:"status"`
-	Error         string    `json:"error"`
-	ByteSize      int64     `json:"byte_size"`
-	ExpiresAt     time.Time `json:"expires_at"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	CreatedTarget bool `json:"created_target"`
+	// CreatedTargetOID is that database's object ID, 0 if it is not known.
+	CreatedTargetOID uint32 `json:"-"`
+
+	Status    string    `json:"status"`
+	Error     string    `json:"error"`
+	ByteSize  int64     `json:"byte_size"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // TelemetrySample is one buffered metric sample for the in-panel dashboard.

@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +15,10 @@ import (
 
 	"github.com/venkatesh-sekar/indiepg/internal/auth"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/dbadmin"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
+	"github.com/venkatesh-sekar/indiepg/internal/pgbouncer"
 )
 
 // credentialResult is the response for guided actions that mint a secret (a new
@@ -174,7 +179,8 @@ type createDatabaseRequest struct {
 
 // handleCreateDatabase creates a database (optionally owned by an existing role).
 func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, databaseTimeout)
+	defer cancel()
 
 	var req createDatabaseRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -182,7 +188,7 @@ func (s *Server) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.pg.AdminCreateDatabase(ctx, req.Name, req.Owner)
+	res, err := lockedDatabase(ctx, s, req.Name, func() (core.Result, error) { return s.pg.AdminCreateDatabase(ctx, req.Name, req.Owner) })
 	if err != nil {
 		s.audit(ctx, "create_database", req.Name, "failure", "create database failed", core.CodeOf(err))
 		writeError(w, err)
@@ -200,14 +206,15 @@ type createSchemaRequest struct {
 // handleCreateSchema creates an explicitly-owned schema inside the database
 // named in the URL. It is a guided DDL action and is audit logged.
 func (s *Server) handleCreateSchema(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
 	database := chi.URLParam(r, "name")
 	var req createSchemaRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
-	res, err := s.pg.AdminCreateSchema(ctx, database, req.Name, req.Owner)
+	res, err := locked(ctx, s, func() (core.Result, error) { return s.pg.AdminCreateSchema(ctx, database, req.Name, req.Owner) })
 	if err != nil {
 		s.audit(ctx, "create_schema", database+"."+req.Name, "failure", "create schema failed", core.CodeOf(err))
 		writeError(w, err)
@@ -221,6 +228,7 @@ func (s *Server) handleCreateSchema(w http.ResponseWriter, r *http.Request) {
 // the database and the panel derives the role set and generates the secrets.
 type newAppRequest struct {
 	Database string `json:"database"`
+	Pooled   bool   `json:"pooled"` // also serve it through the pooler
 }
 
 // handleNewApp provisions a one-click app bundle: an owner group role, the
@@ -228,11 +236,28 @@ type newAppRequest struct {
 // derived from the database; the two login passwords are generated server-side
 // and returned exactly once in Secrets.
 func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, databaseTimeout)
+	defer cancel()
+	allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, 0) // the restart would lose the answer
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer allowUpdates()
 
 	var req newAppRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
 		writeError(w, err)
+		return
+	}
+
+	if !oldStyleName(req.Database) || req.Pooled {
+		res, err := s.newApp(ctx, req.Database, req.Pooled)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeData(w, http.StatusOK, res)
 		return
 	}
 
@@ -250,7 +275,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		ReadonlyPass:  roPass,
 	}
 
-	res, err := s.pg.AdminNewApp(ctx, plan)
+	res, err := lockedDatabase(ctx, s, req.Database, func() (core.Result, error) { return s.pg.AdminNewApp(ctx, plan) })
 	if err != nil {
 		s.audit(ctx, "create_new_app", req.Database, "failure", "provision new app failed", core.CodeOf(err))
 		writeError(w, err)
@@ -277,25 +302,71 @@ type dropRequest struct {
 	Confirm string `json:"confirm"`
 }
 
-// handleDropDatabase drops a database after a typed-name confirmation.
-func (s *Server) handleDropDatabase(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	name := chi.URLParam(r, "name")
+// dropDatabaseRequest is dropRequest plus what the panel showed and the operator
+// agreed to. Without the lists, a database in use is refused and every login stays.
+type dropDatabaseRequest struct {
+	Confirm        string   `json:"confirm"`
+	EndConnections []string `json:"end_connections"`
+	DeleteLogins   []string `json:"delete_logins"`
+	OID            *uint32  `json:"oid"` // of the database that was shown, 0 if it was gone
+}
 
-	var req dropRequest
+// handleGetDeletion says what deleting a database would do. It changes nothing.
+func (s *Server) handleGetDeletion(w http.ResponseWriter, r *http.Request) {
+	plan, err := s.dbService(s.pg).PlanDelete(r.Context(), pathParam(r, "name"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, plan)
+}
+
+// handleDropDatabase drops a database after a typed-name confirmation, together
+// with its pooler entry and the logins that were chosen.
+func (s *Server) handleDropDatabase(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := s.changeContext(w, r, databaseTimeout)
+	defer cancel()
+	name := pathParam(r, "name")
+
+	var req dropDatabaseRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
 		writeError(w, err)
 		return
 	}
-
-	res, err := s.pg.AdminDropDatabase(ctx, name, req.Confirm)
+	env, err := s.dbService(s.pg).Delete(ctx, dbadmin.DeleteRequest{
+		Database: name, Confirm: req.Confirm, EndConnections: req.EndConnections, DeleteLogins: req.DeleteLogins, OID: req.OID,
+	})
 	if err != nil {
-		s.audit(ctx, "drop_database", name, "failure", "drop database failed", core.CodeOf(err))
 		writeError(w, err)
 		return
 	}
-	s.audit(ctx, "drop_database", name, "success", "database dropped", "")
-	writeData(w, http.StatusOK, res)
+	writeData(w, http.StatusOK, s.deletionResult(ctx, name, *env.Data))
+}
+
+// deletionResult says what was deleted and what a deleted database leaves.
+func (s *Server) deletionResult(ctx context.Context, database string, d dbadmin.DeleteData) core.Result {
+	res := core.Ok(fmt.Sprintf("database %q dropped", database))
+	if len(d.LoginsDeleted) > 0 {
+		res = res.WithData("logins_deleted", d.LoginsDeleted)
+	}
+	var warnings, names, kept []string
+	for _, l := range d.LoginsKept {
+		names = append(names, l.Name)
+		kept = append(kept, fmt.Sprintf("%s (%s)", l.Name, l.Reason))
+	}
+	if len(kept) > 0 {
+		res = res.WithData("logins_kept", names)
+		warnings = append(warnings, fmt.Sprintf("These logins still exist: %s. Delete them under Users if nothing else uses them.", strings.Join(kept, ", ")))
+	}
+	// Only a pooler that is off, or routes every database, can still have it.
+	pool, err := pgbouncer.LoadSettings(ctx, s.store)
+	if err == nil && slices.Contains(pool.Databases, database) {
+		warnings = append(warnings, fmt.Sprintf("The saved settings of the connection pooler, which is off, still list %q. Save the Pooler page to remove it.", database))
+	}
+	if len(warnings) > 0 {
+		res = res.WithData("warning", strings.Join(warnings, " "))
+	}
+	return res
 }
 
 // handleRepairPanelRead grants the panel's own read-only role browse access to
@@ -306,10 +377,11 @@ func (s *Server) handleDropDatabase(w http.ResponseWriter, r *http.Request) {
 // idempotent, so it needs no typed confirmation; it is audit logged like every
 // other ACL change.
 func (s *Server) handleRepairPanelRead(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
 	name := pathParam(r, "name")
 
-	res, err := s.pg.EnsurePanelRead(ctx, name)
+	res, err := locked(ctx, s, func() (core.Result, error) { return s.pg.EnsurePanelRead(ctx, name) })
 	if err != nil {
 		s.audit(ctx, "repair_panel_read", name, "failure", "grant panel read access failed", core.CodeOf(err))
 		writeError(w, err)
@@ -464,6 +536,8 @@ type roleResponse struct {
 	CanLogin    bool     `json:"can_login"`
 	IsSuperuser bool     `json:"is_superuser"`
 	MemberOf    []string `json:"member_of"`
+	// UnfinishedDeletion is the deleted database that the role was to go with.
+	UnfinishedDeletion string `json:"unfinished_deletion,omitempty"`
 }
 
 // handleListRoles returns the cluster's roles. Read-only; not audited.
@@ -484,6 +558,8 @@ func (s *Server) handleListRoles(w http.ResponseWriter, r *http.Request) {
 			CanLogin:    ro.CanLogin,
 			IsSuperuser: ro.IsSuperuser,
 			MemberOf:    memberOf,
+
+			UnfinishedDeletion: ro.UnfinishedDeletion,
 		})
 	}
 	writeData(w, http.StatusOK, out)
@@ -502,7 +578,15 @@ type createRoleRequest struct {
 // role without generate_password is rejected (the panel never accepts a plaintext
 // password from the client). A group (NOLOGIN) role produces no secret.
 func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
+	s.extendForLongOperation(w)                                   // the answer has the only copy of the password
+	allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, 0) // the restart would lose the answer
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer allowUpdates()
 
 	var req createRoleRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -518,17 +602,16 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		res     core.Result
-		err     error
 		secrets map[string]string
 	)
 	if req.CanLogin {
 		pw := auth.GeneratePassword()
-		res, err = s.pg.AdminCreateRole(ctx, req.Username, pw, true)
+		res, err = locked(ctx, s, func() (core.Result, error) { return s.pg.AdminCreateRole(ctx, req.Username, pw, true) })
 		if err == nil {
 			secrets = map[string]string{req.Username: pw}
 		}
 	} else {
-		res, err = s.pg.AdminCreateRole(ctx, req.Username, "", false)
+		res, err = locked(ctx, s, func() (core.Result, error) { return s.pg.AdminCreateRole(ctx, req.Username, "", false) })
 	}
 	if err != nil {
 		s.audit(ctx, "create_role", req.Username, "failure", "create role failed", core.CodeOf(err))
@@ -547,11 +630,20 @@ type createReadonlyUserRequest struct {
 	Creator  string `json:"creator"`
 }
 
-// handleCreateReadonlyUser creates a read-only login user on a database/schema
-// (defaulting to the public schema), including default privileges for future
-// objects made by Creator. The generated password is returned once in Secrets.
+// handleCreateReadonlyUser creates a read-only login user. Without a schema it
+// can read the whole database, now and later; with one it is limited to that
+// schema, including default privileges for future objects made by Creator. The
+// generated password is returned once in Secrets.
 func (s *Server) handleCreateReadonlyUser(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
+	s.extendForLongOperation(w)                                   // the answer has the only copy of the password
+	allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, 0) // the restart would lose the answer
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer allowUpdates()
 
 	var req createReadonlyUserRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -559,13 +651,24 @@ func (s *Server) handleCreateReadonlyUser(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	schema := req.Schema
-	if schema == "" {
-		schema = "public"
+	if req.Schema == "" && req.Creator == "" && !oldStyleName(req.Username) {
+		if err := core.ValidateIdentifier(req.Username, "role"); err != nil {
+			writeError(w, err)
+			return
+		}
+		res, err := s.newReader(ctx, req.Username, req.Database)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeData(w, http.StatusOK, res)
+		return
 	}
 	pw := auth.GeneratePassword()
 
-	res, err := s.pg.AdminCreateReadonlyUser(ctx, req.Username, pw, req.Database, schema, req.Creator)
+	res, err := locked(ctx, s, func() (core.Result, error) {
+		return s.pg.AdminCreateReadonlyUser(ctx, req.Username, pw, req.Database, req.Schema, req.Creator)
+	})
 	if err != nil {
 		s.audit(ctx, "create_readonly_user", req.Username, "failure", "create read-only user failed", core.CodeOf(err))
 		writeError(w, err)
@@ -582,26 +685,29 @@ func (s *Server) handleCreateReadonlyUser(w http.ResponseWriter, r *http.Request
 // handleRotatePassword sets a fresh generated password on a role and returns it
 // once in Secrets. The role is taken from the path; no body is read.
 func (s *Server) handleRotatePassword(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	role := chi.URLParam(r, "role")
-
-	pw := auth.GeneratePassword()
-	res, err := s.pg.AdminRotatePassword(ctx, role, pw)
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
+	s.extendForLongOperation(w)                                   // the answer has the only copy of the password
+	allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, 0) // the restart would lose the answer
 	if err != nil {
-		s.audit(ctx, "rotate_password", role, "failure", "rotate password failed", core.CodeOf(err))
 		writeError(w, err)
 		return
 	}
-	s.audit(ctx, "rotate_password", role, "success", "password rotated", "")
-	writeData(w, http.StatusOK, credentialResult{
-		Result:  res,
-		Secrets: map[string]string{role: pw},
-	})
+	defer allowUpdates()
+	role := chi.URLParam(r, "role")
+
+	res, err := s.newPassword(ctx, r.Context(), role)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, res)
 }
 
 // handleDropRole drops a role after a typed-name confirmation.
 func (s *Server) handleDropRole(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
 	role := chi.URLParam(r, "role")
 
 	var req dropRequest
@@ -610,7 +716,7 @@ func (s *Server) handleDropRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.pg.AdminDropRole(ctx, role, req.Confirm)
+	res, err := locked(ctx, s, func() (core.Result, error) { return s.pg.AdminDropRole(ctx, role, req.Confirm) })
 	if err != nil {
 		s.audit(ctx, "drop_role", role, "failure", "drop role failed", core.CodeOf(err))
 		writeError(w, err)
@@ -635,7 +741,8 @@ type grantRequest struct {
 // handleGrant applies an access grant (readonly/readwrite/create/owner) to a role on a
 // database/schema.
 func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
 
 	var req grantRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -653,7 +760,9 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 		schema = "public"
 	}
 
-	res, err := s.pg.AdminGrant(ctx, lvl, req.Role, req.Database, schema, req.Creator)
+	res, err := locked(ctx, s, func() (core.Result, error) {
+		return s.pg.AdminGrant(ctx, lvl, req.Role, req.Database, schema, req.Creator)
+	})
 	if err != nil {
 		s.audit(ctx, "grant", req.Role, "failure", "grant access failed", core.CodeOf(err))
 		writeError(w, err)
@@ -665,7 +774,8 @@ func (s *Server) handleGrant(w http.ResponseWriter, r *http.Request) {
 
 // handleRevoke removes an access grant, mirroring handleGrant.
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
 
 	var req grantRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -683,7 +793,9 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		schema = "public"
 	}
 
-	res, err := s.pg.AdminRevoke(ctx, lvl, req.Role, req.Database, schema, req.Creator)
+	res, err := locked(ctx, s, func() (core.Result, error) {
+		return s.pg.AdminRevoke(ctx, lvl, req.Role, req.Database, schema, req.Creator)
+	})
 	if err != nil {
 		s.audit(ctx, "revoke", req.Role, "failure", "revoke access failed", core.CodeOf(err))
 		writeError(w, err)

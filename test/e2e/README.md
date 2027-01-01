@@ -59,6 +59,7 @@ make e2e-clean
 `make e2e` builds the images (`e2e-images` → `e2e-preinstalled` → `e2e-base` → `build`)
 then runs `go test -tags e2e ./test/e2e/... -count=1 -timeout 150m -parallel 1 -v`, forcing
 `DOCKER_CONTEXT=default`. `SCENARIO=TestName` becomes `-run TestName`.
+`E2E_BASE_IMAGE` and `E2E_PREINSTALLED_IMAGE` change the names of the two images.
 
 ### Direct `go test` (one scenario, custom timeout)
 
@@ -115,7 +116,7 @@ status is tracked in the HANDOFF doc, not here.)
 | `TestRestoreAfterLoss` | `scenario_restore_test.go` | Guarded restore recovers data dropped from the live cluster, taking a pre-restore safety backup first. |
 | `TestRestoreTestDeep` | `scenario_restoretest_test.go` | Deep `restore-test?deep=true` restores the newest backup into a throwaway scratch cluster, boots it with WAL replay, asserts `verified_rows > 0`, cleans up. |
 | `TestPITR` | `scenario_pitr_test.go` | Point-in-time recovery to a captured **xid** target: post-target rows provably gone, pre-target rows survive. |
-| `TestMigrateDirectPull` | `scenario_migrate_direct_test.go` | Direct-pull migration (no S3) from a 2nd Postgres container: `single-db` + `cluster` modes, exact row parity on the target. |
+| `TestMigrateDirectPull` | `scenario_migrate_direct_test.go` | Direct-pull migration (no S3) from a 2nd Postgres container: `single-db` + `cluster` modes, exact row parity on the target; a source that needs superuser rights is refused, then imported as a trusted source. |
 | `TestMigrateS3Session` | `scenario_migrate_session_test.go` | ssh-less shared-S3 session migration: dump moves through MinIO under `pg-migrations/sessions/<code>/`, imported + row-parity verified (no restart). |
 | `TestMigrateDropoff` | `scenario_migrate_dropoff_test.go` | Drop-off link migration: source pushes dump+meta to presigned PUT URLs; panel imports with SHA-256 + per-table row-count verification. |
 | `TestRolesAndDatabases` | `scenario_roles_test.go` | Guided database/role actions via the API create real DBs/roles and mint one-time credentials. |
@@ -123,6 +124,9 @@ status is tracked in the HANDOFF doc, not here.)
 | `TestOwnershipFailClosed` | `scenario_ownership_test.go` | Single-writer ownership: a forged foreign owner marker in the repo makes the next backup fail fast and refuse to clobber the repo (no silent corruption). |
 | `TestPGVersionUpgrade` | `scenario_upgrade_test.go` | PG version-upgrade engine — `Minor` (typed 409 "no minor update", cluster unchanged), `Major` (PG 16→17 via `pg_upgradecluster` + finalize), `Rollback` (16→17 then roll back to 16 before finalize). |
 | `TestPoolerEnableDisable` | `scenario_pooler_test.go` | PgBouncer pooler: enable → unit active + a real client routed *through* the bouncer into Postgres; disable → stopped. |
+| `TestDBCommands` | `scenario_dbcli_test.go` | Every `indiepg db` command, run as an admin and as a script: exit codes, JSON, the logins directly and through PgBouncer, the same databases in the panel, a command killed half-way and run again, a closed browser tab, no passwords in logs or argv. |
+| `TestUpdateChangesNothing` | `scenario_dbcli_test.go` | Update from the last release and back: databases made the old way keep working, Postgres and PgBouncer are not restarted, `pg_hba.conf`, archiving and the pooler's files stay byte-identical. Downloads the old release (or set `E2E_OLD_BINARY`). |
+| `TestUpdateThatDoesNotStart` | `scenario_update_test.go` | `indiepg update` to a version whose panel does not start: the command fails and says why, and the previous version is put back and answers. Killed while it waits, it leaves the copy it named. Files that are not the updater's stay. |
 
 ## 5. Adding a scenario
 

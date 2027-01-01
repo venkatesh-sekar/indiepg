@@ -453,14 +453,15 @@ func TestMarkDropoffTargetCreated(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, got.CreatedTarget, "created_target defaults false")
 
-	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "TGTCRT"))
+	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "TGTCRT", 16385))
 	got, err = s.GetDropoffByCode(ctx, "TGTCRT")
 	require.NoError(t, err)
 	require.True(t, got.CreatedTarget, "the flag persists")
+	require.EqualValues(t, 16385, got.CreatedTargetOID, "and says which database it was")
 
 	// Idempotent, and a no-op for an unknown code (never errors).
-	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "TGTCRT"))
-	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "NOSUCH"))
+	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "TGTCRT", 16385))
+	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "NOSUCH", 16385))
 }
 
 // TestReconcileImportingDropoffs pins finding #2: startup reconciliation of sessions
@@ -514,4 +515,41 @@ func TestReconcileImportingDropoffs(t *testing.T) {
 	require.Equal(t, "failed", statusOf("FAILCR"))
 	require.Equal(t, "failed", statusOf("FAILOW"))
 	require.Equal(t, "failed", statusOf("FAILEX"))
+}
+
+// What one attempt created says nothing about the database the next attempt finds.
+func TestClaimDropoffForImport_forgetsTheTargetOfTheLastAttempt(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	_, err := s.InsertDropoff(ctx, sampleDropoff("AGAIN1", time.Now().Add(time.Hour)))
+	require.NoError(t, err)
+	claim := func() {
+		t.Helper()
+		won, err := s.ClaimDropoffForImport(ctx, "AGAIN1")
+		require.NoError(t, err)
+		require.True(t, won)
+	}
+	claim()
+	require.NoError(t, s.MarkDropoffTargetCreated(ctx, "AGAIN1", 16385))
+	won, err := s.FinalizeDropoffFromImporting(ctx, "AGAIN1", "failed", "restore failed")
+	require.NoError(t, err)
+	require.True(t, won)
+
+	claim()
+	toDrop, err := s.ReconcileImportingDropoffs(ctx)
+	require.NoError(t, err)
+	require.Empty(t, toDrop, "the second attempt was interrupted before it created anything")
+}
+
+// Releases before v0.21.0 only noted that a target was created, not which one.
+func TestCreatedTargetOfAnOlderRelease(t *testing.T) {
+	s := newTestStore(t)
+	d := sampleDropoff("OLDREL", time.Now().Add(time.Hour))
+	d.CreatedTarget = true
+	_, err := s.InsertDropoff(t.Context(), d)
+	require.NoError(t, err)
+	got, err := s.GetDropoffByCode(t.Context(), "OLDREL")
+	require.NoError(t, err)
+	require.True(t, got.CreatedTarget)
+	require.Zero(t, got.CreatedTargetOID)
 }

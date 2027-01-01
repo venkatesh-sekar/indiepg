@@ -45,7 +45,7 @@ the top, prune stale entries. One line each. Newest at the bottom of each group.
 - Single trusted operator, private instance. Most-secure option always wins.
 - Best-defaults-first; overrides optional and labeled with their effect.
 - Trusted Postgres/PgBouncer/pgBackRest defaults live in DEFAULTS.md (ported
-  from the `sm` CLI at /primary01/git/server-management/src/sm/).
+  from the `sm` CLI, the panel's predecessor).
 
 ## Gotchas
 - `REVOKE CREATE ON SCHEMA public FROM <role>` does NOT remove CREATE the role

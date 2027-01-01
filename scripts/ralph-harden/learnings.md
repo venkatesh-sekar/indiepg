@@ -148,7 +148,7 @@ iterations don't rediscover it.
 - Sandbox: `go`/`make` can be blocked by snap-confine (`cap_dac_override`). Run
   them outside the sandbox; never commit unverified.
 - Shared defaults are `scripts/ralph/DEFAULTS.md`; real behavior reference is the
-  `sm` CLI at `/primary01/git/server-management/src/sm/`.
+  source of the `sm` CLI, the predecessor (not in this repo).
 - e2e (`test/e2e`, `//go:build e2e`) is Docker/systemd-based and heavy; run one
   scenario with `make e2e SCENARIO=TestName`. Skip if Docker is unavailable, but
   say so in the progress note.

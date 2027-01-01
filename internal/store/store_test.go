@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,6 +25,29 @@ func newTestStore(t *testing.T) *Store {
 func TestOpenAndPing(t *testing.T) {
 	s := newTestStore(t)
 	require.NoError(t, s.Ping(context.Background()))
+}
+
+// The installer can still hold the state file when the service starts for the
+// first time, and on a slow disk for longer than one statement waits.
+func TestOpenWaitsForALockedStateFile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "state.db")
+	holder, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer holder.Close()
+	holder.SetMaxOpenConns(1)
+	_, err = holder.Exec("BEGIN EXCLUSIVE")
+	require.NoError(t, err)
+	released := make(chan error, 1)
+	time.AfterFunc(7*time.Second, func() {
+		_, err := holder.Exec("COMMIT")
+		released <- err
+	})
+
+	s, err := Open(path)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	require.NoError(t, <-released)
 }
 
 func TestOpenCreatesPrivateStateFile(t *testing.T) {

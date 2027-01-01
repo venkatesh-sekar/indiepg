@@ -19,8 +19,9 @@ GOFLAGS     ?=
 # ---- e2e (Docker-based backend integration harness; see test/e2e) ----
 E2E_DIR                 := test/e2e
 E2E_DOCKER              := $(E2E_DIR)/docker
-E2E_BASE_IMAGE          := indiepg-e2e-base:latest
-E2E_PREINSTALLED_IMAGE  := indiepg-e2e-preinstalled:latest
+# The harness reads these two names from the environment as well.
+export E2E_BASE_IMAGE         ?= indiepg-e2e-base:latest
+export E2E_PREINSTALLED_IMAGE ?= indiepg-e2e-preinstalled:latest
 # DOCKER_CONTEXT is forced to the live daemon (the active desktop-linux context
 # points at a dead socket in the dev environment). Override on the CLI if needed.
 E2E_DOCKER_CONTEXT      ?= default
@@ -45,9 +46,10 @@ test:
 
 ## test-integration: run the live-Postgres tests (-tags integration) against
 ##      throwaway Docker containers, removed after: internal/pg on each supported
-##      major (15, 16, 17), internal/migrate (PG16 -> PG17), and the internal/backup
+##      major (15, 16, 17), internal/migrate (PG16 -> PG17), imports that are killed
+##      at every step (internal/server, PG16 -> PG17), and the internal/backup
 ##      deep restore-test (inside the e2e preinstalled image; skipped if absent).
-##      Narrow with STAGES="pg migrate backup", PG_MAJORS="17" and/or RUN=TestName.
+##      Narrow with STAGES="pg migrate imports backup", PG_MAJORS="17" and/or RUN=TestName.
 test-integration:
 	DOCKER_CONTEXT=$(E2E_DOCKER_CONTEXT) GO=$(GO) bash scripts/test-integration.sh
 
@@ -86,7 +88,7 @@ e2e-base: build
 
 ## e2e-preinstalled: build the provisioned image (boots base, runs install, commits)
 e2e-preinstalled: e2e-base
-	DOCKER_CONTEXT=$(E2E_DOCKER_CONTEXT) bash $(E2E_DOCKER)/build-preinstalled.sh
+	DOCKER_CONTEXT=$(E2E_DOCKER_CONTEXT) BASE_IMAGE=$(E2E_BASE_IMAGE) OUT_IMAGE=$(E2E_PREINSTALLED_IMAGE) bash $(E2E_DOCKER)/build-preinstalled.sh
 
 ## e2e-images: build both e2e images (base + preinstalled)
 e2e-images: e2e-preinstalled

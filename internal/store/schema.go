@@ -195,6 +195,25 @@ var schemaStatements = []string{
 		created_at        TEXT    NOT NULL,
 		UNIQUE (migration_id, target_database)
 	)`,
+
+	// import_objects — the roles and databases that imports made on this server and that
+	// are not finished yet. A row is written before the object is made (oid 0) and gets
+	// its object ID right after. cluster is the server and timeline the ID belongs to,
+	// token the random mark the object carries meanwhile, done a database that was
+	// verified and opened. An object belongs to one import only, the last that made it.
+	`CREATE TABLE IF NOT EXISTS import_objects (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		migration_id INTEGER NOT NULL,
+		token        TEXT    NOT NULL,
+		kind         TEXT    NOT NULL,
+		name         TEXT    NOT NULL,
+		oid          INTEGER NOT NULL DEFAULT 0,
+		cluster      TEXT    NOT NULL,
+		source       TEXT    NOT NULL DEFAULT '',
+		done         INTEGER NOT NULL DEFAULT 0,
+		created_at   TEXT    NOT NULL,
+		UNIQUE (token, kind, name)
+	)`,
 }
 
 // additiveColumn describes a column added to a table AFTER its initial CREATE in a
@@ -243,5 +262,7 @@ var connectionPragmas = []string{
 	"journal_mode(WAL)",
 	"busy_timeout(5000)",
 	"foreign_keys(on)",
-	"synchronous(NORMAL)",
+	// FULL, because what an import has set aside or made must be on disk before
+	// PostgreSQL acts on it: with NORMAL a power failure can lose the last commits.
+	"synchronous(FULL)",
 }

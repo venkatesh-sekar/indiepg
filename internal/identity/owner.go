@@ -63,9 +63,15 @@ func (o *Owner) foreignError(repoPrefix string, m OwnershipMarker, now time.Time
 	)
 }
 
+// markerTimeout ends a read or write of the marker when the storage has stopped
+// answering: whoever waits for it may hold locks that the whole server needs.
+const markerTimeout = time.Minute
+
 // readMarker fetches and decodes the marker, distinguishing absent (nil,
 // nil-marker) from a decode/transport error.
 func (o *Owner) readMarker(ctx context.Context, repoPrefix string) (*OwnershipMarker, error) {
+	ctx, cancel := context.WithTimeout(ctx, markerTimeout)
+	defer cancel()
 	data, err := o.os.GetObject(ctx, markerKey(repoPrefix))
 	if isNotFound(err) {
 		return nil, nil
@@ -86,6 +92,8 @@ func (o *Owner) writeMarker(ctx context.Context, repoPrefix string, m OwnershipM
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, markerTimeout)
+	defer cancel()
 	if err := o.os.PutObject(ctx, markerKey(repoPrefix), data); err != nil {
 		return core.InternalError("write ownership marker for %q", repoPrefix).Wrap(err)
 	}
@@ -100,6 +108,8 @@ func (o *Owner) writeMarkerIfAbsent(ctx context.Context, repoPrefix string, m Ow
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, markerTimeout)
+	defer cancel()
 	err = o.os.PutObjectIfAbsent(ctx, markerKey(repoPrefix), data)
 	if err == nil {
 		return nil

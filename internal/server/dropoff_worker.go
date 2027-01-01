@@ -7,6 +7,7 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/migrate"
+	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
 
 // Compile-time assertion that the real S3 adapter satisfies the drop-off
@@ -18,8 +19,9 @@ var _ migrate.DropTransport = (*backup.S3ObjectStore)(nil)
 // records the outcome. It runs on a BOUNDED background context (workerContext) so
 // it survives the HTTP response but a stalled transfer cannot wedge it forever.
 // The Orchestrator records migration progress via the recorder; this wrapper also
-// updates the dropoff_sessions status terminally.
-func (s *Server) runDropImportWorker(id int64, code, targetDB string) {
+// updates the dropoff_sessions status terminally. meta is the upload's description
+// as it was when the import was started.
+func (s *Server) runDropImportWorker(id int64, code, targetDB string, meta []byte, trusted trustedFlag) {
 	ctx, cancel := workerContext()
 	defer cancel()
 	// Release the process-local target claim handleStartDropoff acquired, so the next
@@ -57,7 +59,13 @@ func (s *Server) runDropImportWorker(id int64, code, targetDB string) {
 		return
 	}
 
-	workDir, err := jobWorkDir(id)
+	if err := s.confirmImportTarget(ctx, drec.TargetDatabase); err != nil {
+		_ = rec.Fail(ctx, err)
+		s.finishDropoff(ctx, code, err)
+		return
+	}
+
+	workDir, err := jobWorkDir(s.migrateWorkBase, id)
 	if err != nil {
 		_ = rec.Fail(ctx, err)
 		s.finishDropoff(ctx, code, err)
@@ -75,13 +83,18 @@ func (s *Server) runDropImportWorker(id int64, code, targetDB string) {
 		// mid-restore can be reconciled (the partially-restored target dropped) on the
 		// next startup instead of permanently blocking a non-overwrite retry.
 		OnTargetCreated: func(cctx context.Context) error {
-			return s.store.MarkDropoffTargetCreated(cctx, code)
+			db, err := s.describe(cctx, drec.TargetDatabase)
+			if err != nil {
+				return err
+			}
+			return s.store.MarkDropoffTargetCreated(cctx, code, db.OID)
 		},
 	}
 	// svc/os are nil: ImportFromDrop takes the DropTransport as an argument and
 	// never touches the Orchestrator's ssh-less session plumbing.
 	orch := migrate.NewOrchestrator(s.migrateEngine, nil, nil, workDir, s.log)
-	ierr := orch.ImportFromDrop(ctx, drops, spec, rec)
+	orch.SetTrustedSource(bool(trusted))
+	ierr := orch.ImportFromDrop(ctx, approvedUpload{DropTransport: drops, metaKey: drec.MetaKey, meta: meta}, spec, rec)
 	if ierr != nil {
 		s.log.Warn("drop-off import failed", "id", id, "code", code, "err", ierr)
 	}
@@ -108,7 +121,7 @@ func (s *Server) finishDropoff(ctx context.Context, code string, jobErr error) {
 	errMsg := ""
 	if jobErr != nil {
 		status = string(migrate.DropFailed)
-		errMsg = jobErr.Error()
+		errMsg = errorAndHint(jobErr)
 	}
 	won, err := s.store.FinalizeDropoffFromImporting(ctx, code, status, errMsg)
 	if err != nil {
@@ -212,10 +225,6 @@ func (s *Server) sweepExpiredDropoffs(ctx context.Context) error {
 	return nil
 }
 
-// dropReconcileDropTimeout bounds each detached DROP DATABASE performed while
-// reconciling an interrupted drop-off import on startup.
-const dropReconcileDropTimeout = 30 * time.Second
-
 // reconcileInterruptedDropoffs reconciles drop-off sessions left 'importing' by a panel
 // restart. The store decides each session's terminal status from its linked migration
 // (a genuinely-completed import -> 'completed'; otherwise 'failed') and returns the
@@ -224,7 +233,9 @@ const dropReconcileDropTimeout = 30 * time.Second
 // cannot reach — so a non-overwrite retry from the kept-in-S3 dump is not blocked
 // forever by a leftover non-empty database. A pre-existing or an overwrite target is
 // NEVER dropped here (the store does not return them); an interrupted overwrite is
-// put back by recoverInterruptedSwaps, which runs first. Best-effort: any failure only logs.
+// put back by recoverInterruptedSwaps, which runs first. Nor is a database dropped that
+// merely has the name: it must be the very one the import created, see keptTarget.
+// Best-effort: any failure only logs.
 // Called on startup, mirroring sweepExpiredDropoffs.
 func (s *Server) reconcileInterruptedDropoffs(ctx context.Context) {
 	toDrop, err := s.store.ReconcileImportingDropoffs(ctx)
@@ -242,13 +253,59 @@ func (s *Server) reconcileInterruptedDropoffs(ctx context.Context) {
 		return
 	}
 	for _, d := range toDrop {
-		// Detached + bounded, mirroring the import path's rollback (rollbackTarget):
-		// the DROP must not be tied to a (possibly short or cancelled) startup context.
-		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropReconcileDropTimeout)
-		if derr := s.migrateEngine.DropDatabase(dctx, target, d.TargetDatabase); derr != nil {
-			s.log.Warn("could not drop interrupted drop-off target created by this import; a retry may need a manual drop",
-				"code", d.Code, "database", d.TargetDatabase, "err", derr)
+		s.dropInterruptedTarget(ctx, target, d)
+	}
+}
+
+// dropInterruptedTarget drops what an interrupted import left of the database it
+// created, or notes in the session why it did not.
+func (s *Server) dropInterruptedTarget(ctx context.Context, target migrate.ConnInfo, d store.DropoffRecord) {
+	// Detached + bounded, mirroring the import path's rollback (rollbackTarget):
+	// the DROP must not be tied to a (possibly short or cancelled) startup context.
+	// Its time is long because it waits for a running archive command, and nothing
+	// repeats it later.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startupRecoveryTimeout)
+	defer cancel()
+	// Under the lock no command can create a database of that name in between.
+	note, err := locked(ctx, s, func() (string, error) {
+		if note := s.keptTarget(ctx, d); note != "" {
+			return note, nil
 		}
-		cancel()
+		if d.CreatedTargetOID == 0 {
+			return "", nil // the database is gone already
+		}
+		if id, err := s.migrateEngine.DatabaseIdentity(ctx, target, d.TargetDatabase); err != nil {
+			return "", err
+		} else if id.Open {
+			return "database " + quote(d.TargetDatabase) + " can be used by its logins, because it had passed the check before the import was stopped, or somebody opened it since; it was kept", nil
+		}
+		return "", s.migrateEngine.DropExact(ctx, target, d.TargetDatabase, d.CreatedTargetOID)
+	})
+	if err != nil {
+		s.log.Warn("could not drop interrupted drop-off target created by this import; a retry may need a manual drop",
+			"code", d.Code, "database", d.TargetDatabase, "err", err)
+	}
+	if note == "" {
+		return
+	}
+	s.log.Warn("kept the target of an interrupted drop-off import", "code", d.Code, "database", d.TargetDatabase, "reason", note)
+	if err := s.store.NoteDropoffTargetKept(ctx, d.Code, "interrupted by panel restart; "+note); err != nil {
+		s.log.Warn("could not note the kept target in its drop-off session", "code", d.Code, "err", err)
+	}
+}
+
+// keptTarget says why the database that now has the name of an interrupted import's
+// target must stay, or "" if it is the one that import created.
+func (s *Server) keptTarget(ctx context.Context, d store.DropoffRecord) string {
+	db, err := s.describe(ctx, d.TargetDatabase)
+	switch {
+	case err != nil:
+		return "it is not known whether database " + quote(d.TargetDatabase) + " is the one this import created, so it was kept"
+	case db.OID == 0 || db.OID == d.CreatedTargetOID:
+		return ""
+	case d.CreatedTargetOID == 0:
+		return "database " + quote(d.TargetDatabase) + " may hold a part of the import and was kept, because nothing proves that this import created it; look at it, and delete it before the next try if it does"
+	default:
+		return "database " + quote(d.TargetDatabase) + " was created after the import began and was kept"
 	}
 }

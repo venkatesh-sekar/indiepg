@@ -2,17 +2,24 @@ package server
 
 import (
 	"context"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
+	"github.com/venkatesh-sekar/indiepg/internal/migrate"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
+	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
 
 // slowRestartRunner behaves like the real runner with respect to contexts: a
@@ -98,6 +105,116 @@ func TestStartupBackupSelfHealOutlivesConnectBudget(t *testing.T) {
 	require.True(t, altered, "archiving must be enabled")
 	require.False(t, rolledBack, "a restart that merely outlived the connect window must not be rolled back")
 	require.True(t, stanzaCreated, "the step after the restart must run on a live context too")
+}
+
+// latePostgres answers like a Postgres that is not there until it is started: psql
+// through the runner, and the pools on the socket.
+type latePostgres struct {
+	*exec.FakeRunner
+	dir string
+	up  atomic.Bool
+}
+
+func (p *latePostgres) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	if !p.up.Load() {
+		return exec.RunResult{ExitCode: 2}, core.ExecError("no such file or directory: is the server running locally?")
+	}
+	return p.FakeRunner.Run(ctx, spec)
+}
+
+func (p *latePostgres) start(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("unix", filepath.Join(p.dir, ".s.PGSQL.5432"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				b := pgproto3.NewBackend(conn, conn)
+				if _, err := b.ReceiveStartupMessage(); err != nil {
+					return
+				}
+				b.Send(&pgproto3.AuthenticationOk{})
+				for {
+					b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+					if b.Flush() != nil {
+						return
+					}
+					if _, err := b.Receive(); err != nil {
+						return
+					}
+					b.Send(&pgproto3.CommandComplete{CommandTag: []byte("SET")})
+				}
+			}()
+		}
+	}()
+	p.up.Store(true)
+}
+
+// A server that boots starts the panel and Postgres in any order.
+func TestPanelConnectsToAPostgresThatStartsLater(t *testing.T) {
+	oldPoll := connectPoll
+	connectPoll = 5 * time.Millisecond
+	t.Cleanup(func() { connectPoll = oldPoll })
+	setUp := func(t *testing.T) (*Server, *latePostgres) {
+		srv, _ := newTestServer(t)
+		dir, err := os.MkdirTemp("", "late") // a socket's path must be short
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		srv.cfg.PGSocketDir = dir
+		db := &latePostgres{FakeRunner: exec.NewFakeRunner().On("", exec.FakeResponse{Stdout: "5432\n"}), dir: dir}
+		srv.pg = pg.New(pg.Options{Runner: db, Config: srv.cfg, Logger: core.Discard()})
+		srv.migrateWorkBase = t.TempDir()
+		srv.startupConnect()
+		require.Nil(t, srv.pg.PrivPool())
+		t.Cleanup(srv.pg.Close)
+		t.Cleanup(srv.healWG.Wait)
+		t.Cleanup(srv.bgCancel)
+		return srv, db
+	}
+	connected := func(srv *Server) func() bool { return func() bool { return srv.pg.PrivPool() != nil } }
+
+	t.Run("without a restart of the panel", func(t *testing.T) {
+		srv, db := setUp(t)
+		ctx := context.Background()
+		id, err := srv.store.InsertMigration(ctx, store.MigrationRecord{Status: string(migrate.StatusCompleted)})
+		require.NoError(t, err)
+		require.NoError(t, srv.store.BeginMigrationSwap(ctx, store.MigrationSwap{MigrationID: id, TargetDatabase: "shop", ReplacedDatabase: migrate.ReplacedName("shop"), OriginalOID: 1}))
+		srv.goConnect()
+		during := filepath.Join(srv.migrateWorkBase, "8")
+		require.NoError(t, os.Mkdir(during, 0o700)) // of an export, which needs no Postgres here
+		require.Never(t, connected(srv), 50*time.Millisecond, 5*time.Millisecond)
+		db.start(t)
+		require.Eventually(t, connected(srv), 10*time.Second, 5*time.Millisecond)
+
+		// What an interrupted import left is recovered then, as at a start.
+		require.Eventually(t, func() bool { return !srv.gateHeld(backupConfigInFlightTarget) }, 10*time.Second, 5*time.Millisecond)
+		swaps, err := srv.store.ListMigrationSwaps(ctx)
+		require.NoError(t, err)
+		require.Empty(t, swaps)
+		require.DirExists(t, during)
+	})
+	t.Run("not while another job holds the server", func(t *testing.T) {
+		srv, db := setUp(t)
+		release, ok := srv.claimRestoreExclusive()
+		require.True(t, ok)
+		srv.goConnect()
+		db.start(t)
+		require.Never(t, connected(srv), 100*time.Millisecond, 5*time.Millisecond)
+		release()
+		require.Eventually(t, connected(srv), 10*time.Second, 5*time.Millisecond)
+	})
+	t.Run("the server stops first", func(t *testing.T) {
+		srv, _ := setUp(t)
+		srv.goConnect()
+		srv.bgCancel()
+		srv.healWG.Wait()
+	})
 }
 
 // Each startup step gets a fresh context: a step that exhausts its own budget

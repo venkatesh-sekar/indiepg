@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -549,6 +550,34 @@ func TestHeartbeatWrapsPutError(t *testing.T) {
 	os.putErr = core.ExecError("s3 write denied")
 	err = o.Heartbeat(ctx, "panel/"+myID)
 	require.Equal(t, core.CodeInternal, core.CodeOf(err))
+}
+
+// stalledStore takes requests and answers none.
+type stalledStore struct{ ObjectStore }
+
+func (stalledStore) GetObject(ctx context.Context, _ string) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (stalledStore) PutObject(ctx context.Context, _ string, _ []byte) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (s stalledStore) PutObjectIfAbsent(ctx context.Context, key string, data []byte) error {
+	return s.PutObject(ctx, key, data)
+}
+
+func TestAStalledStorageKeepsNobodyWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o := ownerAt(stalledStore{}, time.Now().UTC())
+		for name, call := range map[string]func() error{
+			"read":   func() error { _, err := o.readMarker(t.Context(), "panel/x"); return err },
+			"write":  func() error { return o.writeMarker(t.Context(), "panel/x", OwnershipMarker{}) },
+			"create": func() error { return o.writeMarkerIfAbsent(t.Context(), "panel/x", OwnershipMarker{}) },
+		} {
+			require.ErrorIs(t, call(), context.DeadlineExceeded, name)
+		}
+	})
 }
 
 func TestVerifyWrapsTransportError(t *testing.T) {

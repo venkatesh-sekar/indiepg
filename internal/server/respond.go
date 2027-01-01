@@ -1,13 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
+	"unicode"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/dbadmin"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 )
 
 // genericInternalMessage is the safe, fixed client-facing message used whenever
@@ -66,7 +71,7 @@ func statusForCode(code core.Code) int {
 		return http.StatusConflict
 	case core.CodeNotFound:
 		return http.StatusNotFound
-	case core.CodeConflict:
+	case core.CodeConflict, oplock.CodeBusy, dbadmin.CodeInProgress:
 		return http.StatusConflict
 	case core.CodeExec, core.CodeInternal:
 		return http.StatusInternalServerError
@@ -151,16 +156,14 @@ func toAPIError(err error) (apiError, int) {
 // unknown fields and oversized bodies. It returns a CodeValidation error on
 // malformed input.
 func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
-	if r.Body == nil {
+	body, err := readBody(r, maxBytes)
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
 		return core.ValidationError("empty request body")
 	}
-	r.Body = http.MaxBytesReader(nil, r.Body, maxBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return core.ValidationError("invalid JSON body").Wrap(err)
-	}
-	return nil
+	return decodeBody(body, dst)
 }
 
 // decodeJSONOptional is decodeJSON for endpoints whose body is OPTIONAL: an empty
@@ -170,17 +173,89 @@ func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
 // call — a retry, an idempotent client — still works, while an overwrite Start can
 // supply the typed-name confirm.
 func decodeJSONOptional(r *http.Request, dst any, maxBytes int64) error {
+	body, err := readBody(r, maxBytes)
+	if err != nil || len(body) == 0 {
+		return err
+	}
+	return decodeBody(body, dst)
+}
+
+func readBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	if r.Body == nil {
-		return nil
+		return nil, nil
 	}
 	r.Body = http.MaxBytesReader(nil, r.Body, maxBytes)
-	dec := json.NewDecoder(r.Body)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, core.ValidationError("invalid JSON body").Wrap(err)
+	}
+	return bytes.TrimSpace(body), nil
+}
+
+func decodeBody(body []byte, dst any) error {
+	// This also refuses anything that follows the request, and absurd nesting.
+	if err := json.Unmarshal(body, new(json.RawMessage)); err != nil {
+		return core.ValidationError("invalid JSON body").Wrap(err)
+	}
+	if err := checkFieldsOnce(json.NewDecoder(bytes.NewReader(body))); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil // empty body: leave dst at its zero value
-		}
 		return core.ValidationError("invalid JSON body").Wrap(err)
 	}
 	return nil
+}
+
+// checkFieldsOnce refuses an object that names a field twice: encoding/json would
+// silently take the last one, and it does not tell upper-case from lower-case names.
+func checkFieldsOnce(dec *json.Decoder) error {
+	invalid := func(err error) error { return core.ValidationError("invalid JSON body").Wrap(err) }
+	dec.UseNumber() // a number is judged by the field it is for, not here
+	tok, err := dec.Token()
+	if err != nil {
+		return invalid(err)
+	}
+	open, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	var seen map[string]bool
+	if open == '{' {
+		seen = map[string]bool{}
+	}
+	for dec.More() {
+		if seen != nil {
+			tok, err := dec.Token()
+			if err != nil {
+				return invalid(err)
+			}
+			name, _ := tok.(string)
+			if seen[foldName(name)] {
+				return core.ValidationError("invalid JSON body: the field %q is there twice", name)
+			}
+			seen[foldName(name)] = true
+		}
+		if err := checkFieldsOnce(dec); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil { // the closing bracket
+		return invalid(err)
+	}
+	return nil
+}
+
+// foldName gives names that encoding/json takes for the same field the same form.
+func foldName(name string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, name)
 }

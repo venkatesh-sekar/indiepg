@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
@@ -156,8 +158,21 @@ func (s *Server) handleMinorUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.upgradeMu.TryLock() {
-		writeError(w, errUpgradeInProgress())
+	// The whole server is about to change: keep "indiepg db" and the panel's own
+	// database changes out until the job has ended.
+	unlock, err := s.lockWholeServer(ctx)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			unlock()
+		}
+	}()
+	if err := s.claimUpgrade(); err != nil {
+		writeError(w, err)
 		return
 	}
 	// A version upgrade restarts (minor) or replaces (major) the cluster under a
@@ -191,8 +206,11 @@ func (s *Server) handleMinorUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(ctx, "pg_minor_upgrade", "postgresql", "success", "minor upgrade started", "")
 
-	release = false
-	go s.runMinorUpgrade(req.Backup)
+	release, started = false, true
+	go func() {
+		defer unlock()
+		s.runMinorUpgrade(req.Backup)
+	}()
 
 	s.writeUpgradeStatus(w, http.StatusAccepted)
 }
@@ -223,8 +241,8 @@ type preflightResponse struct {
 // the global lock for its duration (refusing a concurrent start) and records the
 // preflight outcome for the start guard.
 func (s *Server) handleMajorPreflight(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	s.extendForLongOperation(w) // installs the target packages via apt
+	ctx, cancel := s.changeContext(w, r, packageTimeout)
+	defer cancel()
 
 	var req majorPreflightRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -232,8 +250,8 @@ func (s *Server) handleMajorPreflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.upgradeMu.TryLock() {
-		writeError(w, errUpgradeInProgress())
+	if err := s.claimUpgrade(); err != nil {
+		writeError(w, err)
 		return
 	}
 	defer s.upgradeMu.Unlock()
@@ -261,6 +279,11 @@ func (s *Server) handleMajorPreflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Whatever comes of this check, an earlier result no longer counts.
+	if err := s.mutateUpgrade(func(st *pg.UpgradeState) { st.LastPreflight = nil }); err != nil {
+		writeError(w, err)
+		return
+	}
 	res, err := s.pg.MajorUpgradePreflight(ctx, current, req.TargetMajor)
 	if err != nil {
 		s.audit(ctx, "pg_major_preflight", fmt.Sprintf("%d->%d", current, req.TargetMajor), "failure", "preflight failed", core.CodeOf(err))
@@ -272,7 +295,8 @@ func (s *Server) handleMajorPreflight(w http.ResponseWriter, r *http.Request) {
 	// Record the preflight outcome so the start endpoint can enforce the
 	// "no major start without a clean (no-fail) preflight" guard.
 	if err := s.mutateUpgrade(func(st *pg.UpgradeState) {
-		st.LastPreflight = &pg.PreflightMemo{TargetMajor: req.TargetMajor, HasFail: blocking, At: time.Now().UTC()}
+		st.LastPreflight = &pg.PreflightMemo{TargetMajor: req.TargetMajor, HasFail: blocking, At: time.Now().UTC(),
+			Warnings: warnings(res.Checks)}
 	}); err != nil {
 		writeError(w, err)
 		return
@@ -336,8 +360,21 @@ func (s *Server) handleMajorUpgradeStart(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if !s.upgradeMu.TryLock() {
-		writeError(w, errUpgradeInProgress())
+	// The whole server is about to change: keep "indiepg db" and the panel's own
+	// database changes out until the job has ended.
+	unlock, err := s.lockWholeServer(ctx)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			unlock()
+		}
+	}()
+	if err := s.claimUpgrade(); err != nil {
+		writeError(w, err)
 		return
 	}
 	// A version upgrade restarts (minor) or replaces (major) the cluster under a
@@ -388,8 +425,11 @@ func (s *Server) handleMajorUpgradeStart(w http.ResponseWriter, r *http.Request)
 	}
 	s.audit(ctx, "pg_major_upgrade", fmt.Sprintf("%d->%d", current, req.TargetMajor), "success", "major upgrade started", "")
 
-	release = false
-	go s.runMajorUpgrade(current, req.TargetMajor)
+	release, started = false, true
+	go func() {
+		defer unlock()
+		s.runMajorUpgrade(current, req.TargetMajor, st.LastPreflight.Warnings)
+	}()
 
 	s.writeUpgradeStatus(w, http.StatusAccepted)
 }
@@ -411,8 +451,21 @@ func (s *Server) handleUpgradeFinalize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.upgradeMu.TryLock() {
-		writeError(w, errUpgradeInProgress())
+	// The whole server is about to change: keep "indiepg db" and the panel's own
+	// database changes out until the job has ended.
+	unlock, err := s.lockWholeServer(ctx)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			unlock()
+		}
+	}()
+	if err := s.claimUpgrade(); err != nil {
+		writeError(w, err)
 		return
 	}
 	release := true
@@ -457,8 +510,11 @@ func (s *Server) handleUpgradeFinalize(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(ctx, "pg_upgrade_finalize", fmt.Sprintf("drop %d", oldMajor), "success", "finalize started", "")
 
-	release = false
-	go s.runFinalize(oldMajor)
+	release, started = false, true
+	go func() {
+		defer unlock()
+		s.runFinalize(oldMajor)
+	}()
 
 	s.writeUpgradeStatus(w, http.StatusAccepted)
 }
@@ -480,8 +536,21 @@ func (s *Server) handleUpgradeRollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if !s.upgradeMu.TryLock() {
-		writeError(w, errUpgradeInProgress())
+	// The whole server is about to change: keep "indiepg db" and the panel's own
+	// database changes out until the job has ended.
+	unlock, err := s.lockWholeServer(ctx)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			unlock()
+		}
+	}()
+	if err := s.claimUpgrade(); err != nil {
+		writeError(w, err)
 		return
 	}
 	release := true
@@ -515,8 +584,11 @@ func (s *Server) handleUpgradeRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(ctx, "pg_upgrade_rollback", fmt.Sprintf("%d<-%d", fromMajor, toMajor), "success", "rollback started", "")
 
-	release = false
-	go s.runRollback(fromMajor, toMajor, oldPort)
+	release, started = false, true
+	go func() {
+		defer unlock()
+		s.runRollback(fromMajor, toMajor, oldPort)
+	}()
 
 	s.writeUpgradeStatus(w, http.StatusAccepted)
 }
@@ -557,7 +629,7 @@ func (s *Server) runMinorUpgrade(takeBackup bool) {
 // pg_upgradecluster, re-apply managed config, rebuild stats, update extensions,
 // smoke test, then land in pending-finalization. On any failure the old cluster
 // is preserved by design and the operation is recorded failed.
-func (s *Server) runMajorUpgrade(fromMajor, toMajor int) {
+func (s *Server) runMajorUpgrade(fromMajor, toMajor int, seen []string) {
 	ctx, cancel := upgradeWorkerContext()
 	defer cancel()
 	defer s.upgradeMu.Unlock()
@@ -569,6 +641,15 @@ func (s *Server) runMajorUpgrade(fromMajor, toMajor int) {
 		return
 	}
 	s.appendUpgradeLog("mandatory pgBackRest full backup completed")
+
+	// The databases went on changing since the operator read the checks, so they
+	// are repeated right before the upgrade.
+	s.upgradePhase("check", "repeating the checks")
+	if err := s.recheckUpgrade(ctx, fromMajor, toMajor, seen); err != nil {
+		s.failUpgradeOp(err)
+		return
+	}
+	s.appendUpgradeLog("checks repeated, nothing new")
 
 	// 2. pg_upgradecluster (copy). The old cluster is preserved on any failure.
 	s.upgradePhase("upgrade", "running pg_upgradecluster (this is the downtime window)")
@@ -770,12 +851,8 @@ func rollbackBackupError(fromMajor int, stanza string, cause error) error {
 // the same config self-heal + Backup entrypoint the backups page uses. It is the
 // mandatory gate for a major upgrade and the optional one for a minor upgrade.
 func (s *Server) upgradeBackup(ctx context.Context) error {
-	cfg, err := config.Load(ctx, s.store)
-	if err != nil {
-		return err
-	}
-	_, err = s.backups.BackupPrepared(ctx, backup.TypeFull, func(ctx context.Context) error {
-		_, cerr := s.ensureBackupConfigured(ctx, cfg)
+	_, err := s.backups.BackupPrepared(ctx, backup.TypeFull, func(ctx context.Context) error {
+		_, cerr := s.applySavedBackupConfig(ctx)
 		return cerr
 	})
 	return err
@@ -1000,6 +1077,79 @@ func validateUpgradeTarget(current, target int) error {
 		return core.ValidationError("target major %d must be newer than the current major %d", target, current)
 	}
 	return nil
+}
+
+// claimUpgrade takes upgradeMu for a version upgrade, its checks, its finalize or
+// its rollback. It is refused while a backup restore runs, which stops and
+// replaces the cluster; the restore is claimed under upgradeMu too, so the two can
+// never both start. It is also refused while settleStoppedImports works.
+func (s *Server) claimUpgrade() error {
+	if !s.upgradeMu.TryLock() {
+		return errUpgradeInProgress()
+	}
+	if s.restoreInFlight() {
+		s.upgradeMu.Unlock()
+		return core.ConflictError("a backup restore is running on this server").
+			WithHint("wait for the restore to finish, then try again")
+	}
+	// Mostly that takes a moment; a DROP DATABASE can take minutes.
+	for range 50 {
+		if !s.settling.Load() {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if s.settling.Load() {
+		s.upgradeMu.Unlock()
+		return core.ConflictError("the panel is removing what an import no longer needs").
+			WithHint("try again in a minute")
+	}
+	return nil
+}
+
+// warnings lists what the operator is told to look at before an upgrade.
+func warnings(checks pg.CheckSet) []string {
+	found := []string{}
+	for _, c := range checks {
+		if c.Status == pg.CheckWarn {
+			found = append(found, c.Title+": "+c.Message)
+		}
+	}
+	return found
+}
+
+// recheckUpgrade repeats the checks and stops if one fails, or warns of something
+// that the operator has not seen. Before that it finishes interrupted deletions. The
+// database of one could not get its name back in the new cluster: the mark that says
+// what it was called holds only in the cluster it was made in.
+func (s *Server) recheckUpgrade(ctx context.Context, fromMajor, toMajor int, seen []string) error {
+	if err := s.pg.FinishDeletions(ctx, ""); err != nil {
+		return core.ConflictError("an interrupted deletion of a database could not be finished, so the upgrade was not started: %v", err)
+	}
+	res, err := s.pg.MajorUpgradePreflight(ctx, fromMajor, toMajor)
+	if err != nil {
+		return core.InternalError("the checks could not be repeated right before the upgrade; nothing was changed").Wrap(err)
+	}
+	return nothingNew(res.Checks, seen)
+}
+
+func nothingNew(checks pg.CheckSet, seen []string) error {
+	var found []string
+	for _, c := range checks {
+		if c.Status == pg.CheckFail {
+			found = append(found, c.Title+": "+c.Message)
+		}
+	}
+	for _, w := range warnings(checks) {
+		if !slices.Contains(seen, w) {
+			found = append(found, w)
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return core.ConflictError("the checks found something new right before the upgrade, so nothing was changed: %s", strings.Join(found, "; ")).
+		WithHint("run the checks again, read what they say, then start the upgrade")
 }
 
 // errUpgradeInProgress is the typed refusal when an upgrade operation already

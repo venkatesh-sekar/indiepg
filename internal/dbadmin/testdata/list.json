@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "ok": true,
+  "command": "db list",
+  "changed": false,
+  "dry_run": false,
+  "data": {
+    "databases": [
+      {
+        "name": "shop",
+        "owner": "shop_owner",
+        "state": "ready",
+        "size_bytes": 7500000,
+        "connection_limit": -1,
+        "connections": 7,
+        "public_connect": false,
+        "extensions": [],
+        "logins": [
+          {
+            "name": "shop_app",
+            "kind": "app",
+            "managed": true
+          },
+          {
+            "name": "shop_readonly",
+            "kind": "readonly",
+            "managed": true
+          }
+        ],
+        "pooled": true
+      },
+      {
+        "name": "myapp",
+        "owner": "myapp_app",
+        "state": "foreign",
+        "size_bytes": 123456789,
+        "connection_limit": -1,
+        "connections": 7,
+        "public_connect": true,
+        "extensions": [
+          "pgcrypto"
+        ],
+        "logins": [
+          {
+            "name": "myapp_app",
+            "kind": "app",
+            "managed": false
+          },
+          {
+            "name": "myapp_readonly",
+            "kind": "readonly",
+            "managed": false
+          }
+        ],
+        "pooled": false
+      }
+    ],
+    "pooler": {
+      "enabled": true,
+      "port": 6432
+    }
+  },
+  "steps": [],
+  "warnings": [],
+  "confirm": null,
+  "error": null
+}

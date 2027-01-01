@@ -18,6 +18,7 @@ export type ErrorCode =
   | "exec"
   | "auth"
   | "locked"
+  | "partial"
   | "internal";
 
 /** Shape the server returns in a non-2xx JSON body. */
@@ -277,6 +278,7 @@ export interface RoleInfo {
   can_login: boolean;
   is_superuser: boolean;
   member_of?: string[];
+  unfinished_deletion?: string;
 }
 
 export interface ConnectionInfo {
@@ -298,6 +300,7 @@ export interface CreateRoleRequest {
 export interface CreateReadonlyUserRequest {
   username: string;
   database: string;
+  /** Empty, together with creator, for the whole database. */
   schema: string;
   /** Role expected to create future objects whose defaults should grant read access. */
   creator: string;
@@ -338,6 +341,30 @@ export interface GrantRequest {
 export interface DropRequest {
   /** The exact object name the operator typed to confirm. */
   confirm: string;
+}
+
+/** What deleting a database would do, from GET /databases/{name}/deletion. */
+export interface DatabaseDeletion {
+  database: string;
+  /** False if only logins or a pooler entry of an unfinished deletion are left. */
+  exists: boolean;
+  /** Object id of the database, 0 if it is gone. A later one of that name differs. */
+  oid: number;
+  connections: { login: string; count: number }[];
+  /** Made for exactly this database and used for nothing else. */
+  delete_logins: string[];
+  /** Stay; `reason` completes a sentence that starts with the name. */
+  keep_logins: { name: string; reason: string }[];
+  pooled: boolean;
+}
+
+export interface DropDatabaseRequest extends DropRequest {
+  /** Logins whose connections may be ended. Any other one stops the deletion. */
+  end_connections: string[];
+  /** Logins to delete with the database. Any other one stays. */
+  delete_logins: string[];
+  /** From the deletion that was shown. Any other database of that name stays. */
+  oid: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +638,10 @@ export interface PoolerEnableRequest {
   listen_addr?: string;
   listen_port?: number;
   confirm?: string;
+  /** What the form was loaded with. If it is no longer what the server has, the
+   *  request fails with 409 instead of undoing somebody else's change. */
+  loaded_roles?: string[];
+  loaded_databases?: string[];
 }
 
 /** pgbouncer.EnableResult — the outcome of turning the pooler on. */
@@ -800,6 +831,8 @@ export const CLUSTER_OVERWRITE_CONFIRM = "OVERWRITE";
  *  uses its own default TTL. */
 export interface CreateSessionRequest {
   database: string;
+  /** Restore with superuser rights, for this import only. Off when missing. */
+  trusted_source?: boolean;
 }
 
 /** POST /api/migrate/single-db — direct pull of one database. Needs no S3. */
@@ -809,6 +842,8 @@ export interface SingleDBMigrationRequest {
   overwrite: boolean;
   /** When overwrite is true, must equal target_database to authorize the drop. */
   confirm: string;
+  /** Restore with superuser rights, for this import only. Off when missing. */
+  trusted_source?: boolean;
 }
 
 /** POST /api/migrate/cluster — direct pull of every non-template database plus
@@ -817,8 +852,16 @@ export interface ClusterMigrationRequest {
   source: SourceConn;
   overwrite: boolean;
   exclude?: string[];
+  /** The name the source's own "postgres" database gets here. Without it that database
+   *  isn't imported, and the import stops if it holds anything and isn't excluded. */
+  postgres_as?: string;
+  /** Roles of this server that stand in for the source's roles of the same name.
+   *  Any other name that is taken stops the import before it writes. */
+  use_existing_roles?: string[];
   /** When overwrite is true, must equal CLUSTER_OVERWRITE_CONFIRM. */
   confirm: string;
+  /** Restore with superuser rights, for this import only. Off when missing. */
+  trusted_source?: boolean;
 }
 
 /** POST /api/migrate/sessions/{code}/export — join a session as the SOURCE and
@@ -1085,12 +1128,29 @@ export interface MigrationRecord {
   progress_total: number;
   bytes_total: number;
   error: string;
-  /** Remarks on a completed migration: who owns the imported data, attributes
-   * removed from migrated roles, a snapshot that could not be taken, ... */
+  /** Remarks on a migration: who owns the imported data, attributes removed from
+   * migrated roles, what the panel did after an import was stopped, ... */
   notes?: string[];
   row_counts_src: Record<string, number>;
   row_counts_tgt: Record<string, number>;
   created_at: string;
   updated_at: string;
   finished_at?: string | null;
+}
+
+/** A database that a stopped import left on this server. */
+export interface ImportLeftover {
+  oid: number;
+  /** "database": a copy the import did not finish, closed to every login.
+   *  "original": what the import replaced, still kept beside the copy.
+   *  "check": an empty copy that only tried out the tables; the import may be complete.
+   *  "empty": an empty database that a finished import replaced. */
+  kind: "database" | "original" | "check" | "empty";
+  /** Its name on the server now. */
+  database: string;
+  migration_id: number;
+  /** The name the import was to give, or had given, to its copy. */
+  target: string;
+  /** Where the original waits that an unfinished copy was to replace. */
+  original?: string;
 }

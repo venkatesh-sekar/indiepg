@@ -137,7 +137,15 @@ describe("PoolerPanel — enabled", () => {
     expect(update).toHaveBeenCalledWith({
       roles: ["app", "worker"], databases: ["appdb", "jobs"], profile: "mixed",
       listen_addr: "127.0.0.1", confirm: "",
+      loaded_roles: ["app"], loaded_databases: ["appdb"],
     });
+
+    // A second save starts from what the first one saved.
+    fireEvent.click(screen.getByRole("button", { name: "Save PgBouncer configuration" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith(expect.objectContaining({
+      loaded_roles: ["app", "worker"], loaded_databases: ["appdb", "jobs"],
+    })));
   });
 
   it("requires exposure confirmation and sends a specific external listener", async () => {
@@ -166,6 +174,7 @@ describe("PoolerPanel — enabled", () => {
     await waitFor(() => expect(update).toHaveBeenCalledWith({
       roles: ["app"], databases: ["appdb"], profile: "mixed",
       listen_addr: "10.0.0.5", confirm: "EXPOSE",
+      loaded_roles: ["app"], loaded_databases: ["appdb"],
     }));
   });
 
@@ -285,6 +294,8 @@ describe("PoolerPanel — disabled", () => {
       profile: "mixed",
       listen_addr: "127.0.0.1",
       confirm: "",
+      loaded_roles: [],
+      loaded_databases: [],
     });
   });
 
@@ -385,5 +396,40 @@ describe("PoolerPanel — disabling (enabled view)", () => {
     expect(onChanged).not.toHaveBeenCalled();
     // Dialog stays open so the operator can read the error.
     expect(screen.getByText("Disable the connection pooler?")).toBeInTheDocument();
+  });
+});
+
+describe("PoolerPanel, after a login and a database were deleted", () => {
+  const saved = status({ enabled: true, pooled_roles: ["app", "old_app"], databases: ["appdb", "olddb"] });
+
+  it("leaves the login out of the next save, says so, and keeps a database that may only be closed", async () => {
+    const save = vi.spyOn(api, "updatePooler").mockResolvedValue({} as never);
+    renderPanel({ status: saved });
+    expect(screen.getByText(/old_app: the login was deleted/)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /^olddb \(/ })).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Save PgBouncer configuration" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0][0]).toMatchObject({
+      roles: ["app"],
+      databases: ["appdb", "olddb"],
+      loaded_roles: ["app", "old_app"],
+      loaded_databases: ["appdb", "olddb"],
+    });
+  });
+
+  it("takes an unlisted database out when its box is unticked", async () => {
+    const save = vi.spyOn(api, "updatePooler").mockResolvedValue({} as never);
+    renderPanel({ status: saved });
+    fireEvent.click(screen.getByRole("checkbox", { name: /^olddb \(/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save PgBouncer configuration" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0][0]).toMatchObject({ databases: ["appdb"] });
+  });
+
+  it("keeps every saved entry while the lists are not there", () => {
+    renderPanel({ status: saved, roles: [], databases: [] });
+    expect(screen.queryByText(/was deleted/)).not.toBeInTheDocument();
   });
 });

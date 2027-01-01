@@ -107,6 +107,10 @@ interface TypedConfirmDialogProps {
   consequence?: ReactNode;
   confirmLabel?: string;
   busy?: boolean;
+  /** Keeps the action disabled although the name matches. */
+  blocked?: boolean;
+  /** Shown between the consequence and the name. */
+  children?: ReactNode;
   onConfirm: (typed: string) => void;
   onCancel: () => void;
 }
@@ -123,6 +127,8 @@ export function TypedConfirmDialog({
   consequence,
   confirmLabel = "Delete permanently",
   busy = false,
+  blocked = false,
+  children,
   onConfirm,
   onCancel,
 }: TypedConfirmDialogProps) {
@@ -150,6 +156,7 @@ export function TypedConfirmDialog({
           </AlertDialogDescription>
         </AlertDialogHeader>
         {consequence ? <Callout tone="danger">{consequence}</Callout> : null}
+        {children}
         <Field data-invalid={typed.length > 0 && !matches}>
           <FieldLabel htmlFor="typed-confirm-name">
             Type <code>{objectName}</code> to confirm
@@ -178,7 +185,7 @@ export function TypedConfirmDialog({
           </AlertDialogCancel>
           <AlertDialogAction
             variant="destructive"
-            disabled={!matches || busy}
+            disabled={!matches || busy || blocked}
             onClick={(e) => {
               e.preventDefault();
               onConfirm(typed);

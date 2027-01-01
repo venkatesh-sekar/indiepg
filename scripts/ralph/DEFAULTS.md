@@ -1,10 +1,10 @@
 # Best defaults — ported from the `sm` CLI
 
 These are the trusted Postgres / PgBouncer / pgBackRest defaults from the
-original `server-management` (`sm`) CLI. They encode deliberate "best default"
+original `sm` CLI, the panel's predecessor. They encode deliberate "best default"
 decisions for a single self-hosted box. Match them in indiepg unless there's a
 documented reason to deviate. Source of truth:
-`/primary01/git/server-management/src/sm/`.
+the source of that CLI (not in this repo); paths below are relative to it.
 
 ## Postgres tuning (host-sized) — `templates/postgresql/tuning.conf.j2`, `services/tuning.py`
 

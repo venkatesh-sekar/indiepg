@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
@@ -124,6 +125,27 @@ type poolerEnableRequest struct {
 	// Confirm must equal EXPOSE whenever the listener includes a non-loopback
 	// address. This security boundary is enforced server-side, not only by UI.
 	Confirm string `json:"confirm"`
+	// LoadedRoles and LoadedDatabases are the lists the page showed before the
+	// operator edited them. The request replaces both lists, so a page opened
+	// before "indiepg db" added a database would silently remove it again.
+	LoadedRoles     *[]string `json:"loaded_roles"`
+	LoadedDatabases *[]string `json:"loaded_databases"`
+}
+
+// checkStillCurrent refuses a request made from outdated lists, or from a page of
+// an older release, which does not say what it showed.
+func (req poolerEnableRequest) checkStillCurrent(saved pgbouncer.Settings) error {
+	same := func(loaded *[]string, now []string) bool {
+		if loaded == nil {
+			return len(now) == 0
+		}
+		return slices.Equal(slices.Sorted(slices.Values(*loaded)), slices.Sorted(slices.Values(now)))
+	}
+	if same(req.LoadedRoles, saved.Roles) && same(req.LoadedDatabases, saved.Databases) {
+		return nil
+	}
+	return core.ConflictError("the pooler's databases or logins have changed since this page was opened").
+		WithHint("nothing was changed; reload the page and make your change again")
 }
 
 const exposePoolerConfirm = "EXPOSE"
@@ -134,8 +156,8 @@ const exposePoolerConfirm = "EXPOSE"
 // the live Postgres max_connections, never the request, and the enable flag is
 // only persisted once the service is confirmed up (see pgbouncer.Manager.Enable).
 func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	s.extendForLongOperation(w) // installs pgbouncer via apt
+	ctx, cancel := s.changeContext(w, r, packageTimeout)
+	defer cancel()
 
 	var req poolerEnableRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -181,28 +203,35 @@ func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Size the pool against the live max_connections rather than trusting the
-	// client. CurrentTuning is best-effort: if Postgres is unreachable, Applied is
-	// nil and we cannot size the pool — refuse with a clear error rather than guess,
-	// since enabling installs and starts a service against that sizing.
-	tuning, err := s.pg.CurrentTuning(ctx)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if tuning.Applied == nil {
-		writeError(w, core.ConflictError("cannot enable the pooler while Postgres is unreachable").
-			WithHint("the pool is sized from Postgres' max_connections; start Postgres and try again"))
-		return
-	}
-
-	result, err := s.pooler.Enable(ctx, s.pg, s.store, pgbouncer.EnableParams{
-		RoleNames:        settings.Roles,
-		Databases:        settings.Databases,
-		ListenAddr:       settings.ListenAddr,
-		ListenPort:       settings.ListenPort,
-		PGMaxConnections: tuning.Applied.MaxConnections,
-		Profile:          settings.Profile,
+	result, err := locked(ctx, s, func() (pgbouncer.EnableResult, error) {
+		saved, err := pgbouncer.LoadSettings(ctx, s.store)
+		if err != nil {
+			return pgbouncer.EnableResult{}, err
+		}
+		if err := req.checkStillCurrent(saved); err != nil {
+			return pgbouncer.EnableResult{}, err
+		}
+		// Size the pool against the live max_connections rather than trusting the
+		// client, and only now, since a change that this one waited for may have set
+		// another. CurrentTuning is best-effort: if Postgres is unreachable, Applied is
+		// nil and we cannot size the pool — refuse with a clear error rather than guess,
+		// since enabling installs and starts a service against that sizing.
+		tuning, err := s.pg.CurrentTuning(ctx)
+		if err != nil {
+			return pgbouncer.EnableResult{}, err
+		}
+		if tuning.Applied == nil {
+			return pgbouncer.EnableResult{}, core.ConflictError("cannot enable the pooler while Postgres is unreachable").
+				WithHint("the pool is sized from Postgres' max_connections; start Postgres and try again")
+		}
+		return s.pooler.Enable(ctx, s.pg, s.store, pgbouncer.EnableParams{
+			RoleNames:        settings.Roles,
+			Databases:        settings.Databases,
+			ListenAddr:       settings.ListenAddr,
+			ListenPort:       settings.ListenPort,
+			PGMaxConnections: tuning.Applied.MaxConnections,
+			Profile:          settings.Profile,
+		})
 	})
 	if err != nil {
 		s.audit(ctx, "enable_pooler", "pgbouncer", "failure", "enable PgBouncer pooler failed", core.CodeOf(err))
@@ -221,9 +250,12 @@ func (s *Server) handlePoolerEnable(w http.ResponseWriter, r *http.Request) {
 // service is stopped before the flag is cleared (see pgbouncer.Manager.Disable),
 // so the panel never reports "off" while the pooler is still actually running.
 func (s *Server) handlePoolerDisable(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, changeTimeout)
+	defer cancel()
 
-	if err := s.pooler.Disable(ctx, s.store); err != nil {
+	if _, err := locked(ctx, s, func() (struct{}, error) {
+		return struct{}{}, s.pooler.Disable(ctx, s.store)
+	}); err != nil {
 		s.audit(ctx, "disable_pooler", "pgbouncer", "failure", "disable PgBouncer pooler failed", core.CodeOf(err))
 		writeError(w, err)
 		return

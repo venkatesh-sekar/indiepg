@@ -7,7 +7,6 @@ import (
 
 	"github.com/venkatesh-sekar/indiepg/internal/alert"
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
-	"github.com/venkatesh-sekar/indiepg/internal/config"
 	"github.com/venkatesh-sekar/indiepg/internal/scheduler"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
@@ -138,10 +137,6 @@ func (s *Server) registerBackupJob(name, spec string, t backup.Type) {
 // the self-heal ends, so a long backup never holds off imports.
 func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
 	return func(ctx context.Context) error {
-		cfg, err := config.Load(ctx, s.store)
-		if err != nil {
-			return err
-		}
 		gateCtx, cancelGate := context.WithTimeout(ctx, scheduledBackupGateWait)
 		release, ok := s.awaitBackupConfigGate(gateCtx)
 		cancelGate()
@@ -154,7 +149,7 @@ func (s *Server) scheduledBackup(t backup.Type) scheduler.JobFunc {
 		// Self-heal under the single-flight guard so an overlap is a clean skip.
 		res, err := s.backups.BackupPrepared(ctx, t, func(ctx context.Context) error {
 			defer release()
-			_, cerr := s.ensureBackupConfigured(ctx, cfg)
+			_, cerr := s.applySavedBackupConfig(ctx)
 			return cerr
 		})
 		if err != nil {

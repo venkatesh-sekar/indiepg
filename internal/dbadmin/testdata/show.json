@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "ok": true,
+  "command": "db show",
+  "changed": false,
+  "dry_run": false,
+  "data": {
+    "database": {
+      "name": "myapp",
+      "owner": "myapp_app",
+      "state": "foreign",
+      "size_bytes": 123456789,
+      "connection_limit": -1,
+      "connections": 7,
+      "public_connect": true,
+      "app_schemas": true,
+      "extensions": [
+        "pgcrypto"
+      ],
+      "logins": [
+        {
+          "name": "myapp_app",
+          "kind": "app",
+          "managed": false
+        },
+        {
+          "name": "myapp_readonly",
+          "kind": "readonly",
+          "managed": false
+        }
+      ],
+      "read_access": [
+        {
+          "login": "myapp_readonly",
+          "relations": 61,
+          "unreadable": 14,
+          "unreadable_schemas": [
+            "jobs"
+          ],
+          "creators_without_defaults": [
+            "myapp_app"
+          ],
+          "definer_functions": []
+        }
+      ],
+      "pooled": false
+    },
+    "connection": {
+      "port": 5432,
+      "pooler_port": 6432,
+      "pool_size": null
+    },
+    "backup": {
+      "scope": "server",
+      "last_success_at": "2026-01-02T03:04:05Z",
+      "last_type": "incr"
+    }
+  },
+  "steps": [],
+  "warnings": [
+    "myapp_readonly cannot read 14 relations (schema jobs): indiepg db update myapp --repair-read-access"
+  ],
+  "confirm": null,
+  "error": null
+}

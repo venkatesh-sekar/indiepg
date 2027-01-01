@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -20,6 +22,52 @@ func TestListDatabases_NotConnected(t *testing.T) {
 	_, err := m.ListDatabases(context.Background())
 	require.Error(t, err)
 	require.Equal(t, core.CodeInternal, core.CodeOf(err))
+}
+
+// failingList answers each query for the list with the next of these errors.
+type failingList struct {
+	queryier
+	errs []error
+}
+
+type failedRows struct {
+	pgx.Rows
+	err error
+}
+
+func (failedRows) Next() bool   { return false }
+func (failedRows) Close()       {}
+func (r failedRows) Err() error { return r.err }
+
+func (f *failingList) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	err := f.errs[0]
+	f.errs = f.errs[1:]
+	return failedRows{err: err}, nil
+}
+
+func TestListDatabases_DeletedMeanwhile(t *testing.T) {
+	gone, gone17, other := &pgconn.PgError{Code: "3D000"}, &pgconn.PgError{Code: "42704"}, &pgconn.PgError{Code: "57014"}
+	for name, tc := range map[string]struct {
+		errs []error
+		left int
+		want error
+	}{
+		"none":            {errs: []error{nil, nil}, left: 1},
+		"two in a row":    {errs: []error{gone, gone17, nil}},
+		"again and again": {errs: []error{gone, gone, gone, nil}, left: 1, want: gone},
+		"another error":   {errs: []error{other, nil}, left: 1, want: other},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := &failingList{errs: tc.errs}
+			_, err := listDatabases(context.Background(), q)
+			if tc.want == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.want)
+			}
+			require.Len(t, q.errs, tc.left)
+		})
+	}
 }
 
 func TestListTables_InvalidDatabase(t *testing.T) {

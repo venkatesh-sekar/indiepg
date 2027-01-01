@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
 )
 
 // RoleInfo describes one cluster role for the roles list.
@@ -12,13 +13,15 @@ type RoleInfo struct {
 	CanLogin    bool
 	IsSuperuser bool
 	MemberOf    []string
+	// UnfinishedDeletion is the deleted database that the role was to go with.
+	UnfinishedDeletion string
 }
 
 // listRolesSQL lists roles with their login/superuser flags and the group roles
 // each is a direct member of. PostgreSQL's pg_* defaults are excluded in SQL;
 // ListRoles also removes panel-protected roles so the UI cannot offer operator
 // actions that the backend must reject.
-const listRolesSQL = `
+var listRolesSQL = `
 SELECT r.rolname,
        r.rolcanlogin,
        r.rolsuper,
@@ -31,7 +34,8 @@ SELECT r.rolname,
            ORDER BY g.rolname
          ),
          '{}'
-       ) AS member_of
+       ) AS member_of,
+       COALESCE(` + admin.UnfinishedDeletion("r.oid") + `, '')
 FROM pg_catalog.pg_roles r
 WHERE r.rolname NOT LIKE 'pg\_%'
 ORDER BY r.rolname`
@@ -53,7 +57,7 @@ func (m *Manager) ListRoles(ctx context.Context) ([]RoleInfo, error) {
 	var out []RoleInfo
 	for rows.Next() {
 		var r RoleInfo
-		if err := rows.Scan(&r.Name, &r.CanLogin, &r.IsSuperuser, &r.MemberOf); err != nil {
+		if err := rows.Scan(&r.Name, &r.CanLogin, &r.IsSuperuser, &r.MemberOf, &r.UnfinishedDeletion); err != nil {
 			return nil, core.InternalError("pg: scanning role row").Wrap(err)
 		}
 		if reservedRoles[r.Name] {

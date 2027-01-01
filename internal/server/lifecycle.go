@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 )
 
 // installScriptURL is the canonical one-line installer. `indiepg update` re-runs
@@ -33,11 +35,14 @@ type UpdateOptions struct {
 	Version string
 	// Force reinstalls the target version even when it is already running.
 	Force bool
+	// StatePath is the panel's state file, used when the systemd unit names none.
+	StatePath string
 }
 
 // Update upgrades indiepg in place: it re-runs the release installer to download
 // and checksum-verify the requested (default: latest) binary over the existing
-// one, then restarts the systemd service so the new binary takes over.
+// one, then restarts the systemd service so the new binary takes over. When the panel
+// does not answer after that, the previous binary is put back, see binarySwap.
 //
 // Update is strictly a binary swap. It does NOT touch the admin password, the
 // panel config, or the PostgreSQL cluster — the installer's own `indiepg install`
@@ -87,7 +92,33 @@ func Update(ctx context.Context, opts UpdateOptions) error {
 	if err != nil {
 		return err
 	}
+	runner := exec.NewOSRunner(log, false)
+	hasService := systemctlAvailable() && serviceInstalled(ctx, runner)
+	var (
+		answers    func(context.Context) error
+		addressErr error
+	)
+	if hasService {
+		answers, addressErr = panelAnswers(ctx, systemdUnitPath, opts.StatePath)
+	}
+	binary := resolveExecPath()
+	release, err := lockUpdates(binary)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// Until the end: when the new version does not answer, the panel restarts again.
+	allowJobs, err := oplock.Updating(ctx, serviceStatePath(systemdUnitPath, opts.StatePath), oplock.DefaultWait)
+	if err != nil {
+		return err
+	}
+	defer allowJobs()
+	previous, err := keepBinary(binary)
+	if err != nil {
+		return err
+	}
 	fmt.Fprintln(os.Stdout, "indiepg: "+plan.message)
+	fmt.Fprintln(os.Stdout, "indiepg: until the new version runs, the previous one is kept as "+previous.path)
 
 	// Download + install the new binary with stdio wired to this terminal so the
 	// operator sees live progress and any checksum/verification output. This is a
@@ -100,25 +131,56 @@ func Update(ctx context.Context, opts UpdateOptions) error {
 	dl.Stdin, dl.Stdout, dl.Stderr = os.Stdin, os.Stdout, os.Stderr
 	dl.Env = append(os.Environ(), "INDIEPG_NO_INSTALL=1", "INDIEPG_VERSION="+target)
 	if err := dl.Run(); err != nil {
-		return core.ExecError("update: download/install of the new binary failed").Wrap(err)
+		failed := core.ExecError("update: download/install of the new binary failed").Wrap(err)
+		switch putBack, backErr := previous.afterFailedInstall(binary); {
+		case backErr != nil:
+			failed.Message += "; the previous binary could not be put back"
+			return failed.WithHint(fmt.Sprintf("put it back by hand: mv %s %s", previous.path, binary))
+		case putBack:
+			failed.Message += "; the previous binary was put back"
+		}
+		return failed
 	}
 
 	// Read back what actually landed on disk — the running process is still the
-	// OLD binary, so exec'ing the new one is the only way to confirm the swap.
-	installed := installedBinaryVersion(ctx, target)
+	// OLD binary, so exec'ing the new one is the only way to confirm the swap. The
+	// service keeps running as it is unless that is the version asked for.
+	installed, err := installedBinaryVersion(ctx, binary, target)
+	if err != nil {
+		var e *core.Error
+		switch backErr := previous.putBack(binary); {
+		case !errors.As(err, &e):
+		case backErr != nil:
+			e.Message += "; the previous binary could not be put back"
+			return e.WithHint(fmt.Sprintf("put it back by hand: mv %s %s", previous.path, binary))
+		default:
+			e.Message += "; the previous binary was put back"
+		}
+		return err
+	}
 
-	// Restart the service so it execs the freshly-installed binary. On a
-	// non-systemd host there is nothing to restart — the binary is in place and
-	// the operator restarts however they run `indiepg serve`.
-	if !systemctlAvailable() {
-		log.Warn("systemctl not found; binary updated — restart `indiepg serve` to apply")
+	// Restart the service so it execs the freshly-installed binary. Without a service
+	// there is nothing to restart — the binary is in place and the operator restarts
+	// however they run `indiepg serve`.
+	if !hasService {
+		previous.discardAll(binary)
+		log.Warn("no systemd service; binary updated — restart `indiepg serve` to apply")
 		announceUpdateSummary(false, current, installed)
 		return nil
 	}
-	runner := exec.NewOSRunner(log, false)
-	if _, err := runner.Run(ctx, exec.RunSpec{
-		Name: "systemctl", Args: []string{"restart", systemdServiceName}, Timeout: 60 * time.Second,
-	}); err != nil {
+	if addressErr != nil {
+		if _, err := runner.Run(ctx, exec.RunSpec{
+			Name: "systemctl", Args: []string{"restart", systemdServiceName}, Timeout: 60 * time.Second,
+		}); err != nil {
+			return err
+		}
+		return core.ExecError("update: indiepg %s is installed and the service was restarted, but it is unknown whether the panel answers: %s",
+			installed, reasonOf(addressErr)).
+			WithHint("check it: systemctl status " + systemdServiceName + "; the previous version is still there as " + previous.path).Wrap(addressErr)
+	}
+	fmt.Fprintln(os.Stdout, "indiepg: waiting for the panel to answer")
+	swap := binarySwap{runner: runner, binary: binary, previous: previous, from: current, to: installed, answers: answers}
+	if err := swap.activate(ctx); err != nil {
 		return err
 	}
 	log.Info("indiepg updated and service restarted", "service", systemdServiceName, "from", current, "to", installed)
@@ -219,37 +281,47 @@ func parseLatestTag(body []byte) (string, error) {
 	return tag, nil
 }
 
-// installedBinaryVersion best-effort reads the version of the binary now on disk
-// by exec'ing `indiepg version` on it. The running process is still the OLD
-// binary, so this is the only honest way to confirm what the swap produced. On
-// any failure it falls back to the version we asked the installer for.
-func installedBinaryVersion(ctx context.Context, fallback string) string {
-	bin := resolveExecPath()
-	if bin == "" {
-		return fallback
-	}
+// installedBinaryVersion reads the version of the binary now on disk by exec'ing
+// `indiepg version` on it, and returns an error unless it is the version asked for.
+func installedBinaryVersion(ctx context.Context, bin, want string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	out, err := osexec.CommandContext(ctx, bin, "version").Output()
 	if err != nil {
-		return fallback
+		return "", core.ExecError("update: %s does not run after the update; the service was not restarted and still runs the old version", bin).
+			WithHint("run the update again: sudo indiepg update --force --version " + want).Wrap(err)
 	}
-	if v := strings.TrimSpace(string(out)); v != "" {
-		return v
+	got := strings.TrimSpace(string(out))
+	if got != want {
+		return "", core.ExecError("update: %s is still version %s, not %s; the service was not restarted", bin, got, want).
+			WithHint("the installer writes to /usr/local/bin/indiepg, or to INDIEPG_BIN_DIR if that is set; it must be the binary that runs this command")
 	}
-	return fallback
+	return got, nil
 }
 
-// updateScript returns the shell pipeline that fetches and runs the installer,
-// preferring curl and falling back to wget. It errors when neither is present so
-// the failure is a clear, actionable message rather than an opaque `sh` error.
+// updateScript returns the shell script that fetches the installer, preferring curl
+// and falling back to wget, and runs it. A pipe would hide a failed download, since
+// a shell without input succeeds, so the installer goes to a private file first. It
+// errors when neither is present so the failure is a clear, actionable message
+// rather than an opaque `sh` error.
 func updateScript(haveCurl, haveWget bool) (string, error) {
+	var download string
 	switch {
 	case haveCurl:
-		return "curl -fsSL " + installScriptURL + " | sh", nil
+		download = `curl -fsSL -o "$installer" ` + installScriptURL
 	case haveWget:
-		return "wget -qO- " + installScriptURL + " | sh", nil
+		download = `wget -qO "$installer" ` + installScriptURL
 	default:
 		return "", core.ValidationError("update: need curl or wget on PATH to download the release")
 	}
+	return `set -eu
+installer="$(mktemp)"
+trap 'rm -f "$installer"' EXIT
+trap 'exit 1' HUP INT TERM
+` + download + `
+[ -s "$installer" ] || { echo "indiepg: error: the downloaded installer is empty" >&2; exit 1; }
+sh "$installer"
+`, nil
 }
 
 // haveExecutable reports whether name is found on PATH.
@@ -422,12 +494,14 @@ func announceUpdateSummary(serviceRestarted bool, from, to string) {
 		fmt.Fprintf(out, "  indiepg reinstalled at %s.\n", to)
 	}
 	if serviceRestarted {
-		out.WriteString("  The systemd service was restarted on the new version.\n")
+		out.WriteString("  The systemd service was restarted on the new version, and the panel answers.\n")
 	} else {
 		out.WriteString("  Restart it to apply:   indiepg serve\n")
 	}
 	out.WriteString("  Your admin password, config, and databases are unchanged.\n")
-	fmt.Fprintf(out, "  Now running:           %s\n", to)
+	if serviceRestarted {
+		fmt.Fprintf(out, "  Now running:           %s\n", to)
+	}
 	out.WriteString(banner + "\n\n")
 }
 

@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -128,7 +129,7 @@ ALTER ROLE "Postgres" WITH LOGIN;
 CREATE ROLE "postgres_app";
 GRANT "postgres_app" TO "Postgres";
 `
-	require.Equal(t, in, sanitized(in))
+	require.Equal(t, globalsHeader+in, sanitized(in))
 }
 
 func TestFilterGlobals_quotedIdentifierWithEscapedQuote(t *testing.T) {
@@ -155,7 +156,26 @@ func TestFilterGlobals_multiLineStatementDroppedWhole(t *testing.T) {
 func TestFilterGlobals_stringContentIsIgnored(t *testing.T) {
 	// A protected name inside a string literal is data, not a role reference.
 	in := `COMMENT ON ROLE app IS 'managed by indiepg_admin; was postgres';` + "\n"
-	require.Equal(t, in, sanitized(in))
+	require.Equal(t, globalsHeader+in, sanitized(in))
+}
+
+// The script is replayed under the settings its statements were checked with,
+// whatever the source wrote. The usual ones are not worth a note.
+func TestSanitizeGlobals_usesItsOwnSettings(t *testing.T) {
+	out, removed := sanitizeGlobals(`SET default_transaction_read_only = off;
+SET client_encoding = 'GBK';
+SET standard_conforming_strings = off;
+SET escape_string_warning = off;
+CREATE ROLE app;
+`)
+	rest, ok := strings.CutPrefix(out, globalsHeader)
+	require.True(t, ok, out)
+	require.Equal(t, "CREATE ROLE app;", strings.TrimSpace(rest))
+	require.Empty(t, removed.note())
+
+	out, removed = sanitizeGlobals("SET SESSION AUTHORIZATION app;\nSET role = app;\nCREATE ROLE app;\n")
+	require.Equal(t, "CREATE ROLE app;", strings.TrimSpace(strings.TrimPrefix(out, globalsHeader)))
+	require.Contains(t, removed.note(), "SET")
 }
 
 func TestGlobalsCreatedRoles(t *testing.T) {

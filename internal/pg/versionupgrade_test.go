@@ -3,6 +3,8 @@ package pg
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -93,6 +95,120 @@ func TestRollbackRejectsUnexpectedClusterStateBeforeChangingFiles(t *testing.T) 
 	require.Error(t, err)
 	require.Equal(t, core.CodeConflict, core.CodeOf(err))
 	require.Len(t, runner.Calls(), 1, "validation must happen before stop or config writes")
+}
+
+// rollbackFiles gives RollbackUpgrade both clusters' configurations to work on.
+func rollbackFiles(t *testing.T) (portOf func(major int) string) {
+	t.Helper()
+	root := clusterConfRoot
+	clusterConfRoot = t.TempDir()
+	t.Cleanup(func() { clusterConfRoot = root })
+	for major, port := range map[int]string{16: "5433", 17: "5432"} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(clusterConfPath(major)), 0o755))
+		require.NoError(t, os.WriteFile(clusterConfPath(major), []byte("port = "+port+"\n"), 0o644))
+	}
+	return func(major int) string {
+		data, err := os.ReadFile(clusterConfPath(major))
+		require.NoError(t, err)
+		return strings.TrimSpace(string(data))
+	}
+}
+
+// A new cluster that does not run is the case a rollback is for, and a lost record
+// of the parked port must not stand in the way.
+func TestRollbackWorksWithTheNewClusterDownOrThePortUnrecorded(t *testing.T) {
+	for name, tc := range map[string]struct{ status, port string }{
+		"running":       {"online", "5433"},
+		"down":          {"down", "5433"},
+		"port not kept": {"online", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			portOf := rollbackFiles(t)
+			runner := exec.NewFakeRunner()
+			runner.On("pg_lsclusters --no-header", exec.FakeResponse{Stdout: "16 main 5433 down postgres /var/lib/postgresql/16/main old.log\n17 main 5432 " + tc.status + " postgres /var/lib/postgresql/17/main new.log\n"})
+			runner.On("pg_ctlcluster 16 main start", exec.FakeResponse{})
+			if tc.status == "online" {
+				runner.On("pg_ctlcluster 17 main stop --force", exec.FakeResponse{})
+			} else {
+				runner.On("pg_ctlcluster 17 main stop --force", exec.FakeResponse{Err: errors.New("the cluster is not running")})
+			}
+			_, err := New(Options{Runner: runner}).RollbackUpgrade(context.Background(), 16, 17, tc.port)
+			require.NoError(t, err)
+			require.Equal(t, "port = 5432", portOf(16))
+			require.Equal(t, "port = 5433", portOf(17))
+		})
+	}
+}
+
+func TestRollbackRefusesClustersItCannotTellApart(t *testing.T) {
+	for name, clusters := range map[string]string{
+		"new cluster off the live port": "16 main 5433 down postgres /a old.log\n17 main 5434 online postgres /b new.log\n",
+		"unknown state":                 "16 main 5433 down postgres /a old.log\n17 main 5432 online,recovery postgres /b new.log\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			portOf := rollbackFiles(t)
+			runner := exec.NewFakeRunner()
+			runner.On("pg_lsclusters --no-header", exec.FakeResponse{Stdout: clusters})
+			_, err := New(Options{Runner: runner}).RollbackUpgrade(context.Background(), 16, 17, "")
+			require.Error(t, err)
+			require.Len(t, runner.Calls(), 1)
+			require.Equal(t, "port = 5433", portOf(16))
+		})
+	}
+}
+
+// flakyClusters fails the first reads of the cluster list.
+type flakyClusters struct {
+	*exec.FakeRunner
+	failures int
+}
+
+func (r *flakyClusters) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
+	if spec.Name == "pg_lsclusters" && r.failures > 0 {
+		r.failures--
+		return exec.RunResult{}, errors.New("try again")
+	}
+	return r.FakeRunner.Run(ctx, spec)
+}
+
+// The parked port is what a rollback needs, so one failed read after a finished
+// upgrade does not lose it.
+func TestUpgradeClusterReadsTheParkedPortAgain(t *testing.T) {
+	pause := clusterReadPause
+	clusterReadPause = 0
+	t.Cleanup(func() { clusterReadPause = pause })
+	list := exec.FakeResponse{Stdout: "16 main 5433 down postgres /var/lib/postgresql/16/main old.log\n17 main 5432 online postgres /var/lib/postgresql/17/main new.log\n"}
+	got, err := New(Options{Runner: &flakyClusters{exec.NewFakeRunner().On("pg_lsclusters --no-header", list), 2}}).
+		UpgradeCluster(context.Background(), 16, 17)
+	require.NoError(t, err)
+	require.Equal(t, "5433", got.OldPort)
+
+	_, err = New(Options{Runner: &flakyClusters{exec.NewFakeRunner().On("pg_lsclusters --no-header", list), clusterReadTries}}).
+		UpgradeCluster(context.Background(), 16, 17)
+	require.Error(t, err)
+}
+
+// Stop and start act on the cluster of the live port, also while a parked one of a
+// newer major is around and neither runs.
+func TestClusterControlUsesTheClusterOnTheLivePort(t *testing.T) {
+	for name, tc := range map[string]struct {
+		clusters string
+		want     int
+	}{
+		"rolled back, running":    {"16 main 5432 online postgres /a l\n17 main 5433 down postgres /b l\n", 16},
+		"rolled back, both down":  {"16 main 5432 down postgres /a l\n17 main 5433 down postgres /b l\n", 16},
+		"parked one running":      {"16 main 5432 down postgres /a l\n17 main 5433 online postgres /b l\n", 16},
+		"upgraded, both down":     {"16 main 5433 down postgres /a l\n17 main 5432 down postgres /b l\n", 17},
+		"another port":            {"16 main 5500 online postgres /a l\n17 main 5501 down postgres /b l\n", 16},
+		"another port, both down": {"16 main 5500 down postgres /a l\n17 main 5501 down postgres /b l\n", 17},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := exec.NewFakeRunner().On("pg_lsclusters --no-header", exec.FakeResponse{Stdout: tc.clusters})
+			got, err := New(Options{Runner: runner}).clusterMainMajor(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestParseOSReleaseCodename(t *testing.T) {

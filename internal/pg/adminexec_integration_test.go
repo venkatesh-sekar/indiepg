@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
 )
 
@@ -32,17 +34,17 @@ func TestAdminNewApp_Integration(t *testing.T) {
 	defer cancel()
 
 	plan := admin.NewAppPlan{
-		Database:      "athenacover",
-		OwnerRole:     "athenacover_owner",
-		ReadwriteUser: "athenacover_readwrite",
+		Database:      "storefront",
+		OwnerRole:     "storefront_owner",
+		ReadwriteUser: "storefront_readwrite",
 		ReadwritePass: "rwpass123",
-		ReadonlyUser:  "athenacover_readonly",
+		ReadonlyUser:  "storefront_readonly",
 		ReadonlyPass:  "ropass123",
 	}
 	dropAfter(t, []string{plan.Database}, []string{plan.ReadwriteUser, plan.ReadonlyUser, plan.OwnerRole})
 
 	// The actual reported bug: this used to fail with
-	// "must be member of role athenacover_owner", orphaning the owner role.
+	// "must be member of role storefront_owner", orphaning the owner role.
 	res, err := m.AdminNewApp(ctx, plan)
 	require.NoError(t, err, "provisioning a new app should succeed")
 	require.Nil(t, res.Data["warning"], "the panel read grant must succeed: %v", res.Data)
@@ -89,4 +91,27 @@ func TestAdminNewApp_Integration(t *testing.T) {
 	_, err = m.AdminNewApp(ctx, plan)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "already present")
+}
+
+// A command that waits for its turn must not take connections from the apps.
+func TestReleaseIdle_Integration(t *testing.T) {
+	m, ctx := integrationManager(t), testContext(t)
+	super := connectAs(t, "postgres", "postgres")
+	_, err := m.ReadPool().Exec(ctx, "SELECT 1")
+	require.NoError(t, err)
+	var pids []int
+	for _, pool := range []*pgxpool.Pool{m.ReadPool(), m.PrivPool()} {
+		var pid int
+		require.NoError(t, pool.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+		pids = append(pids, pid)
+	}
+	m.ReleaseIdle()
+	require.Eventually(t, func() bool {
+		var n int
+		require.NoError(t, super.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)", pids).Scan(&n))
+		return n == 0
+	}, 5*time.Second, 50*time.Millisecond)
+	_, err = m.PrivPool().Exec(ctx, "SELECT 1")
+	require.NoError(t, err, "the pool still works")
+	New(Options{Logger: core.Discard()}).ReleaseIdle()
 }

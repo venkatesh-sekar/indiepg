@@ -55,10 +55,12 @@ var projSanitize = regexp.MustCompile(`[^a-z0-9]+`)
 
 // Up starts a uniquely-named compose project and returns its handles. It:
 //   - generates a parallel-safe project name from the test name + random suffix,
-//   - `docker compose up -d` with the chosen panel image,
+//   - `docker compose create` with the chosen panel image, for as long as it takes,
+//   - `docker compose up -d`; from here on the limits count,
 //   - resolves the panel container id and the ephemeral host ports,
 //   - ensures the MinIO bucket exists,
-//   - waits for /readyz (preinstalled, or base unless SkipReadyWait),
+//   - waits for /readyz (preinstalled, or base unless SkipReadyWait) and, for the
+//     preinstalled panel, until it is connected to Postgres,
 //   - registers teardown (+ log dump on failure) on t.Cleanup.
 //
 // A failure in any step fails the test immediately (after best-effort teardown).
@@ -71,9 +73,6 @@ func Up(t *testing.T, opts Options) *Env {
 		image:   opts.Image,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
-
 	extraEnv := []string{
 		"PANEL_IMAGE=" + opts.Image.ref(),
 		"MINIO_ROOT_USER=" + MinIOAccessKey,
@@ -84,6 +83,20 @@ func Up(t *testing.T, opts Options) *Env {
 	// Register cleanup BEFORE `up`, so a partial start is still torn down.
 	t.Cleanup(e.Close)
 
+	// Creating the containers is Docker copying files, before any product code runs. How
+	// long it takes depends on the disk only, so it ends when Docker is done.
+	creating, created := context.WithCancel(context.Background())
+	defer created()
+	if deadline, ok := t.Deadline(); ok {
+		creating, created = context.WithDeadline(creating, deadline.Add(-time.Minute)) // room for Close
+		defer created()
+	}
+	if out, err := e.compose(creating, extraEnv, "create", "--remove-orphans"); err != nil {
+		t.Fatalf("compose create failed for project %s: %v\n%s", e.Project, err, out)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
 	if out, err := e.compose(ctx, extraEnv, "up", "-d", "--remove-orphans"); err != nil {
 		t.Fatalf("compose up failed for project %s: %v\n%s", e.Project, err, out)
 	}
@@ -133,8 +146,26 @@ func Up(t *testing.T, opts Options) *Env {
 		e.AwaitReady(90 * time.Second)
 		e.AwaitBackupSelfHeal()
 	}
+	if e.image == ImagePreinstalled {
+		if err := e.Panel.Login(AdminPassword); err != nil {
+			e.DumpLogs()
+			t.Fatalf("log in to the preinstalled panel: %v", err)
+		}
+		e.AwaitPanelConnected()
+	}
 
 	return e
+}
+
+// AwaitPanelConnected waits until the panel, which the test is logged in to, reads from
+// Postgres. /readyz does not say so: the panel serves at once and connects as soon as
+// Postgres is there.
+func (e *Env) AwaitPanelConnected() {
+	e.t.Helper()
+	Await(e.t, 90*time.Second, time.Second, "the panel's connection to Postgres", func() (bool, error) {
+		err := e.Panel.GET("/api/databases", nil)
+		return err == nil, err
+	})
 }
 
 // AwaitReady polls the panel's public /readyz until it reports ok or the timeout
@@ -187,7 +218,11 @@ const execCaptureTimeout = 15 * time.Minute
 func (e *Env) ExecCapture(argv ...string) (stdout, stderr string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), execCaptureTimeout)
 	defer cancel()
-	return dockerExec(ctx, e.panelContainer, "", argv...)
+	stdout, stderr, err = dockerExec(ctx, e.panelContainer, "", argv...)
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("stopped by the test after %s (is the disk under Docker's data too slow?): %w", execCaptureTimeout, err)
+	}
+	return stdout, stderr, err
 }
 
 // PanelContainer returns the resolved panel container id for ad-hoc docker exec.

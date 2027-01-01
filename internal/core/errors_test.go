@@ -58,3 +58,16 @@ func TestRequireConfirmation(t *testing.T) {
 	// Empty expected never confirms.
 	require.NotNil(t, RequireConfirmation("op", "", ""))
 }
+
+func TestPartialError(t *testing.T) {
+	err := PartialError("created %q, the pooler step failed", "myapp").WithHint("run it again")
+	if CodeOf(err) != CodePartial || CodePartial != "partial" {
+		t.Fatalf("code = %q, want partial", CodeOf(err))
+	}
+	if errors.Is(err, &Error{Code: CodeExec}) {
+		t.Fatal("a partial result must not look like a failed command")
+	}
+	if want := `partial: created "myapp", the pooler step failed`; err.Error() != want {
+		t.Fatalf("got %q, want %q", err.Error(), want)
+	}
+}

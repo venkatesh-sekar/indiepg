@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,7 +18,22 @@ import (
 // the calls it received so a test can assert ordering and arguments. The default
 // zero value behaves like a reachable, empty server.
 type fakeEngine struct {
-	mu sync.Mutex
+	steps    []string // calls that arrange who may use a database
+	failStep string   // the one of them that fails
+	lost     []string // what ObjectsLost answers
+	// What ViewContent, CheckLocale and LeftOut answer.
+	viewsHere, viewsThere map[string]MatView
+	viewsErr, localeErr   error
+	inPostgres, templates []string
+	inTemplate1           []string
+	details               *Details // the same for every database
+	detailsErr            error
+	checks                []string // what CheckRestore ("dump") and CheckSource were asked
+	checkErr              error
+	cleanups              int
+	targetErr             error
+	cleanupErr            error
+	mu                    sync.Mutex
 
 	versionErr error
 	version    string
@@ -47,8 +63,11 @@ type fakeEngine struct {
 	// hardenedRoles records the migrated roles passed to the hardening hook.
 	hardenedRoles   []string
 	restoredGlobals string
-	// roles are the role names ListRoles reports on the target.
-	roles    []string
+	// localGlobals is what DumpGlobals writes for the target.
+	localGlobals string
+	localNoPw    bool
+	// server is what ServerRoles reports.
+	server   ServerRoles
 	rolesErr error
 	// events records globals-replay / hardening order.
 	events       []string
@@ -86,11 +105,20 @@ type fakeEngine struct {
 
 	// oids are the databases' pg_database OIDs (assigned on first sight or on
 	// create, carried by a rename); invalid marks a database PostgreSQL flagged
-	// invalid; identityErr makes DatabaseIdentity fail.
+	// invalid, closed one that refuses connections; identityErr makes
+	// DatabaseIdentity fail.
 	oids        map[string]uint32
 	nextOID     uint32
 	invalid     map[string]bool
+	closed      map[string]bool
 	identityErr error
+	// shut marks databases that no login may connect to; opened lists what was opened
+	// again and what with. cluster is what ClusterID reports, per connection tag.
+	shut    map[string]bool
+	opened  []string
+	opening map[string][]string
+	openErr error
+	cluster map[string]string
 	// restoreHook, when set, replaces Restore's result (e.g. to model pg_restore
 	// --create creating the database, or a crash mid-restore).
 	restoreHook func(target string, opts RestoreOpts) error
@@ -101,6 +129,7 @@ type fakeEngine struct {
 
 	// recorded calls for assertions.
 	renames        [][2]string
+	renamedShut    []string // by RenameShut
 	reassigned     []string // "db->owner"
 	snapshots      []string // databases snapshotted
 	dumpOpts       []DumpOpts
@@ -139,7 +168,7 @@ func (f *fakeEngine) isExisting(name string) bool {
 	if v, ok := f.existing[name]; ok {
 		return v
 	}
-	return f.exists
+	return f.exists && !strings.HasPrefix(name, "indiepg_") // no leftovers by default
 }
 
 func (f *fakeEngine) setExisting(name string, v bool) {
@@ -151,6 +180,10 @@ func (f *fakeEngine) setExisting(name string, v bool) {
 
 func (f *fakeEngine) DatabaseSize(ctx context.Context, conn ConnInfo, name string) (int64, error) {
 	return f.sizes[name], f.sizeErr
+}
+
+func (f *fakeEngine) OpenTo(context.Context, ConnInfo, []string, []string) (open, logins []string, err error) {
+	return nil, nil, nil
 }
 
 func (f *fakeEngine) DatabaseOwner(ctx context.Context, conn ConnInfo, name string) (string, error) {
@@ -168,7 +201,92 @@ func (f *fakeEngine) AllowConnections(ctx context.Context, conn ConnInfo, name s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.allowed = append(f.allowed, name)
+	if f.allowErr == nil {
+		delete(f.closed, name)
+	}
 	return f.allowErr
+}
+
+// close makes a database refuse connections.
+func (f *fakeEngine) close(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed == nil {
+		f.closed = map[string]bool{}
+	}
+	f.closed[name] = true
+}
+
+func (f *fakeEngine) ViewContent(ctx context.Context, conn ConnInfo, database string, here bool) (map[string]MatView, error) {
+	if here {
+		return f.viewsHere, f.viewsErr
+	}
+	return f.viewsThere, nil
+}
+func (f *fakeEngine) FillViews(ctx context.Context, conn ConnInfo, database, dumpPath string) error {
+	return nil
+}
+func (f *fakeEngine) ClosedInDump(ctx context.Context, conn ConnInfo, dumpPath string) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeEngine) DatabaseFacts(ctx context.Context, conn ConnInfo, database string) (*databaseFacts, error) {
+	facts := &databaseFacts{}
+	facts.DB.Limit = -1
+	return facts, nil
+}
+func (f *fakeEngine) LimitConnections(ctx context.Context, conn ConnInfo, database string, limit int) error {
+	return nil
+}
+func (f *fakeEngine) CreateReplacement(ctx context.Context, conn ConnInfo, original, name, owner string) error {
+	return f.CreateDatabase(ctx, conn, name, owner)
+}
+func (f *fakeEngine) CheckLocale(ctx context.Context, from, tgt ConnInfo, database, _ string) error {
+	return f.localeErr
+}
+func (f *fakeEngine) LeftOut(ctx context.Context, src ConnInfo) (contents, added, templates []string, err error) {
+	return f.inPostgres, f.inTemplate1, f.templates, nil
+}
+func (f *fakeEngine) Details(ctx context.Context, conn ConnInfo, database string) (*Details, error) {
+	return f.details, f.detailsErr
+}
+
+func (f *fakeEngine) PrepareReplacement(ctx context.Context, conn ConnInfo, original, name string, trusted bool) error {
+	return f.access("prepare", original, name)
+}
+
+func (f *fakeEngine) OpenReplacement(ctx context.Context, conn ConnInfo, original, name string, held []string, trusted bool) error {
+	if err := f.access("open", original, name); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.shut, name)
+	return nil
+}
+
+func (f *fakeEngine) ObjectsLost(ctx context.Context, conn ConnInfo, original, name string) ([]string, error) {
+	return f.lost, f.access("lost", original, name)
+}
+
+func (f *fakeEngine) LikeNew(ctx context.Context, conn ConnInfo, name string) (bool, error) {
+	return len(f.lost) == 0, f.access("lost", name, "template1")
+}
+
+func (f *fakeEngine) Relations(context.Context, ConnInfo, string) ([]string, error) { return nil, nil }
+
+func (f *fakeEngine) SetDatabaseOwner(ctx context.Context, conn ConnInfo, name, owner string) error {
+	return f.access("owner", name, owner)
+}
+
+// access notes a step that arranges who may use a database.
+func (f *fakeEngine) access(step, a, b string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.steps = append(f.steps, step+" "+a+" "+b)
+	if step == f.failStep {
+		return core.ExecError("refused").WithDetail("stderr", "ERROR: "+step+" refused")
+	}
+	return nil
 }
 
 func (f *fakeEngine) RenameDatabase(ctx context.Context, conn ConnInfo, from, to string) error {
@@ -181,11 +299,119 @@ func (f *fakeEngine) RenameDatabase(ctx context.Context, conn ConnInfo, from, to
 	if f.renameErr != nil {
 		return f.renameErr
 	}
+	f.moveLocked(from, to)
+	return nil
+}
+
+// moveLocked gives a database another name. f.mu held.
+func (f *fakeEngine) moveLocked(from, to string) {
 	oid := f.oidLocked(from)
 	f.setExisting(from, false)
 	f.setExisting(to, true)
 	delete(f.oids, from)
 	f.oids[to] = oid
+	for _, state := range []map[string]bool{f.closed, f.shut, f.invalid} {
+		if state[from] {
+			delete(state, from)
+			state[to] = true
+		}
+	}
+}
+
+func (f *fakeEngine) ClusterID(ctx context.Context, conn ConnInfo) (string, error) {
+	if id, ok := f.cluster[f.connTag(conn)]; ok {
+		return id, nil
+	}
+	return f.connTag(conn) + "/1", nil
+}
+
+func (f *fakeEngine) DatabaseByOID(ctx context.Context, conn ConnInfo, oid uint32) (string, DBIdentity, error) {
+	f.mu.Lock()
+	name := ""
+	for n, o := range f.oids {
+		if o == oid && f.existing[n] {
+			name = n
+		}
+	}
+	f.mu.Unlock()
+	if name == "" {
+		return "", DBIdentity{}, f.identityErr
+	}
+	id, err := f.DatabaseIdentity(ctx, conn, name)
+	return name, id, err
+}
+
+// RenameExact shows in created under which name an import's own database ended up, and in
+// renames what was done to the others.
+func (f *fakeEngine) RenameShut(ctx context.Context, conn ConnInfo, from, to string, oid uint32) error {
+	f.mu.Lock()
+	f.renamedShut = append(f.renamedShut, to)
+	f.mu.Unlock()
+	return f.RenameExact(ctx, conn, from, to, oid)
+}
+
+func (f *fakeEngine) RenameExact(ctx context.Context, conn ConnInfo, from, to string, oid uint32) error {
+	if !importDBRE.MatchString(from) {
+		f.mu.Lock()
+		now := f.oidLocked(from)
+		f.mu.Unlock()
+		if now != oid {
+			f.renames = append(f.renames, [2]string{from, to})
+			return core.ExecError("this is another database")
+		}
+		return f.RenameDatabase(ctx, conn, from, to)
+	}
+	if f.onCall != nil {
+		f.onCall("name", to)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.existing[to] || f.oidLocked(from) != oid {
+		return core.ExecError("database exists or is another one")
+	}
+	f.moveLocked(from, to)
+	for i, name := range f.created {
+		if name == from {
+			f.created[i] = to
+		}
+	}
+	return nil
+}
+
+func (f *fakeEngine) DropExact(ctx context.Context, conn ConnInfo, name string, oid uint32) error {
+	f.mu.Lock()
+	now := f.oidLocked(name)
+	f.mu.Unlock()
+	if now != oid {
+		return core.ConflictError("not the database this import created")
+	}
+	return f.DropDatabase(ctx, conn, name)
+}
+
+func (f *fakeEngine) CloseDatabase(ctx context.Context, conn ConnInfo, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.shut == nil {
+		f.shut = map[string]bool{}
+	}
+	f.shut[name] = true
+	return nil
+}
+
+func (f *fakeEngine) OpenDatabase(ctx context.Context, conn ConnInfo, name string, access []string) error {
+	if f.onCall != nil {
+		f.onCall("open", name)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.openErr != nil {
+		return f.openErr
+	}
+	if f.opening == nil {
+		f.opening = map[string][]string{}
+	}
+	delete(f.shut, name)
+	f.opened, f.opening[name] = append(f.opened, name), access
 	return nil
 }
 
@@ -214,7 +440,11 @@ func (f *fakeEngine) DatabaseIdentity(ctx context.Context, conn ConnInfo, name s
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return DBIdentity{Exists: true, OID: f.oidLocked(name), Valid: !f.invalid[name]}, nil
+	return DBIdentity{Exists: true, OID: f.oidLocked(name), Valid: !f.invalid[name], Closed: f.closed[name], Open: !f.shut[name]}, nil
+}
+
+func (f *fakeEngine) Access(ctx context.Context, conn ConnInfo, database string) (access, error) {
+	return access{Owner: "app", Tables: 1}, nil
 }
 
 func (f *fakeEngine) ReassignRestoredObjects(ctx context.Context, conn ConnInfo, database, owner string) error {
@@ -318,6 +548,12 @@ func (f *fakeEngine) DumpGlobals(ctx context.Context, conn ConnInfo, outPath str
 	if f.globalsErr != nil {
 		return GlobalsDump{}, f.globalsErr
 	}
+	if conn.Local() {
+		if err := os.WriteFile(outPath, []byte(f.localGlobals), 0o600); err != nil {
+			return GlobalsDump{}, err
+		}
+		return GlobalsDump{NoRolePasswords: f.localNoPw}, nil
+	}
 	// Write a tiny file so RestoreGlobals' real engine os.ReadFile would succeed;
 	// the orchestrator only passes the path along so this is belt-and-suspenders.
 	if outPath != "" {
@@ -334,14 +570,14 @@ func (f *fakeEngine) RestoreGlobals(ctx context.Context, conn ConnInfo, path str
 	data, _ := os.ReadFile(path)
 	f.mu.Lock()
 	f.globalsRestore++
-	f.restoredGlobals = string(data)
+	f.restoredGlobals += string(data)
 	f.events = append(f.events, "restore-globals")
 	f.mu.Unlock()
 	return f.globalsRestoreErr
 }
 
-func (f *fakeEngine) ListRoles(ctx context.Context, conn ConnInfo) ([]string, error) {
-	return f.roles, f.rolesErr
+func (f *fakeEngine) ServerRoles(ctx context.Context, conn ConnInfo) (ServerRoles, error) {
+	return f.server, f.rolesErr
 }
 
 // hardener returns a panel-role hardening hook that records its call on f.
@@ -364,7 +600,43 @@ func (f *fakeEngine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targe
 	if hook != nil {
 		return hook(targetDatabase, opts)
 	}
+	if f.restoreErr == nil && opts.Create {
+		return f.createFrom(opts)
+	}
 	return f.restoreErr
+}
+
+// createFrom does what a restore that creates the database does first.
+func (f *fakeEngine) createFrom(opts RestoreOpts) error {
+	if f.onCall != nil {
+		f.onCall("create", opts.CreateAs)
+	}
+	f.mu.Lock()
+	f.setExisting(opts.CreateAs, true)
+	f.oidLocked(opts.CreateAs)
+	f.mu.Unlock()
+	return opts.OnCreated(context.Background())
+}
+
+func (f *fakeEngine) CheckRestore(ctx context.Context, conn ConnInfo, dumpPath string, opts RestoreOpts) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checks = append(f.checks, "dump")
+	return f.checkErr
+}
+
+func (f *fakeEngine) CheckSource(ctx context.Context, src, tgt ConnInfo, workDir, scratch string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checks = append(f.checks, src.Database)
+	return f.checkErr
+}
+
+func (f *fakeEngine) CleanupRestores(ctx context.Context, conn ConnInfo) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleanups++
+	return f.cleanupErr
 }
 
 func (f *fakeEngine) GrantPanelReadAccess(ctx context.Context, conn ConnInfo, database string) error {
@@ -386,6 +658,12 @@ func (f *fakeEngine) RowCounts(ctx context.Context, conn ConnInfo, database stri
 		return m, nil
 	}
 	return map[string]int64{}, nil
+}
+
+func (f *fakeEngine) CheckTarget(context.Context, ConnInfo) error { return f.targetErr }
+
+func (f *fakeEngine) CountTarget(ctx context.Context, conn ConnInfo, database string) (map[TableKey]int64, error) {
+	return f.RowCountsByTable(ctx, conn, database)
 }
 
 func (f *fakeEngine) RowCountsByTable(ctx context.Context, conn ConnInfo, database string) (map[TableKey]int64, error) {
@@ -604,8 +882,8 @@ func TestDirect_single_overwriteSwapsAndKeepsOwner(t *testing.T) {
 	require.Equal(t, [][2]string{{"appdb", ReplacedName("appdb")}}, eng.renames)
 	require.Equal(t, []string{"appdb"}, eng.created)
 	require.Equal(t, []string{"app"}, eng.createdOwners, "the replacement keeps the original's owner")
-	require.Equal(t, []string{"appdb->app"}, eng.reassigned)
 	require.Equal(t, []string{ReplacedName("appdb")}, eng.dropped, "the original is dropped only after verification")
+	require.Equal(t, []string{"prepare " + ReplacedName("appdb") + " appdb", "open " + ReplacedName("appdb") + " appdb"}, eng.steps)
 	require.True(t, eng.restoreOpts[0].NoOwner)
 	require.False(t, eng.restoreOpts[0].Clean)
 }
@@ -627,6 +905,51 @@ func TestDirect_single_overwriteRestoreFailurePutsOriginalBack(t *testing.T) {
 	require.False(t, eng.isExisting(ReplacedName("appdb")))
 }
 
+// Who may use the database is part of what an import has to get right: when it
+// can't be arranged, the original comes back and the reason is shown.
+func TestDirect_single_accessFailurePutsOriginalBack(t *testing.T) {
+	for _, tc := range []struct {
+		step               string
+		trusted, overwrite bool
+	}{{"prepare", false, true}, {"open", false, true}, {"owner", true, true}, {"lost", true, false}} {
+		t.Run(tc.step, func(t *testing.T) {
+			eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app", dumpInfo: DumpInfo{SizeBytes: 1}, failStep: tc.step}
+			o := newOrch(t, eng, nil, nil)
+			o.SetTrustedSource(tc.trusted)
+			job := Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "appdb", Overwrite: tc.overwrite}
+			err := o.Direct(context.Background(), job, &fakeRecorder{})
+			require.ErrorContains(t, err, "put back unchanged")
+			var ce *core.Error
+			require.ErrorAs(t, err, &ce)
+			require.Equal(t, "ERROR: "+tc.step+" refused", ce.Details["stderr"])
+			require.Equal(t, []string{"appdb"}, eng.dropped, "only the new database is dropped")
+			require.True(t, eng.isExisting("appdb"))
+		})
+	}
+}
+
+// A restore with superuser rights gets a new database that belongs to postgres,
+// even when the target exists and is empty. The owner gets it afterwards.
+func TestDirect_single_trustedNeverRestoresInPlace(t *testing.T) {
+	aside := ReplacedName("appdb")
+	job := Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "appdb"}
+	eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app", dumpInfo: DumpInfo{SizeBytes: 1}}
+	o := newOrch(t, eng, nil, nil)
+	o.SetTrustedSource(true)
+	require.NoError(t, o.Direct(context.Background(), job, &fakeRecorder{}))
+	require.Equal(t, []string{""}, eng.createdOwners)
+	require.Equal(t, []string{"lost " + aside + " appdb", "prepare " + aside + " appdb", "owner appdb app", "open " + aside + " appdb"}, eng.steps)
+
+	eng = &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app", dumpInfo: DumpInfo{SizeBytes: 1},
+		lost: []string{"function a()", "function b()", "function c()", "function d()", "function e()", "function f()", "function g()"}}
+	o = newOrch(t, eng, nil, nil)
+	o.SetTrustedSource(true)
+	err := o.Direct(context.Background(), job, &fakeRecorder{})
+	require.ErrorContains(t, err, "function e(), 2 more, and a dump marked as trusted")
+	require.ErrorContains(t, err, "put back unchanged")
+	require.Empty(t, eng.restoreOpts, "nothing is restored")
+}
+
 // A verification mismatch is also rolled back for an overwrite.
 func TestDirect_single_overwriteVerifyFailurePutsOriginalBack(t *testing.T) {
 	eng := &fakeEngine{
@@ -644,7 +967,7 @@ func TestDirect_single_overwriteVerifyFailurePutsOriginalBack(t *testing.T) {
 
 // A leftover from an interrupted overwrite is never clobbered: nothing changes.
 func TestDirect_single_overwriteRefusesWhenLeftoverExists(t *testing.T) {
-	eng := &fakeEngine{exists: true, dumpInfo: DumpInfo{SizeBytes: 1}}
+	eng := &fakeEngine{exists: true, existing: map[string]bool{ReplacedName("appdb"): true}, dumpInfo: DumpInfo{SizeBytes: 1}}
 	rec := &fakeRecorder{}
 	o := newOrch(t, eng, nil, nil)
 	job := Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "appdb", Overwrite: true}
@@ -669,14 +992,14 @@ func TestDirect_single_restoreFailureDropsCreatedTarget(t *testing.T) {
 
 // A pre-existing (empty) target that was not overwritten is never dropped.
 func TestDirect_single_restoreFailureKeepsPreExistingTarget(t *testing.T) {
-	eng := &fakeEngine{exists: true, dumpInfo: DumpInfo{SizeBytes: 1}, restoreErr: core.ExecError("pg_restore error: boom")}
+	eng := &fakeEngine{exists: true, lost: []string{"function public.f()"}, dumpInfo: DumpInfo{SizeBytes: 1}, restoreErr: core.ExecError("pg_restore error: boom")}
 	rec := &fakeRecorder{}
 	o := newOrch(t, eng, nil, nil)
 	err := o.Direct(context.Background(), Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "appdb"}, rec)
 	require.Error(t, err)
 	require.Empty(t, eng.created)
 	require.Empty(t, eng.dropped)
-	require.Contains(t, err.Error(), "left as is")
+	require.Contains(t, err.Error(), "part of the import can be in it")
 }
 
 func TestDirect_single_dumpFails(t *testing.T) {
@@ -749,7 +1072,7 @@ func TestDirect_cluster_happyPath(t *testing.T) {
 
 	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec))
 	require.True(t, rec.succeeded)
-	require.Equal(t, 1, eng.globalsDump, "globals must be dumped exactly once, first")
+	require.Equal(t, 2, eng.globalsDump, "the roles of both servers are compared")
 	require.Equal(t, 1, eng.globalsRestore, "globals must be replayed into the target exactly once")
 	require.Equal(t, []string{"appdb", "analytics"}, eng.dumps)
 	// Per-db restores all target the maintenance db with --create.
@@ -815,64 +1138,34 @@ func TestDirect_cluster_globalsFail(t *testing.T) {
 	require.Equal(t, 1, rec.failCount)
 }
 
-func TestDirect_cluster_nonEmptyTargetWithoutOverwrite(t *testing.T) {
-	// Without overwrite, a non-empty target database is a typed-name SafetyError
-	// before any restore touches it.
-	eng := &fakeEngine{
-		databases: []DatabaseSize{{Name: "appdb"}},
-		nonEmpty:  true,
-		dumpInfo:  DumpInfo{SizeBytes: 1},
-	}
-	rec := &fakeRecorder{}
-	o := newOrch(t, eng, nil, nil)
-	err := o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: false}, rec)
-	require.Error(t, err)
-	require.Equal(t, core.CodeSafety, core.CodeOf(err))
-	require.Empty(t, eng.dumps, "must not dump a database it would refuse to overwrite")
-	require.Empty(t, eng.restores)
-	require.Zero(t, eng.globalsRestore, "the per-db safety stop runs before globals are replayed")
-}
+// A role that is here already stops the import before anything is written, also when the
+// databases may be replaced, unless the operator chose to use it.
+func TestDirect_cluster_existingRoleStopsTheImport(t *testing.T) {
+	const globals = "CREATE ROLE app;\nALTER ROLE app WITH LOGIN PASSWORD 'x';\nCREATE ROLE postgres;\nCREATE ROLE fresh;\n"
+	for _, overwrite := range []bool{false, true} {
+		eng := &fakeEngine{
+			databases:    []DatabaseSize{{Name: "appdb"}},
+			globalsSQL:   globals,
+			localGlobals: "CREATE ROLE app;\nALTER ROLE app WITH LOGIN PASSWORD 'y';\n",
+			server:       ServerRoles{Roles: map[string]roleUse{"postgres": {Admin: true}, "app": {Owns: []string{"shop"}}}},
+		}
+		job := Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: overwrite}
+		rec := &fakeRecorder{}
+		err := newOrch(t, eng, nil, nil).Direct(context.Background(), job, rec)
+		require.Equal(t, core.CodeConflict, core.CodeOf(err))
+		require.Contains(t, err.Error(), `1 role(s) of the source already exist on this server, nothing was changed: "app" (another password`)
+		require.Contains(t, err.Error(), `owns here "shop"`)
+		require.NotContains(t, err.Error(), "'x'")
+		require.Zero(t, eng.globalsRestore)
+		require.Empty(t, eng.dumps)
+		require.Equal(t, 1, rec.failCount)
 
-// TestDirect_cluster_existingRolesWithoutOverwriteRefused is the P1-4 regression:
-// when source roles already exist locally and overwrite is not confirmed, the
-// migration is refused BEFORE any globals replay (which would reset their
-// passwords/attributes/memberships), naming the colliding roles.
-func TestDirect_cluster_existingRolesWithoutOverwriteRefused(t *testing.T) {
-	eng := &fakeEngine{
-		databases:  []DatabaseSize{{Name: "appdb"}},
-		globalsSQL: "CREATE ROLE app;\nALTER ROLE app WITH LOGIN PASSWORD 'x';\nCREATE ROLE postgres;\nCREATE ROLE fresh;\n",
-		roles:      []string{"postgres", "indiepg_admin", "indiepg_readonly", "app"},
+		job.ExistingRoles = []string{"app"}
+		require.NoError(t, newOrch(t, eng, nil, nil).Direct(context.Background(), job, &fakeRecorder{}))
+		require.NotContains(t, eng.restoredGlobals, "app")
+		require.Contains(t, eng.restoredGlobals, `CREATE ROLE "fresh";`)
+		require.Equal(t, []string{"fresh"}, eng.hardenedRoles)
 	}
-	rec := &fakeRecorder{}
-	o := newOrch(t, eng, nil, nil)
-	err := o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec)
-	require.Error(t, err)
-	require.Equal(t, core.CodeSafety, core.CodeOf(err))
-	require.Contains(t, err.Error(), "app")
-	require.NotContains(t, err.Error(), "postgres", "protected roles are filtered, never reported as collisions")
-	require.NotContains(t, err.Error(), "fresh")
-	require.Zero(t, eng.globalsRestore, "nothing may be replayed before the role-collision gate")
-	require.Empty(t, eng.dumps)
-	require.Equal(t, 1, rec.failCount)
-}
-
-// TestDirect_cluster_existingRolesWithOverwriteProceeds: the confirmed overwrite
-// covers resetting existing roles; the replayed globals are filtered and the
-// panel role hardening runs right after the replay.
-func TestDirect_cluster_existingRolesWithOverwriteProceeds(t *testing.T) {
-	eng := &fakeEngine{
-		databases:  []DatabaseSize{{Name: "appdb"}},
-		dumpInfo:   DumpInfo{SizeBytes: 1},
-		globalsSQL: "CREATE ROLE app;\nALTER ROLE postgres WITH PASSWORD 'src';\nGRANT app TO indiepg_readonly;\n",
-		roles:      []string{"app"},
-	}
-	rec := &fakeRecorder{}
-	o := newOrch(t, eng, nil, nil)
-	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn(), Overwrite: true}, rec))
-	require.Contains(t, eng.restoredGlobals, "CREATE ROLE app;")
-	require.NotContains(t, eng.restoredGlobals, "postgres")
-	require.NotContains(t, eng.restoredGlobals, "indiepg_readonly")
-	require.Equal(t, []string{"restore-globals", "harden"}, eng.events)
 }
 
 // TestDirect_cluster_hardenerAdoptsMigratedRoles: the source's own grant of a

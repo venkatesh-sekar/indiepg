@@ -4,11 +4,14 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/migrate"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 )
 
 // sourceConnRequest is the user-supplied source Postgres connection for a
@@ -43,6 +46,8 @@ type singleDBRequest struct {
 	TargetDatabase string            `json:"target_database"`
 	Overwrite      bool              `json:"overwrite"`
 	Confirm        string            `json:"confirm"`
+	// TrustedSource restores this one dump with superuser rights.
+	TrustedSource trustedFlag `json:"trusted_source"`
 }
 
 // clusterRequest drives a direct whole-cluster pull: every non-template source
@@ -53,11 +58,31 @@ type clusterRequest struct {
 	// Exclude names source databases to skip entirely (never dumped, dropped, or
 	// restored).
 	Exclude []string `json:"exclude"`
+	// PostgresAs is the name the source's database postgres gets here. Empty: it isn't
+	// imported, and if it holds anything it has to be excluded by name.
+	PostgresAs string `json:"postgres_as"`
+	// UseExistingRoles names roles of this server that stand in for the source's roles of
+	// the same name. Any other name that is taken stops the import before it writes.
+	UseExistingRoles []string `json:"use_existing_roles"`
 	// Confirm gates the most destructive operation in the feature: a whole-cluster
 	// overwrite drops EVERY matching local database. Because there is no single
 	// database name to echo, the operator must type the fixed sentinel
 	// clusterOverwriteConfirm ("OVERWRITE") to authorize it.
 	Confirm string `json:"confirm"`
+	// TrustedSource restores this one import with superuser rights.
+	TrustedSource trustedFlag `json:"trusted_source"`
+}
+
+// job is the import the request asks for.
+func (r clusterRequest) job(source migrate.ConnInfo) migrate.Job {
+	return migrate.Job{
+		Mode:             migrate.ModeCluster,
+		Source:           source,
+		Overwrite:        r.Overwrite,
+		ExcludeDatabases: r.Exclude,
+		PostgresAs:       r.PostgresAs,
+		ExistingRoles:    r.UseExistingRoles,
+	}
 }
 
 // clusterOverwriteConfirm is the fixed phrase an operator must type to authorize
@@ -69,6 +94,32 @@ const clusterOverwriteConfirm = "OVERWRITE"
 // named database. The 6-char code it returns is shared with the source panel.
 type createSessionRequest struct {
 	Database string `json:"database"`
+	// TrustedSource restores the dump of this one session with superuser rights.
+	// The receiving panel decides; the sending panel cannot ask for it.
+	TrustedSource trustedFlag `json:"trusted_source"`
+}
+
+// trustedFlag is the import option "trusted source": the dump is restored as the
+// Postgres superuser, so any code in it runs with full admin rights on the
+// database server. Only a literal JSON true turns it on; a missing, null or
+// malformed value is off. It belongs to one import and is never stored as a
+// setting.
+type trustedFlag bool
+
+// UnmarshalJSON never fails: a value it does not understand must not become
+// true, and the restricted import is the safe way to go on.
+func (f *trustedFlag) UnmarshalJSON(b []byte) error {
+	*f = trustedFlag(string(b) == "true")
+	return nil
+}
+
+// describe adds the option to the text that audit and history show, so that it
+// stays visible which imports ran with superuser rights.
+func (f trustedFlag) describe(summary string) string {
+	if !f {
+		return summary
+	}
+	return summary + " (trusted source)"
 }
 
 // exportSessionRequest joins an ssh-less session as the SOURCE and starts the
@@ -135,7 +186,7 @@ func (s *Server) handleMigrateSingleDB(w http.ResponseWriter, r *http.Request) {
 		TargetDatabase: req.TargetDatabase,
 		Overwrite:      req.Overwrite,
 	}
-	id, err := s.startDirectJob(ctx, job)
+	id, err := s.startDirectJob(ctx, job, req.TrustedSource)
 	if err != nil {
 		s.audit(ctx, "migrate_single_db", req.TargetDatabase, "failure", "could not record migration", core.CodeOf(err))
 		writeError(w, err)
@@ -143,7 +194,7 @@ func (s *Server) handleMigrateSingleDB(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(ctx, "migrate_single_db", req.TargetDatabase, "success",
-		migrationSummaryFor(migrate.ModeSingleDB, source.Redacted()), "")
+		req.TrustedSource.describe(migrationSummaryFor(migrate.ModeSingleDB, source.Redacted())), "")
 	writeData(w, http.StatusAccepted, migrateStartedResponse{ID: id, Status: string(migrate.StatusImporting)})
 }
 
@@ -161,7 +212,7 @@ func (s *Server) handleMigrateCluster(w http.ResponseWriter, r *http.Request) {
 	source := req.Source.toConnInfo()
 	// Cluster mode targets the whole instance, so no source database is required.
 	if err := validateDirectSource(source, false); err != nil {
-		s.audit(ctx, "migrate_cluster", source.Redacted(), "failure", "invalid source connection", core.CodeOf(err))
+		s.audit(ctx, "migrate_cluster", "", "failure", "invalid source connection", core.CodeOf(err))
 		writeError(w, err)
 		return
 	}
@@ -171,6 +222,22 @@ func (s *Server) handleMigrateCluster(w http.ResponseWriter, r *http.Request) {
 	for _, name := range req.Exclude {
 		if err := core.ValidateCatalogName(name, "excluded database"); err != nil {
 			s.audit(ctx, "migrate_cluster", source.Redacted(), "failure", "invalid excluded database", core.CodeOf(err))
+			writeError(w, err)
+			return
+		}
+	}
+
+	if req.PostgresAs != "" {
+		if err := core.ValidateCatalogName(req.PostgresAs, "database"); err != nil {
+			s.audit(ctx, "migrate_cluster", source.Redacted(), "failure", "invalid name for the database postgres", core.CodeOf(err))
+			writeError(w, err)
+			return
+		}
+	}
+
+	for _, name := range req.UseExistingRoles {
+		if err := core.ValidateCatalogName(name, "role"); err != nil {
+			s.audit(ctx, "migrate_cluster", source.Redacted(), "failure", "invalid role name", core.CodeOf(err))
 			writeError(w, err)
 			return
 		}
@@ -190,13 +257,7 @@ func (s *Server) handleMigrateCluster(w http.ResponseWriter, r *http.Request) {
 
 	// The target (this panel's local Postgres) is resolved inside the worker; see
 	// the single-db handler for why.
-	job := migrate.Job{
-		Mode:             migrate.ModeCluster,
-		Source:           source,
-		Overwrite:        req.Overwrite,
-		ExcludeDatabases: req.Exclude,
-	}
-	id, err := s.startDirectJob(ctx, job)
+	id, err := s.startDirectJob(ctx, req.job(source), req.TrustedSource)
 	if err != nil {
 		s.audit(ctx, "migrate_cluster", source.Redacted(), "failure", "could not record migration", core.CodeOf(err))
 		writeError(w, err)
@@ -204,7 +265,7 @@ func (s *Server) handleMigrateCluster(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(ctx, "migrate_cluster", source.Redacted(), "success",
-		migrationSummaryFor(migrate.ModeCluster, source.Redacted()), "")
+		req.TrustedSource.describe(migrationSummaryFor(migrate.ModeCluster, source.Redacted())), "")
 	writeData(w, http.StatusAccepted, migrateStartedResponse{ID: id, Status: string(migrate.StatusImporting)})
 }
 
@@ -225,18 +286,43 @@ func importTargetKey(job migrate.Job) string {
 // It first claims the target database in the process-local admission gate so a
 // second import into the same local target (any mode) is rejected rather than racing
 // the restore; the spawned worker releases the claim when it exits.
-func (s *Server) startDirectJob(ctx context.Context, job migrate.Job) (int64, error) {
+func (s *Server) startDirectJob(ctx context.Context, job migrate.Job, trusted trustedFlag) (int64, error) {
+	// The lock covers the moment the import is recorded: a change to the same
+	// database either ends before that, or sees the record and refuses. Only an
+	// import of the whole server keeps it until the end. An update of indiepg, which
+	// would end the import half way, stays out until the end of any import.
+	allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, 0)
+	if err != nil {
+		return 0, err
+	}
+	unlock, err := s.lockWholeServer(ctx)
+	if err != nil {
+		allowUpdates()
+		return 0, err
+	}
 	target := importTargetKey(job)
 	if err := s.claimImport(ctx, target, directTargetLabel(job)); err != nil {
+		unlock()
+		allowUpdates()
 		return 0, err
 	}
 	rec := storeMigrationRecord(job)
+	rec.SourceSummary = trusted.describe(rec.SourceSummary)
 	id, err := s.store.InsertMigration(ctx, rec)
 	if err != nil {
 		s.releaseImportTarget(target)
+		unlock()
+		allowUpdates()
 		return 0, err
 	}
-	go s.runDirectJob(id, job)
+	if job.Mode != migrate.ModeCluster {
+		unlock()
+	}
+	go func() {
+		defer allowUpdates()
+		defer unlock()
+		s.runDirectJob(id, job, trusted)
+	}()
 	return id, nil
 }
 
@@ -319,7 +405,7 @@ func (s *Server) handleCreateMigrationSession(w http.ResponseWriter, r *http.Req
 	// before the S3 write means a busy-target refusal cannot orphan a session. The
 	// worker releases the claim when it exits (after import or TTL).
 	if err := s.claimImport(ctx, req.Database, req.Database); err != nil {
-		s.audit(ctx, "migrate_session_create", req.Database, "failure", "target busy", core.CodeOf(err))
+		s.audit(ctx, "migrate_session_create", req.Database, "failure", "target busy or refused", core.CodeOf(err))
 		writeError(w, err)
 		return
 	}
@@ -349,6 +435,9 @@ func (s *Server) handleCreateMigrationSession(w http.ResponseWriter, r *http.Req
 	}()
 
 	rec := sessionMigrationRecord(sess.Code, sess.Database)
+	if req.TrustedSource {
+		rec.SourceSummary = req.TrustedSource.describe("session " + sess.Code)
+	}
 	id, err := s.store.InsertMigration(ctx, rec)
 	if err != nil {
 		s.audit(ctx, "migrate_session_create", req.Database, "failure", "could not record migration", core.CodeOf(err))
@@ -358,11 +447,12 @@ func (s *Server) handleCreateMigrationSession(w http.ResponseWriter, r *http.Req
 
 	// The target side waits for the source to export, then imports. It resolves
 	// the local target Postgres itself so the request returns immediately.
-	go s.runImportWorker(id, sess.Code, sess.Database)
+	go s.runImportWorker(id, sess.Code, sess.Database, req.TrustedSource)
 	targetClaimHeld = false // the worker now owns the claim
 	sessionCreated = false  // the worker now owns the session lifecycle
 
-	s.audit(ctx, "migrate_session_create", sess.Code, "success", "ssh-less target session created", "")
+	s.audit(ctx, "migrate_session_create", sess.Code, "success",
+		req.TrustedSource.describe("ssh-less target session created"), "")
 	writeData(w, http.StatusCreated, sess)
 }
 
@@ -613,10 +703,16 @@ func errMigrationInFlight() error {
 }
 
 // claimImport claims a local import target like claimImportTarget, but first
+// refuses a target that no import may write to (see admitImportTarget). It also
 // refuses while a PostgreSQL version upgrade is running or awaits finalize /
 // rollback, and reports a running backup restore distinctly. Holding upgradeMu
 // for the claim makes it atomic with the upgrade handlers' in-flight check.
 func (s *Server) claimImport(ctx context.Context, target, label string) error {
+	if target != clusterImportTarget {
+		if err := s.admitImportTarget(ctx, target); err != nil {
+			return err
+		}
+	}
 	if !s.upgradeMu.TryLock() {
 		return core.ConflictError("a PostgreSQL version upgrade is running on this server").
 			WithHint("wait for the upgrade to finish before starting a migration")
@@ -660,6 +756,12 @@ func validateDirectSource(c migrate.ConnInfo, requireDatabase bool) error {
 		return core.ValidationError("source host is required").
 			WithHint("enter the source Postgres host (and port/credentials) to pull from")
 	}
+	if err := validateSourceHost(c.Host); err != nil {
+		return err
+	}
+	if strings.Contains(c.User, "://") || strings.Contains(c.Database, "://") {
+		return errConnectionString()
+	}
 	if requireDatabase {
 		if c.Database == "" {
 			return core.ValidationError("source database is required")
@@ -681,6 +783,23 @@ func validateDirectSource(c migrate.ConnInfo, requireDatabase bool) error {
 		return err
 	}
 	return nil
+}
+
+// validateSourceHost rejects anything but a host name or address. The host is stored
+// and shown with the job, and a pasted connection string would carry its password
+// there. For the same reason the message does not repeat the value.
+func validateSourceHost(host string) error {
+	for _, r := range host {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(`/@=?#&'"\`, r) {
+			return errConnectionString()
+		}
+	}
+	return nil
+}
+
+func errConnectionString() error {
+	return core.ValidationError("source host, user and database must be plain values, not a connection string").
+		WithHint("enter only the host name or IP address as host, and the user, password and database in their own fields")
 }
 
 // validateSourcePort rejects a non-numeric or out-of-range source port. The port

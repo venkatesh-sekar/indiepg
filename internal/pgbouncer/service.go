@@ -213,7 +213,8 @@ func (m *Manager) IsRunning(ctx context.Context) (bool, error) {
 		Timeout: 30 * time.Second,
 	})
 	switch out := strings.TrimSpace(res.Stdout); {
-	case out == "active":
+	case out == "active", out == "reloading":
+		// "reloading" is active too: PgBouncer reports it while it reads its files again.
 		return true, nil
 	case out != "":
 		// A reported state ("inactive"/"failed"/"activating") is a definitive answer

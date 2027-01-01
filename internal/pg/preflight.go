@@ -338,6 +338,15 @@ func (m *Manager) MajorUpgradePreflight(ctx context.Context, fromMajor, toMajor 
 			"every installed extension has a build for the target major"))
 	}
 
+	// Warnings, only when they apply: pg_upgrade rebuilds every definition as the
+	// superuser, which evaluates the functions some definitions call.
+	if app, opaque, err := m.databasesWithDefinitionFunctions(ctx); err != nil {
+		out.Checks = append(out.Checks, warn("definition_functions", "Functions in table definitions",
+			"could not verify which functions table definitions call", err.Error()))
+	} else {
+		out.Checks = append(out.Checks, definitionFunctionChecks(app, opaque)...)
+	}
+
 	// Check: no prepared transactions (pg_upgrade refuses them).
 	if n, err := m.scalarCount(ctx, "SELECT count(*) FROM pg_prepared_xacts"); err != nil {
 		out.Checks = append(out.Checks, fail("prepared_xacts", "No prepared transactions",
@@ -397,22 +406,24 @@ func (m *Manager) scalarCount(ctx context.Context, sql string) (int, error) {
 	return n, nil
 }
 
-// listDatabaseNames returns the names of every non-template, connectable
-// database via the peer-auth superuser psql path (so it works without the pgx
-// pools — e.g. mid-upgrade when they are being reconnected).
+// listDatabaseNames returns the exact name of every connectable database, template
+// databases included: pg_upgrade carries those over as well. It uses the peer-auth
+// superuser psql path, so it works without the pgx pools — e.g. mid-upgrade when
+// they are being reconnected.
 func (m *Manager) listDatabaseNames(ctx context.Context) ([]string, error) {
-	out, err := m.runPsql(ctx, defaultConnectDatabase,
-		"SELECT datname FROM pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname")
-	if err != nil {
-		return nil, err
-	}
 	var names []string
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			names = append(names, line)
-		}
-	}
-	return names, nil
+	err := m.queryJSON(ctx, defaultConnectDatabase,
+		"SELECT coalesce(json_agg(datname ORDER BY datname), '[]') FROM pg_database WHERE datallowconn", &names)
+	return names, err
+}
+
+// addedExtensions returns the exact names of the extensions installed in one
+// database, without the always-present plpgsql.
+func (m *Manager) addedExtensions(ctx context.Context, database string) ([]string, error) {
+	var names []string
+	err := m.queryJSON(ctx, database,
+		"SELECT coalesce(json_agg(extname ORDER BY extname), '[]') FROM pg_extension WHERE extname <> 'plpgsql'", &names)
+	return names, err
 }
 
 // installedExtensions returns the sorted, de-duplicated set of extensions
@@ -425,14 +436,12 @@ func (m *Manager) installedExtensions(ctx context.Context) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	for _, db := range dbs {
-		out, err := m.runPsql(ctx, db, "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'")
+		names, err := m.addedExtensions(ctx, db)
 		if err != nil {
 			return nil, core.InternalError("pg: listing extensions in database %q", db).Wrap(err)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				seen[line] = true
-			}
+		for _, name := range names {
+			seen[name] = true
 		}
 	}
 	exts := make([]string, 0, len(seen))
@@ -441,6 +450,82 @@ func (m *Manager) installedExtensions(ctx context.Context) ([]string, error) {
 	}
 	sort.Strings(exts)
 	return exts, nil
+}
+
+// definitionFunctionsSQL looks at the definitions PostgreSQL evaluates while they
+// are created: generated columns, partition keys and the checks of domains. It
+// follows the recorded dependencies from there through functions, operators,
+// operator classes and types, and counts
+//
+//   - app: functions and operators an app can change, because their owner can log
+//     in or has members that are no superusers. A predefined role
+//     (pg_database_owner) has members that are not recorded.
+//   - opaque: other functions whose body is text. PostgreSQL does not record what
+//     such a body calls.
+//
+// It reads the catalog only. UNION drops what was already found, so a cycle ends.
+const definitionFunctionsSQL = "WITH RECURSIVE reach(classid, objid) AS (" +
+	"(SELECT 'pg_class'::regclass::oid, oid FROM pg_class WHERE relkind = 'p' " +
+	"UNION ALL SELECT 'pg_attrdef'::regclass::oid, f.oid FROM pg_attrdef f JOIN pg_attribute a " +
+	"ON a.attrelid = f.adrelid AND a.attnum = f.adnum WHERE a.attgenerated <> '' " +
+	"UNION ALL SELECT 'pg_constraint'::regclass::oid, oid FROM pg_constraint WHERE contypid <> 0) " +
+	"UNION SELECT d.refclassid, d.refobjid FROM reach r JOIN pg_depend d ON d.classid = r.classid AND d.objid = r.objid " +
+	"WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_operator'::regclass, 'pg_opclass'::regclass, 'pg_opfamily'::regclass, 'pg_type'::regclass)), " +
+	"called AS (" +
+	"SELECT p.proowner AS owner, p.prosqlbody IS NULL AND l.lanname NOT IN ('internal', 'c') AND NOT EXISTS (" +
+	"SELECT 1 FROM pg_depend e WHERE e.classid = r.classid AND e.objid = r.objid AND e.deptype = 'e') AS is_text " +
+	"FROM reach r JOIN pg_proc p ON r.classid = 'pg_proc'::regclass AND p.oid = r.objid JOIN pg_language l ON l.oid = p.prolang " +
+	"UNION ALL SELECT o.oprowner, false FROM reach r JOIN pg_operator o ON r.classid = 'pg_operator'::regclass AND o.oid = r.objid), " +
+	"judged AS (" +
+	"SELECT c.is_text, NOT w.rolsuper AND (w.rolcanlogin OR w.oid < 16384 OR EXISTS (" +
+	"SELECT 1 FROM pg_auth_members g JOIN pg_roles u ON u.oid = g.member WHERE g.roleid = w.oid AND NOT u.rolsuper)) AS by_app " +
+	"FROM called c JOIN pg_roles w ON w.oid = c.owner) " +
+	"SELECT json_build_object('app', count(*) FILTER (WHERE by_app), 'opaque', count(*) FILTER (WHERE is_text AND NOT by_app)) FROM judged"
+
+// databasesWithDefinitionFunctions returns the databases definitionFunctionsSQL
+// finds something in: those an app can change functions in, and those that only
+// have functions with a text body.
+func (m *Manager) databasesWithDefinitionFunctions(ctx context.Context) (app, opaque []string, err error) {
+	dbs, err := m.listDatabaseNames(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, db := range dbs {
+		var found struct{ App, Opaque *int }
+		if err := m.queryJSON(ctx, db, definitionFunctionsSQL, &found); err != nil {
+			return nil, nil, core.InternalError("pg: reading table definitions in database %q", db).Wrap(err)
+		}
+		if found.App == nil || found.Opaque == nil {
+			return nil, nil, core.InternalError("pg: no counts for the table definitions in database %q", db)
+		}
+		switch {
+		case *found.App > 0:
+			app = append(app, db)
+		case *found.Opaque > 0:
+			opaque = append(opaque, db)
+		}
+	}
+	return app, opaque, nil
+}
+
+// definitionFunctionChecks turns databasesWithDefinitionFunctions into warnings.
+// The advice must not raise anybody's rights: a SECURITY DEFINER function runs with
+// the rights of its owner, so a function never goes to a superuser.
+func definitionFunctionChecks(app, opaque []string) []Check {
+	const title = "Functions in table definitions"
+	var checks []Check
+	if len(app) > 0 {
+		checks = append(checks, warn("definition_functions", title,
+			"generated columns, partition keys or domain checks call functions an app can change, and the upgrade runs them as the superuser; databases: "+strings.Join(app, ", "),
+			"before upgrading, read these functions and everything they call, then give them to a role that no app can use "+
+				"(CREATE ROLE … NOLOGIN, without superuser or members). Do not give them to postgres: a SECURITY DEFINER function runs with the rights of its owner"))
+	}
+	if len(opaque) > 0 {
+		checks = append(checks, warn("definition_function_bodies", title,
+			"generated columns, partition keys or domain checks call functions whose body PostgreSQL stores as text, so what they call in turn is not known; the upgrade runs them as the superuser; databases: "+strings.Join(opaque, ", "),
+			"before upgrading, read these functions and make sure they call nothing an app can change"))
+	}
+	return checks
 }
 
 // portListening reports whether anything is listening on the given TCP port via

@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/dbmodel"
 	"github.com/venkatesh-sekar/indiepg/internal/pg/admin"
 )
 
@@ -102,18 +104,47 @@ func (m *Manager) runStmtPriv(ctx context.Context, stmt string) (string, error) 
 	if pool == nil {
 		return "", notConnected()
 	}
+	return runStmt(ctx, pool, stmt)
+}
+
+func runStmt(ctx context.Context, pool *pgxpool.Pool, stmt string) (string, error) {
 	if _, err := pool.Exec(ctx, stmt); err != nil {
 		return "", core.ExecError("admin statement failed: %s", firstLine(redactPasswordLiteral(err.Error())))
 	}
 	return redactPasswordLiteral(stmt), nil
 }
 
+// createDatabase runs one CREATE DATABASE and waits a moment for sessions in
+// template1 to go away.
+func (m *Manager) createDatabase(ctx context.Context, pool *pgxpool.Pool, name, stmt string) error {
+	return admin.CreateFromTemplate(ctx, name, func() error {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			return core.ExecError("admin statement failed: %s", firstLine(err.Error())).Wrap(err)
+		}
+		return nil
+	}, func(err error) bool {
+		var pgErr *pgconn.PgError
+		return errors.As(err, &pgErr) && pgErr.Code == admin.ObjectInUse
+	}, func() (found []admin.TemplateSession, err error) {
+		return found, m.queryJSON(ctx, defaultConnectDatabase, admin.TemplateSessionsSQL, &found)
+	})
+}
+
 // AdminCreateRole creates a role (login or group). password is required when
-// canLogin is true and is emitted only as a quoted literal, never logged.
+// canLogin is true; Postgres only ever sees its SCRAM verifier.
 func (m *Manager) AdminCreateRole(ctx context.Context, name, password string, canLogin bool) (core.Result, error) {
-	stmt, err := admin.CreateRole(name, password, canLogin)
+	stmt, err := admin.CreateRole(name, password, canLogin) // checks the password as typed
 	if err != nil {
 		return core.Result{}, err
+	}
+	if canLogin {
+		verifier, err := core.ScramVerifier(password)
+		if err != nil {
+			return core.Result{}, err
+		}
+		if stmt, err = admin.CreateRole(name, verifier, true); err != nil {
+			return core.Result{}, err
+		}
 	}
 	pool := m.PrivPool()
 	if pool == nil {
@@ -126,21 +157,47 @@ func (m *Manager) AdminCreateRole(ctx context.Context, name, password string, ca
 	return core.Ok(fmt.Sprintf("role %q created", name)).WithStatements(recorded...), nil
 }
 
-// AdminCreateReadonlyUser creates a read-only login user on a database/schema,
-// including default privileges for future objects. All statements (including
-// CREATE ROLE) run atomically through the local peer-authenticated postgres
-// path, because existing objects may be owned by roles the panel admin cannot
-// inherit (including postgres itself).
+// AdminCreateReadonlyUser creates a read-only login user on a database,
+// including default privileges for future objects. With a schema it can read
+// that schema, and later objects of creator; without one it can read the whole
+// database, whatever the app adds later, and is marked as created here. All
+// statements (including CREATE ROLE) run atomically through the local
+// peer-authenticated postgres path, because existing objects may be owned by
+// roles the panel admin cannot inherit (including postgres itself).
 func (m *Manager) AdminCreateReadonlyUser(ctx context.Context, username, password, database, schema, creator string) (core.Result, error) {
-	stmts, err := admin.CreateReadonlyUser(username, password, database, schema, creator)
-	if err != nil {
-		return core.Result{}, err
+	var recorded []string
+	var err error
+	if schema == "" {
+		if _, err := admin.CreateRole(username, password, true); err != nil {
+			return core.Result{}, err // checks the password as typed
+		}
+		recorded, err = m.createReadonly(ctx, database, username, dbmodel.Password(password))
+	} else {
+		recorded, err = m.createSchemaReader(ctx, username, password, database, schema, creator)
 	}
-	recorded, err := m.runPsqlStmtsTx(ctx, database, stmts)
 	if err != nil {
 		return core.Result{}, err
 	}
 	return core.Ok(fmt.Sprintf("read-only user %q created on %q", username, database)).WithStatements(recorded...), nil
+}
+
+func (m *Manager) createSchemaReader(ctx context.Context, username, password, database, schema, creator string) ([]string, error) {
+	if _, err := admin.CreateReadonlyUser(username, password, database, schema, creator); err != nil {
+		return nil, err // checks the password as typed
+	}
+	verifier, err := core.ScramVerifier(password)
+	if err != nil {
+		return nil, err
+	}
+	stmts, err := admin.CreateReadonlyUser(username, verifier, database, schema, creator)
+	if err != nil {
+		return nil, err
+	}
+	// Created as the panel's admin role, or the panel could not change or drop
+	// it later (see createLoginStatements).
+	script := append(admin.LogGuards(), admin.SetLocalRole(AdminRole), stmts[0], admin.SetLocalRole(""))
+	recorded, err := m.runPsqlStmtsTx(ctx, database, append(script, stmts[1:]...))
+	return visibleStatements(recorded), err
 }
 
 // ensurePanelRead grants the panel's own read-only role browse access to
@@ -182,11 +239,11 @@ func (m *Manager) EnsurePanelRead(ctx context.Context, database string) (core.Re
 		WithStatements(recorded...), nil
 }
 
-// replacedDatabasePrefix mirrors migrate.ReplacedName: an overwrite migration
+// replacedDatabasePattern mirrors migrate.ReplacedName: an overwrite migration
 // keeps the original it is replacing under indiepg_replaced_<hash> until the
 // copy is verified, then drops it (or renames it back). It is mid-swap state,
 // not a database to browse.
-const replacedDatabasePrefix = "indiepg_replaced_"
+const replacedDatabasePattern = `^indiepg_replaced_[0-9a-f]{16}$`
 
 // panelReadDatabasesSQL lists every database the panel can browse: connectable,
 // valid (an interrupted DROP DATABASE leaves datconnlimit -2, and connecting to
@@ -195,7 +252,7 @@ const replacedDatabasePrefix = "indiepg_replaced_"
 const panelReadDatabasesSQL = `
 SELECT datname FROM pg_catalog.pg_database
 WHERE datallowconn AND datconnlimit <> -2 AND NOT datistemplate
-  AND NOT starts_with(datname, '` + replacedDatabasePrefix + `')
+  AND datname !~ '` + replacedDatabasePattern + `'
 ORDER BY datname`
 
 // databaseBrowseableSQL re-checks one database against panelReadDatabasesSQL's
@@ -291,14 +348,18 @@ func (m *Manager) databaseBrowseable(ctx context.Context, name string) bool {
 func (m *Manager) withPanelRead(ctx context.Context, res core.Result, database string, creators ...string) core.Result {
 	recorded, err := m.ensurePanelRead(ctx, database, creators...)
 	if err != nil {
-		m.log.Warn("could not grant the panel read access to a database it created",
-			"database", database, "error", err.Error())
-		return res.
-			WithData("warning", fmt.Sprintf(
-				"the panel could not grant itself read access to %q (%s); its tables will not open on the Data page until you use \"Grant panel read access\" there",
-				database, firstLine(err.Error())))
+		return m.warnPanelRead(res, database, err)
 	}
 	return res.WithStatements(append(res.Statements, recorded...)...)
+}
+
+func (m *Manager) warnPanelRead(res core.Result, database string, err error) core.Result {
+	m.log.Warn("could not grant the panel read access to a database it created",
+		"database", database, "error", err.Error())
+	return res.
+		WithData("warning", fmt.Sprintf(
+			"the panel could not grant itself read access to %q (%s); its tables will not open on the Data page until you use \"Grant panel read access\" there",
+			database, firstLine(err.Error())))
 }
 
 // AdminCreateDatabase creates a database (optionally owned by owner). CREATE
@@ -324,11 +385,14 @@ func (m *Manager) AdminCreateDatabase(ctx context.Context, name, owner string) (
 		}
 		recorded = append(recorded, rec...)
 	}
-	dbRecorded, err := m.runStmtPriv(ctx, stmt)
-	if err != nil {
+	pool := m.PrivPool()
+	if pool == nil {
+		return core.Result{}, notConnected()
+	}
+	if err := m.createDatabase(ctx, pool, name, stmt); err != nil {
 		return core.Result{}, err
 	}
-	recorded = append(recorded, dbRecorded)
+	recorded = append(recorded, stmt)
 
 	// A database the panel creates must be readable by the panel. Without this
 	// the Data page lists the new database's tables (from pg_catalog) and then
@@ -378,16 +442,8 @@ func (m *Manager) AdminCreateSchema(ctx context.Context, database, name, owner s
 
 // AdminNewApp materializes a full "new app" bundle: an owner group role, a
 // database owned by it, and read-write + read-only login users with their
-// grants. It sequences the work across the maintenance pool (roles + CREATE
-// DATABASE) and the new database (grants), because CREATE DATABASE cannot run in
-// a transaction and the grants must run inside the new database.
-//
-// Because the panel's admin role is NOSUPERUSER, the flow also manages role
-// memberships Postgres requires of a non-superuser: the admin role is made a
-// member of the owner role (so it may create — and later drop — the database it
-// owns) and is transiently made a member of the read-write role (so it may set
-// that role's FOR ROLE default privileges, which is what keeps the read-only
-// user able to read objects the app creates after provisioning).
+// grants. It takes the same steps as EnsureApp, so a run that stopped halfway is
+// finished by the next one, but it refuses an app that exists already.
 func (m *Manager) AdminNewApp(ctx context.Context, plan admin.NewAppPlan) (core.Result, error) {
 	// Validate the whole plan (identifiers + distinct role names) up front.
 	if _, err := admin.BuildNewApp(plan); err != nil {
@@ -404,126 +460,37 @@ func (m *Manager) AdminNewApp(ctx context.Context, plan admin.NewAppPlan) (core.
 		return core.Result{}, core.ValidationError("database %q is reserved by indiepg", plan.Database)
 	}
 
-	// This flow spans three phases (owner role, CREATE DATABASE, then login
-	// roles + grants) and CREATE DATABASE cannot run in a transaction, so it is
-	// not atomic. Refuse up front if any target object already exists, so a retry
-	// after a partial failure reports exactly what to remove instead of failing
-	// mid-sequence and leaving orphans.
-	if conflicts, err := m.newAppConflicts(ctx, plan); err != nil {
+	spec := dbmodel.AppSpec{Database: plan.Database, Owner: plan.OwnerRole, App: plan.ReadwriteUser, Readonly: plan.ReadonlyUser}
+	if m.PrivPool() == nil {
+		return core.Result{}, notConnected()
+	}
+	facts, err := m.loadApp(ctx, spec)
+	if err != nil {
 		return core.Result{}, err
-	} else if len(conflicts) > 0 {
+	}
+	// Only what an unfinished run of ours left behind may be there already.
+	state, _ := facts.judge(spec)
+	if state == dbmodel.StateForeign || state == dbmodel.StateReady || len(facts.gone(spec, state)) > 0 {
+		conflicts, err := m.newAppConflicts(ctx, plan)
+		if err != nil {
+			return core.Result{}, err
+		}
 		return core.Result{}, core.ValidationError(
 			"cannot provision app %q: already present: %s", plan.Database, strings.Join(conflicts, ", ")).
 			WithHint("drop the listed object(s) or choose a different database name, then retry")
 	}
 
-	recorded := make([]string, 0, 16)
-
-	// 1. Owner group role (cluster-global, on the maintenance pool), plus
-	// membership of it for the panel's admin role. The admin role is NOSUPERUSER,
-	// so Postgres will refuse the CREATE DATABASE ... OWNER in step 2 (and a later
-	// DROP DATABASE) unless the admin role is a member of the owning role. Grant
-	// the membership in the SAME transaction as the role creation so the two
-	// commit or roll back together — a failure never leaves an orphan owner role.
-	ownerStmt, err := admin.CreateRole(plan.OwnerRole, "", false)
-	if err != nil {
+	run := &appRun{m: m, tolerateReadError: true}
+	if err := run.ensure(ctx, spec, dbmodel.AppPasswords{
+		App: dbmodel.Password(plan.ReadwritePass), Readonly: dbmodel.Password(plan.ReadonlyPass),
+	}); err != nil {
 		return core.Result{}, err
 	}
-	ownerToAdmin, err := admin.GrantRoleMembership(plan.OwnerRole, AdminRole)
-	if err != nil {
-		return core.Result{}, err
+	res := core.Ok(fmt.Sprintf("app %q provisioned", plan.Database)).WithStatements(run.recorded...)
+	if run.readErr != nil {
+		return m.warnPanelRead(res, plan.Database, run.readErr), nil
 	}
-	priv := m.PrivPool()
-	if priv == nil {
-		return core.Result{}, notConnected()
-	}
-	rec, err := m.runStmtsTx(ctx, priv, []string{ownerStmt, ownerToAdmin})
-	if err != nil {
-		return core.Result{}, err
-	}
-	recorded = append(recorded, rec...)
-
-	// 2. Database owned by the owner role (non-transactional).
-	dbStmt, err := admin.CreateDatabase(plan.Database, plan.OwnerRole)
-	if err != nil {
-		return core.Result{}, err
-	}
-	dbRec, err := m.runStmtPriv(ctx, dbStmt)
-	if err != nil {
-		return core.Result{}, err
-	}
-	recorded = append(recorded, dbRec)
-
-	// 3. Read-write and read-only login users + grants, inside the new database.
-	target, release, err := m.acquirePriv(ctx, plan.Database)
-	if err != nil {
-		return core.Result{}, err
-	}
-	defer release()
-
-	const schema = "public"
-	stmts := make([]string, 0, 12)
-	rwCreate, err := admin.CreateRole(plan.ReadwriteUser, plan.ReadwritePass, true)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, rwCreate)
-	// Create-level, not plain readwrite: the app runs its migrations as this
-	// user, and on PG15+ public grants no CREATE to PUBLIC.
-	rwGrants, err := admin.Grant(admin.NewAppUserAccess, plan.ReadwriteUser, plan.Database, schema)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, rwGrants...)
-	roCreate, err := admin.CreateRole(plan.ReadonlyUser, plan.ReadonlyPass, true)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, roCreate)
-	roGrants, err := admin.Grant(admin.AccessReadonly, plan.ReadonlyUser, plan.Database, schema)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, roGrants...)
-
-	// Make future tables/sequences the read-write user creates automatically
-	// readable by the read-only user. Default privileges attach to the *creating*
-	// role, so this must be set FOR the read-write role — otherwise the read-only
-	// user could see only objects that exist now, not ones the app adds later
-	// (the read-only DSN would silently break). Setting another role's default
-	// privileges requires membership in it, so the admin role is briefly made a
-	// member of the read-write role and relinquishes it once the defaults are in
-	// place; the installed defaults persist after the revoke.
-	rwToAdmin, err := admin.GrantRoleMembership(plan.ReadwriteUser, AdminRole)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, rwToAdmin)
-	roDefaults, err := admin.DefaultReadFor(plan.ReadwriteUser, schema, plan.ReadonlyUser)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, roDefaults...)
-	rwFromAdmin, err := admin.RevokeRoleMembership(plan.ReadwriteUser, AdminRole)
-	if err != nil {
-		return core.Result{}, err
-	}
-	stmts = append(stmts, rwFromAdmin)
-
-	rec3, err := m.runStmtsTx(ctx, target, stmts)
-	if err != nil {
-		return core.Result{}, err
-	}
-	recorded = append(recorded, rec3...)
-
-	// 4. Panel read access. The steps above wire up the operator's own
-	// <db>_readonly credential; this wires up the panel's internal read role, so
-	// the database the panel just provisioned is actually browseable in the UI.
-	// The app's tables will be created by the read-write user or the owner role,
-	// and default privileges only fire for the role that creates an object, so
-	// both are named explicitly.
-	res := core.Ok(fmt.Sprintf("app %q provisioned", plan.Database)).WithStatements(recorded...)
-	return m.withPanelRead(ctx, res, plan.Database, plan.ReadwriteUser, plan.OwnerRole), nil
+	return res, nil
 }
 
 // AdminGrant applies an access grant. Existing-object ACLs and the named object
@@ -594,8 +561,10 @@ func (m *Manager) AdminRevoke(ctx context.Context, level admin.AccessLevel, role
 	return core.Ok(fmt.Sprintf("revoked %s on %q from %q", level, database, role)).WithStatements(recorded...), nil
 }
 
-// AdminRotatePassword sets a new password on a role. The new password is emitted
-// only as a quoted literal and never logged.
+// AdminRotatePassword sets a new password on a role. Postgres only ever sees its
+// SCRAM verifier, and a password that a login has already is left alone.
+// Superusers and other roles that are not plain logins can be changed as far as
+// PostgreSQL lets the panel's admin role do that.
 func (m *Manager) AdminRotatePassword(ctx context.Context, role, password string) (core.Result, error) {
 	if reservedRoles[role] {
 		return core.Result{}, core.ValidationError("role %q is managed by indiepg and cannot be modified", role)
@@ -604,15 +573,15 @@ func (m *Manager) AdminRotatePassword(ctx context.Context, role, password string
 	if err != nil {
 		return core.Result{}, err
 	}
-	pool := m.PrivPool()
-	if pool == nil {
-		return core.Result{}, notConnected()
-	}
-	recorded, err := m.runStmtsTx(ctx, pool, []string{stmt})
+	changed, err := m.setPassword(ctx, role, dbmodel.Password(password), false)
 	if err != nil {
 		return core.Result{}, err
 	}
-	return core.Ok(fmt.Sprintf("password rotated for %q", role)).WithStatements(recorded...), nil
+	res := core.Ok(fmt.Sprintf("password rotated for %q", role))
+	if changed {
+		res = res.WithStatements(redactPasswordLiteral(stmt))
+	}
+	return res, nil
 }
 
 // AdminDropRole drops a role after a typed-name confirmation. The panel's own
@@ -704,43 +673,33 @@ func dropRoleError(role string, err error) error {
 	return core.ExecError("admin statement failed: %s", firstLine(redactPasswordLiteral(err.Error())))
 }
 
-// terminateBackendsSQL disconnects all sessions on a database (other than this
-// one) so a subsequent DROP DATABASE is not blocked by live connections. The
-// database name is bound as a parameter, never interpolated.
-const terminateBackendsSQL = `
-SELECT pg_terminate_backend(pid)
-FROM pg_stat_activity
-WHERE datname = $1 AND pid <> pg_backend_pid()`
+// DatabaseIdentity says which database currently has a name.
+type DatabaseIdentity struct {
+	OID      uint32 // 0 if there is none
+	Template bool   // new databases are copied from it
+}
 
-// AdminDropDatabase drops a database after a typed-name confirmation. Reserved
-// databases are refused. Live sessions on the target are terminated first so the
-// drop is not blocked, then DROP DATABASE runs (non-transactional).
-func (m *Manager) AdminDropDatabase(ctx context.Context, database, confirm string) (core.Result, error) {
-	if reservedDatabases[database] {
-		return core.Result{}, core.ValidationError("database %q is managed by indiepg and cannot be dropped", database)
-	}
-	stmt, err := admin.DropDatabase(database, confirm)
+// DescribeDatabase looks up the database that has this name now.
+func (m *Manager) DescribeDatabase(ctx context.Context, name string) (DatabaseIdentity, error) {
+	out, err := m.runPsql(ctx, defaultConnectDatabase,
+		"SELECT oid, datistemplate FROM pg_database WHERE datname = "+core.QuoteLiteral(name))
 	if err != nil {
-		return core.Result{}, err
+		return DatabaseIdentity{}, err
 	}
-	pool := m.PrivPool()
-	if pool == nil {
-		return core.Result{}, notConnected()
+	row := strings.TrimSpace(out)
+	if row == "" {
+		return DatabaseIdentity{}, nil
 	}
-	// Best-effort: disconnect live sessions so the drop is not blocked.
-	if _, err := pool.Exec(ctx, terminateBackendsSQL, database); err != nil {
-		return core.Result{}, core.ExecError("pg: terminating connections to %s", database).Wrap(err)
+	oid, template, _ := strings.Cut(row, "|")
+	id, err := strconv.ParseUint(oid, 10, 32)
+	if err != nil || id == 0 || (template != "t" && template != "f") {
+		return DatabaseIdentity{}, core.InternalError("pg: unexpected answer about database %q", name)
 	}
-	recorded, err := m.runStmtPriv(ctx, stmt)
-	if err != nil {
-		return core.Result{}, err
-	}
-	return core.Ok(fmt.Sprintf("database %q dropped", database)).WithStatements(recorded), nil
+	return DatabaseIdentity{OID: uint32(id), Template: template == "t"}, nil
 }
 
 // newAppConflicts returns the human-readable names of any roles or the database
-// in plan that already exist, so AdminNewApp can refuse before partially
-// provisioning. An empty result means the bundle is safe to create.
+// in plan that already exist, for the message AdminNewApp refuses with.
 func (m *Manager) newAppConflicts(ctx context.Context, plan admin.NewAppPlan) ([]string, error) {
 	pool := m.PrivPool()
 	if pool == nil {

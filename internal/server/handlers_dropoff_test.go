@@ -958,3 +958,55 @@ func TestFailMigrationRowMarksImportingRowFailed(t *testing.T) {
 	require.Contains(t, mrec.Error, "could not link migration")
 	require.NotNil(t, mrec.FinishedAt)
 }
+
+// slowDrop calls during while it answers whether an upload is there.
+type slowDrop struct {
+	*fakeServerDrop
+	during func()
+}
+
+func (d slowDrop) StatObject(ctx context.Context, key string) (int64, bool, error) {
+	d.during()
+	return d.fakeServerDrop.StatObject(ctx, key)
+}
+
+// Reading the state of an upload never undoes a start or a cancel that happened
+// while the panel was looking.
+func TestGetDropoffKeepsAStateReachedMeanwhile(t *testing.T) {
+	for _, want := range []migrate.DropStatus{migrate.DropImporting, migrate.DropCanceled} {
+		t.Run(string(want), func(t *testing.T) {
+			srv, fake, token := withDrops(t)
+			rec := authedRequest(t, srv, http.MethodPost, "/api/migrate/drops", token, map[string]any{"target_database": "appdb"})
+			require.Equal(t, http.StatusCreated, rec.Code)
+			var env struct {
+				Data createDropoffResponse `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+			code := env.Data.Code
+			fake.put(migrate.DropDumpKey(code), []byte("PGDMP-uploaded-bytes"))
+			fake.put(migrate.DropMetaKey(code), []byte(`{}`))
+
+			var once sync.Once
+			srv.drops = slowDrop{fake, func() {
+				once.Do(func() {
+					move := srv.store.ClaimDropoffForImport
+					if want == migrate.DropCanceled {
+						move = srv.store.MarkDropoffCancelled
+					}
+					moved, err := move(t.Context(), code)
+					require.NoError(t, err)
+					require.True(t, moved)
+				})
+			}}
+			rec = authedRequest(t, srv, http.MethodGet, "/api/migrate/drops/"+code, token, nil)
+			var st struct {
+				Data dropoffStatusResponse `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
+			require.Equal(t, string(want), st.Data.Status)
+			saved, err := srv.store.GetDropoffByCode(t.Context(), code)
+			require.NoError(t, err)
+			require.Equal(t, string(want), saved.Status)
+		})
+	}
+}

@@ -44,6 +44,14 @@ func (p *Panel) MigrateSingleDB(source SourceConn, targetDB string) (int64, erro
 	return out.ID, err
 }
 
+// MigrateSingleDBTrusted is MigrateSingleDB with the trusted-source option on.
+func (p *Panel) MigrateSingleDBTrusted(source SourceConn, targetDB string) (int64, error) {
+	body := map[string]any{"source": source, "target_database": targetDB, "trusted_source": true}
+	var out migrateStarted
+	err := p.POST("/api/migrate/single-db", body, &out)
+	return out.ID, err
+}
+
 // MigrateCluster starts a DIRECT whole-cluster pull (POST /migrate/cluster).
 func (p *Panel) MigrateCluster(source SourceConn) (int64, error) {
 	body := map[string]any{"source": source}

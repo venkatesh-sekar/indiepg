@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 )
@@ -35,11 +36,12 @@ type TableInfo struct {
 
 // listDatabasesSQL lists non-template, connectable databases with owner and
 // size. It excludes template databases and any database not marked
-// datallowconn. pg_database_size is used for the on-disk size.
+// datallowconn. pg_database_size is used for the on-disk size; it answers NULL
+// for a database whose files are already deleted.
 const listDatabasesSQL = `
 SELECT d.datname,
        pg_catalog.pg_get_userbyid(d.datdba) AS owner,
-       pg_catalog.pg_database_size(d.datname)::bigint AS size_bytes
+       coalesce(pg_catalog.pg_database_size(d.oid), 0)::bigint AS size_bytes
 FROM pg_catalog.pg_database d
 WHERE d.datistemplate = false
   AND d.datallowconn = true
@@ -52,8 +54,24 @@ func (m *Manager) ListDatabases(ctx context.Context) ([]DatabaseInfo, error) {
 		return nil, core.InternalError("pg: not connected").
 			WithHint("call Connect before ListDatabases")
 	}
+	return listDatabases(ctx, pool)
+}
 
-	rows, err := pool.Query(ctx, listDatabasesSQL)
+func listDatabases(ctx context.Context, q queryier) ([]DatabaseInfo, error) {
+	// Postgres looks a size up later than it reads the list. A database that was
+	// deleted in between is an error, and not in the list the next time.
+	for tries := 3; ; tries-- {
+		out, err := readDatabases(ctx, q)
+		var pgErr *pgconn.PgError
+		if tries > 1 && errors.As(err, &pgErr) && (pgErr.Code == "3D000" || pgErr.Code == "42704") {
+			continue
+		}
+		return out, err
+	}
+}
+
+func readDatabases(ctx context.Context, q queryier) ([]DatabaseInfo, error) {
+	rows, err := q.Query(ctx, listDatabasesSQL)
 	if err != nil {
 		return nil, core.InternalError("pg: listing databases").Wrap(err)
 	}

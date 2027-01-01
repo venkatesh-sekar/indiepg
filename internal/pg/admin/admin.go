@@ -316,6 +316,21 @@ func grantOwner(role, database, schema string) ([]string, error) {
 	}, nil
 }
 
+// HandOver is grantOwner for a database as a whole. A schema that belongs to
+// another role stays with it: that role's logins may have no other right to use
+// it. It gives up rather than make an app's queries queue behind its locks.
+func HandOver(role, database string) ([]string, error) {
+	reassign, err := ReassignObjects(PanelReadSuperuser, role)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		fmt.Sprintf("SET LOCAL lock_timeout = %s;", core.QuoteLiteral(PanelReadLockTimeout)),
+		fmt.Sprintf("ALTER DATABASE %s OWNER TO %s;", core.QuoteIdent(database), core.QuoteIdent(role)),
+		reassign,
+	}, nil
+}
+
 // Grant builds the ordered statement set granting level access on
 // database/schema to role.
 func Grant(level AccessLevel, role, database, schema string) ([]string, error) {
@@ -439,7 +454,8 @@ func DropRole(role, confirmTyped string) (string, error) {
 
 // DropDatabase builds a DROP DATABASE statement guarded by a typed-name
 // confirmation. It returns a *core.SafetyError (CodeSafety) unless confirmTyped
-// exactly equals database.
+// exactly equals database. FORCE ends the sessions that would block the drop, after
+// Postgres has checked that the drop is allowed.
 func DropDatabase(database, confirmTyped string) (string, error) {
 	if err := core.ValidateIdentifier(database, "database"); err != nil {
 		return "", err
@@ -447,7 +463,7 @@ func DropDatabase(database, confirmTyped string) (string, error) {
 	if serr := core.RequireConfirmation("drop database", database, confirmTyped); serr != nil {
 		return "", serr
 	}
-	return fmt.Sprintf("DROP DATABASE %s;", core.QuoteIdent(database)), nil
+	return fmt.Sprintf("DROP DATABASE %s WITH (FORCE);", core.QuoteIdent(database)), nil
 }
 
 // CreateExtension builds a CREATE EXTENSION IF NOT EXISTS statement for the

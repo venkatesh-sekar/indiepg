@@ -17,9 +17,10 @@ import type {
   ClusterMigrationRequest,
   ConnectionInfo,
   ConfigResponse,
+  ImportLeftover,
   TuningStatus,
   CreateDatabaseRequest,
-	CreateSchemaRequest,
+  CreateSchemaRequest,
   CreateDropoffRequest,
   CreateDropoffResult,
   CreateReadonlyUserRequest,
@@ -29,9 +30,11 @@ import type {
   DropoffSession,
   DashboardData,
   DatabaseInfo,
-	DatabaseNetworkResult,
-	DatabaseNetworkStatus,
-	DatabaseNetworkUpdate,
+  DatabaseNetworkResult,
+  DatabaseNetworkStatus,
+  DatabaseNetworkUpdate,
+  DatabaseDeletion,
+  DropDatabaseRequest,
   DropRequest,
   ErrorCode,
   ExportSessionRequest,
@@ -292,7 +295,10 @@ export const api = {
       body: req,
     });
   },
-  dropDatabase(name: string, req: DropRequest): Promise<Result> {
+  getDeletion(name: string, signal?: AbortSignal): Promise<DatabaseDeletion> {
+    return request<DatabaseDeletion>(`/databases/${encodeURIComponent(name)}/deletion`, { signal });
+  },
+  dropDatabase(name: string, req: DropDatabaseRequest): Promise<Result> {
     return request<Result>(`/databases/${encodeURIComponent(name)}`, {
       method: "DELETE",
       body: req,
@@ -440,6 +446,16 @@ export const api = {
   getMigration(id: number, signal?: AbortSignal): Promise<MigrationRecord> {
     return request<MigrationRecord>(`/migrate/${id}`, { signal });
   },
+  // Databases that stopped imports left behind. Removing one takes its typed name and the
+  // ID it was shown with, so another database that got the name since is never deleted.
+  listImportLeftovers(signal?: AbortSignal): Promise<ImportLeftover[]> {
+    return request<{ leftovers: ImportLeftover[] }>("/migrate/leftovers", { signal }).then(
+      (r) => r.leftovers ?? [],
+    );
+  },
+  removeImportLeftover(oid: number, confirm: string): Promise<void> {
+    return request<void>("/migrate/leftovers/remove", { method: "POST", body: { oid, confirm } });
+  },
   // Cross-panel ssh-less handshake (requires S3 on both panels).
   createSession(req: CreateSessionRequest): Promise<MigrationSession> {
     return request<MigrationSession>("/migrate/sessions", { method: "POST", body: req });
@@ -484,10 +500,10 @@ export const api = {
   // re-echo the target database name or the server refuses with a safety error —
   // the same typed-name guard as the single-db pull. A non-overwrite Start may pass
   // an empty confirm.
-  startDropoff(code: string, confirm = ""): Promise<MigrationStarted> {
+  startDropoff(code: string, confirm = "", trustedSource = false): Promise<MigrationStarted> {
     return request<MigrationStarted>(`/migrate/drops/${encodeURIComponent(code)}/start`, {
       method: "POST",
-      body: { confirm },
+      body: { confirm, trusted_source: trustedSource },
     });
   },
   // Deletes the dump + meta objects (idempotent) and marks the session cancelled.

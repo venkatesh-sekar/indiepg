@@ -104,10 +104,10 @@ type installExtensionRequest struct {
 // a Result recording every step that ran. A Tier 3 install without a matching
 // Confirm comes back as a typed safety error the SPA renders as a confirm dialog.
 func (s *Server) handleInstallExtension(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	// A tier 2/3 install runs apt and may restart Postgres, which can outlast the
 	// server's WriteTimeout; a cut-off response invites a retry (a second restart).
-	s.extendForLongOperation(w)
+	ctx, cancel := s.changeContext(w, r, packageTimeout)
+	defer cancel()
 
 	var req installExtensionRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -115,6 +115,13 @@ func (s *Server) handleInstallExtension(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// It may restart Postgres, which would break a change to a database half way.
+	unlock, err := s.lockPostgresSettings(ctx)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer unlock()
 	res, err := s.pg.InstallExtension(ctx, req.Database, req.Name, req.Confirm, req.Freeform)
 	if err != nil {
 		// Two different failures reach here as CodeSafety, and only one is benign.
@@ -141,11 +148,12 @@ func (s *Server) handleInstallExtension(w http.ResponseWriter, r *http.Request) 
 // the target database from the ?database= query param. No body or confirmation
 // is required — an update is non-destructive and never restarts Postgres.
 func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, databaseTimeout)
+	defer cancel()
 	name := chi.URLParam(r, "name")
 	database := r.URL.Query().Get("database")
 
-	res, err := s.pg.UpdateExtension(ctx, database, name)
+	res, err := locked(ctx, s, func() (core.Result, error) { return s.pg.UpdateExtension(ctx, database, name) })
 	if err != nil {
 		s.audit(ctx, "extension_update", name, "failure", "update extension failed", core.CodeOf(err))
 		writeError(w, err)
@@ -159,7 +167,8 @@ func (s *Server) handleUpdateExtension(w http.ResponseWriter, r *http.Request) {
 // confirmation. The extension name comes from the path; the target database from
 // the ?database= query param; the confirmation from the JSON body (dropRequest).
 func (s *Server) handleDropExtension(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, databaseTimeout)
+	defer cancel()
 	name := chi.URLParam(r, "name")
 	database := r.URL.Query().Get("database")
 
@@ -169,7 +178,7 @@ func (s *Server) handleDropExtension(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.pg.DropExtension(ctx, database, name, req.Confirm)
+	res, err := locked(ctx, s, func() (core.Result, error) { return s.pg.DropExtension(ctx, database, name, req.Confirm) })
 	if err != nil {
 		s.audit(ctx, "extension_drop", name, "failure", "drop extension failed", core.CodeOf(err))
 		writeError(w, err)

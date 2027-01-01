@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"math"
 	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
@@ -108,6 +109,23 @@ func (s *Store) UpdateDropoff(ctx context.Context, d DropoffRecord) error {
 	return nil
 }
 
+// MarkDropoffUploaded notes that the upload has arrived, but only while the session
+// still waits for it. It returns false when a start, a cancel or the sweep moved the
+// session on meanwhile; that state stays.
+func (s *Store) MarkDropoffUploaded(ctx context.Context, code string, byteSize int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dropoff_sessions SET status = 'uploaded', byte_size = ?, updated_at = ?
+		WHERE code = ? AND status = 'waiting_for_upload'`, byteSize, nowRFC3339(), code)
+	if err != nil {
+		return false, core.InternalError("mark dropoff uploaded").Wrap(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, core.InternalError("mark dropoff uploaded rows affected").Wrap(err)
+	}
+	return n == 1, nil
+}
+
 // ClaimDropoffForImport atomically transitions a startable drop-off session to
 // 'importing', returning true ONLY for the single winning caller. It is the
 // concurrency guard for POST /migrate/drops/{code}/start: two near-simultaneous
@@ -132,10 +150,13 @@ func (s *Store) UpdateDropoff(ctx context.Context, d DropoffRecord) error {
 // objects the sweep is about to remove. The cutoff uses the same fixed-width layout
 // as the stored value so the TEXT comparison matches time order (see
 // dropoffExpiresLayout); a past-TTL row therefore never claims.
+//
+// Every attempt starts without a created target: one that an earlier attempt made is
+// gone by now, and a database that has its name today is somebody else's.
 func (s *Store) ClaimDropoffForImport(ctx context.Context, code string) (bool, error) {
 	now := time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE dropoff_sessions SET status = 'importing', error = '', updated_at = ?
+		UPDATE dropoff_sessions SET status = 'importing', error = '', created_target = 0, updated_at = ?
 		WHERE code = ? AND status IN ('waiting_for_upload','uploaded','failed')
 		  AND expires_at > ?`,
 		now.Format(time.RFC3339Nano), code, now.Format(dropoffExpiresLayout))
@@ -302,17 +323,30 @@ func (s *Store) ListActiveDropoffs(ctx context.Context, now time.Time, limit int
 }
 
 // MarkDropoffTargetCreated records that THIS import created the session's target
-// database (as opposed to restoring into a pre-existing one), so startup
-// reconciliation of an interrupted import can drop a partially-restored target it
-// created and thus unblock a non-overwrite retry. The worker sets it right after the
-// target is created, BEFORE the (potentially long) restore, so a crash mid-restore
-// still finds the flag set. Narrow (touches only created_target) and idempotent:
-// re-running it, or running it after the row moved on, is a harmless no-op.
-func (s *Store) MarkDropoffTargetCreated(ctx context.Context, code string) error {
+// database (as opposed to restoring into a pre-existing one), and which one it is:
+// oid is the database's object ID. Startup reconciliation of an interrupted import
+// can then drop a partially-restored target it created, and thus unblock a
+// non-overwrite retry, without ever taking another database of that name for it. The
+// worker sets it right after the target is created, BEFORE the (potentially long)
+// restore, so a crash mid-restore still finds it. Narrow (touches only
+// created_target) and idempotent: re-running it, or running it after the row moved
+// on, is a harmless no-op.
+func (s *Store) MarkDropoffTargetCreated(ctx context.Context, code string, oid uint32) error {
 	if _, err := s.db.ExecContext(ctx, `
-		UPDATE dropoff_sessions SET created_target = 1, updated_at = ?
-		WHERE code = ?`, nowRFC3339(), code); err != nil {
+		UPDATE dropoff_sessions SET created_target = ?, updated_at = ?
+		WHERE code = ?`, int64(oid), nowRFC3339(), code); err != nil {
 		return core.InternalError("mark dropoff target created").Wrap(err)
+	}
+	return nil
+}
+
+// NoteDropoffTargetKept says in a failed session why the database that its
+// interrupted import was writing to is still there.
+func (s *Store) NoteDropoffTargetKept(ctx context.Context, code, note string) error {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE dropoff_sessions SET error = ?, updated_at = ?
+		WHERE code = ? AND status = 'failed'`, note, nowRFC3339(), code); err != nil {
+		return core.InternalError("note kept dropoff target").Wrap(err)
 	}
 	return nil
 }
@@ -428,7 +462,8 @@ func (s *Store) CountUncleanedDropoffs(ctx context.Context) (int, error) {
 // scanDropoff reads one dropoff_sessions row into a DropoffRecord.
 func scanDropoff(rows rowScanner) (DropoffRecord, error) {
 	var d DropoffRecord
-	var overwrite, createdTarget int
+	var overwrite int
+	var createdTarget int64
 	var migrationID sql.NullInt64
 	var expires, created, updated string
 	if err := rows.Scan(&d.ID, &d.Code, &migrationID, &d.DumpKey, &d.MetaKey, &d.TargetDatabase,
@@ -437,6 +472,7 @@ func scanDropoff(rows rowScanner) (DropoffRecord, error) {
 	}
 	d.Overwrite = overwrite != 0
 	d.CreatedTarget = createdTarget != 0
+	d.CreatedTargetOID = createdTargetOID(createdTarget)
 	if migrationID.Valid {
 		v := migrationID.Int64
 		d.MigrationID = &v
@@ -452,4 +488,14 @@ func scanDropoff(rows rowScanner) (DropoffRecord, error) {
 		return d, err
 	}
 	return d, nil
+}
+
+// createdTargetOID reads the object ID out of created_target. Releases before
+// v0.21.0 store a plain 1 there, which says nothing about which database it was; no
+// database that an import creates has such a low ID.
+func createdTargetOID(value int64) uint32 {
+	if value <= 1 || value > math.MaxUint32 {
+		return 0
+	}
+	return uint32(value)
 }

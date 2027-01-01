@@ -34,12 +34,12 @@ The section-by-section notes below are retained as the historical record.
 ## 0. WHERE IS THE WORK (read this first)
 
 All work is on branch **`feat/e2e-test-harness`** in a separate git worktree at
-**`/primary01/git/indiepg-e2e`**. The main checkout `/primary01/git/indiepg` is on
+**`../indiepg-e2e`**, next to the main checkout. The main checkout is on
 `main` and is intentionally **untouched** — that's why nothing shows up there.
 
 ```sh
-git -C /primary01/git/indiepg-e2e log --oneline b139dae..HEAD   # see all 12 commits
-cd /primary01/git/indiepg-e2e                                    # work here
+git -C ../indiepg-e2e log --oneline b139dae..HEAD   # see all 12 commits
+cd ../indiepg-e2e                                    # work here
 ```
 
 - Design: `docs/plans/2026-06-30-e2e-test-harness-design.md`

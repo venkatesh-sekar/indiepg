@@ -2,9 +2,7 @@ package server
 
 import (
 	"context"
-	"net"
 	"net/http"
-	"net/url"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -16,8 +14,7 @@ import (
 // csrfHeaderName is a non-simple custom header. A browser cannot attach it to a
 // cross-site form/navigation request without triggering a CORS preflight, so
 // its presence is sufficient proof the request came from our own SPA (which
-// sets it on every XHR). It is the second accepted CSRF signal alongside an
-// Origin/Referer host that matches the bind host.
+// sets it on every XHR).
 const csrfHeaderName = "X-Indiepg-Csrf"
 
 // sessionCookieName is the name of the signed session cookie. It is host-only,
@@ -51,14 +48,14 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		// CSRF defense-in-depth: SameSite=Strict on the session cookie is the
-		// primary control, but for cookie-authenticated unsafe methods we also
-		// require a same-origin signal so SameSite is never the single point of
-		// failure. Bearer/API-token clients are immune to CSRF and skipped.
-		if src == tokenSourceCookie && isUnsafeMethod(r.Method) && !s.csrfOriginOK(r) {
+		// primary control, but it lets another application on the same host
+		// through, so for cookie-authenticated unsafe methods we also require the
+		// header the panel's own pages send. Bearer/API-token clients are immune to CSRF and skipped.
+		if src == tokenSourceCookie && isUnsafeMethod(r.Method) && !csrfHeaderOK(r) {
 			writeError(w, core.NewSafetyError(
 				"cross-site request",
-				[]string{"same-origin Origin/Referer or " + csrfHeaderName + " header"},
-				"request origin not allowed for this cookie-authenticated action",
+				[]string{csrfHeaderName + " header"},
+				"a change made with the session cookie must come from the panel's own pages",
 			))
 			return
 		}
@@ -85,54 +82,12 @@ func isUnsafeMethod(method string) bool {
 	}
 }
 
-// csrfOriginOK reports whether a cookie-authenticated unsafe request carries an
-// acceptable same-origin signal. It accepts either (a) an Origin or Referer
-// whose host matches the configured bind host, or (b) a non-simple custom
-// header the SPA attaches and a cross-site attacker cannot forge without a
-// preflight. When neither is present the request is rejected.
-func (s *Server) csrfOriginOK(r *http.Request) bool {
-	if r.Header.Get(csrfHeaderName) != "" {
-		return true
-	}
-	want := hostOnly(s.cfg.BindAddr)
-	// An empty/invalid bind host means we cannot establish an expected origin;
-	// fall back to requiring the custom header (already checked above), so an
-	// originless request is rejected rather than blindly allowed.
-	if want == "" {
-		return false
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		return originHostMatches(origin, want)
-	}
-	if ref := r.Header.Get("Referer"); ref != "" {
-		return originHostMatches(ref, want)
-	}
-	// No Origin and no Referer on a state-changing request: treat as untrusted.
-	return false
-}
-
-// originHostMatches parses a URL (Origin or Referer value) and reports whether
-// its host matches want (host comparison only; ports are ignored so a TLS proxy
-// rewriting the port still matches the bind host).
-func originHostMatches(rawURL, want string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return strings.EqualFold(hostOnly(u.Host), want)
-}
-
-// hostOnly returns the host portion of a host:port (or bare host) string,
-// lower-cased. It tolerates values without a port.
-func hostOnly(hostport string) string {
-	if hostport == "" {
-		return ""
-	}
-	if host, _, err := net.SplitHostPort(hostport); err == nil {
-		return strings.ToLower(host)
-	}
-	return strings.ToLower(hostport)
-}
+// csrfHeaderOK reports whether a cookie-authenticated unsafe request comes from the
+// panel's own pages: they send a header that a browser never adds to a request from
+// another origin without asking the panel first. The Origin and Referer headers
+// cannot tell this: behind a proxy the panel does not know its own public port, and
+// another application on the same host has the same host name.
+func csrfHeaderOK(r *http.Request) bool { return r.Header.Get(csrfHeaderName) != "" }
 
 // tokenSource identifies where a session token was read from. It lets CSRF
 // defenses apply only to browser (cookie) flows while leaving Bearer/API-token

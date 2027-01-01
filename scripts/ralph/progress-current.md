@@ -1376,7 +1376,7 @@ Then started the **largest remaining band-3 item — the opt-in PgBouncer pooler
 `RecommendTuning` was built (pure math first, then apply, then UI over several
 iterations). Added `internal/pgbouncer/pool.go`:
 - `RecommendPool(pgMaxConnections, profile)` faithfully ports the `sm` CLI pool
-  math (verified against /primary01/git/server-management/.../pgbouncer.py and
+  math (verified against the predecessor's pgbouncer.py and
   DEFAULTS.md): available = max_conn − 5 reserved-for-admin; default_pool_size =
   int(available × util) floored at 20 (util oltp .80 / mixed .70 / olap .60);
   min = default/4 (floor 5); reserve = default/5 (floor 5); max_client_conn =

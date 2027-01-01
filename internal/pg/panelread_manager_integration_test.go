@@ -264,7 +264,7 @@ func TestEnsurePanelReadAll_SkipsUnconnectableAndQuotesNames_Integration(t *test
 	m := integrationManager(t)
 	ctx := context.Background()
 	sfx := uniqueSuffix()
-	invalid, closed, replaced, eq := "pr_inv_"+sfx, "pr_closed_"+sfx, "indiepg_replaced_"+sfx, "pr_a=b_"+sfx
+	invalid, closed, replaced, eq := "pr_inv_"+sfx, "pr_closed_"+sfx, "indiepg_replaced_0123456789abcdef", "pr_a=b_"+sfx
 	role := "pr_eq_owner_" + sfx
 	dropAfter(t, []string{invalid, closed, replaced, eq}, []string{role})
 

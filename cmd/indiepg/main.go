@@ -8,6 +8,7 @@
 //	indiepg update           swap in the latest release binary + restart the service
 //	indiepg uninstall        stop+remove the service (Postgres and its data are left intact)
 //	indiepg start|stop|restart  control the systemd service
+//	indiepg db               create and manage databases and logins, as the panel does
 //	indiepg reset-password   SSH/root escape hatch to reset the admin password
 //	indiepg version          print the version
 //
@@ -28,6 +29,8 @@ import (
 
 	"github.com/venkatesh-sekar/indiepg/internal/config"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
+	"github.com/venkatesh-sekar/indiepg/internal/dbadmin"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 	"github.com/venkatesh-sekar/indiepg/internal/pg"
 	"github.com/venkatesh-sekar/indiepg/internal/server"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
@@ -37,11 +40,7 @@ import (
 const defaultStatePath = "/var/lib/indiepg/indiepg.db"
 
 func main() {
-	if err := rootCmd().Execute(); err != nil {
-		// Cobra already prints the error; exit non-zero with a code derived
-		// from the panel error kind where possible.
-		os.Exit(exitCode(err))
-	}
+	os.Exit(execute(rootCmd(), os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func rootCmd() *cobra.Command {
@@ -62,11 +61,12 @@ func rootCmd() *cobra.Command {
 	root.AddCommand(
 		serveCmd(&statePath, &logLevel),
 		installCmd(&statePath, &logLevel),
-		updateCmd(&logLevel),
+		updateCmd(&statePath, &logLevel),
 		uninstallCmd(&statePath, &logLevel),
 		serviceCmd("start", "Start the indiepg systemd service", server.ServiceStart, &logLevel),
 		serviceCmd("stop", "Stop the indiepg systemd service", server.ServiceStop, &logLevel),
 		serviceCmd("restart", "Restart the indiepg systemd service", server.ServiceRestart, &logLevel),
+		dbCmd(&statePath, &logLevel),
 		resetPasswordCmd(&statePath, &logLevel),
 		versionCmd(),
 	)
@@ -109,9 +109,10 @@ func serveCmd(statePath, logLevel *string) *cobra.Command {
 			}
 
 			srv, err := server.New(server.Options{
-				Config: cfg,
-				Store:  st,
-				Logger: log,
+				Config:    cfg,
+				Store:     st,
+				Logger:    log,
+				StatePath: *statePath,
 			})
 			if err != nil {
 				return err
@@ -180,7 +181,7 @@ func serviceCmd(use, short string, action server.ServiceAction, logLevel *string
 	}
 }
 
-func updateCmd(logLevel *string) *cobra.Command {
+func updateCmd(statePath, logLevel *string) *cobra.Command {
 	var (
 		version string
 		force   bool
@@ -191,15 +192,17 @@ func updateCmd(logLevel *string) *cobra.Command {
 		Long: "Update checks the latest (or --version) release against the running build. " +
 			"If you're already on it, it says so and does nothing. Otherwise it downloads " +
 			"and checksum-verifies the new binary over the current one, then restarts the " +
-			"systemd service so it takes effect. It is a binary swap only: it does NOT " +
+			"systemd service so it takes effect. If the panel does not answer after that, it " +
+			"puts the previous binary back and fails. It is a binary swap only: it does NOT " +
 			"change your admin password, panel config, or databases. Use --force to " +
 			"reinstall the same version (e.g. to repair a corrupted binary). Requires root " +
 			"and curl/wget.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return server.Update(cmd.Context(), server.UpdateOptions{
-				Logger:  core.NewLogger(core.LogLevel(*logLevel)),
-				Version: version,
-				Force:   force,
+				Logger:    core.NewLogger(core.LogLevel(*logLevel)),
+				Version:   version,
+				Force:     force,
+				StatePath: *statePath,
 			})
 		},
 	}
@@ -262,8 +265,10 @@ func versionCmd() *cobra.Command {
 }
 
 // exitCode maps a panel error code to a stable process exit code.
-func exitCode(err error) int {
-	switch core.CodeOf(err) {
+func exitCode(err error) int { return exitCodeOf(core.CodeOf(err)) }
+
+func exitCodeOf(code core.Code) int {
+	switch code {
 	case core.CodeValidation:
 		return 3
 	case core.CodeSafety:
@@ -276,6 +281,14 @@ func exitCode(err error) int {
 		return 7
 	case core.CodeNotFound:
 		return 8
+	case core.CodeConflict:
+		return 9
+	case core.CodePartial:
+		return 10
+	case oplock.CodeBusy:
+		return 11
+	case dbadmin.CodeInProgress:
+		return 12
 	default:
 		return 1
 	}

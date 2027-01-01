@@ -343,14 +343,23 @@ func (r *globalsRemovals) lostMemberships(granted, grantees []string) {
 	}
 }
 
+// globalsHeader opens the filtered script, in place of the settings the source
+// wrote. They decide how psql and the server split what follows into statements,
+// so they must be the ones this package's lexer assumes.
+const globalsHeader = `SET default_transaction_read_only = off;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+`
+
 // sanitizeGlobals is the security boundary for replaying a source's pg_dumpall
 // -g script as the local superuser. It returns the script with:
 //   - every statement that would redefine a protected local role (postgres,
 //     indiepg_readonly, indiepg_admin) dropped: their CREATE/ALTER ROLE lines,
 //     comments, memberships granted to or from them, and privileges granted to
 //     them (see statementTouchesProtected);
+//   - the source's own SET statements replaced by globalsHeader;
 //   - every statement that is not part of a roles-and-tablespaces dump dropped:
-//     only SET, CREATE/ALTER ROLE|USER|GROUP|TABLESPACE, COMMENT ON
+//     only CREATE/ALTER ROLE|USER|GROUP|TABLESPACE, COMMENT ON
 //     ROLE|TABLESPACE, and GRANT/REVOKE of memberships or ON TABLESPACE /
 //     PARAMETER are kept, and psql meta-commands other than \restrict and
 //     \unrestrict are removed;
@@ -366,6 +375,7 @@ func (r *globalsRemovals) lostMemberships(granted, grantees []string) {
 func sanitizeGlobals(sql string) (string, globalsRemovals) {
 	var b strings.Builder
 	var rm globalsRemovals
+	b.WriteString(globalsHeader)
 	for _, seg := range splitGlobals(sql) {
 		if !seg.stmt {
 			b.WriteString(keepSafeMetaCommands(seg.text, &rm))
@@ -375,6 +385,12 @@ func sanitizeGlobals(sql string) (string, globalsRemovals) {
 		if statementTouchesProtected(toks) {
 			if granted, grantees, ok := membershipGrant(toks); ok {
 				rm.lostMemberships(granted, grantees)
+			}
+			continue
+		}
+		if isKeyword(toks, 0, "set") {
+			if len(toks) < 2 || !strings.Contains(globalsHeader+"SET escape_string_warning ", "SET "+toks[1].val+" ") {
+				rm.skip(leadingWords(toks))
 			}
 			continue
 		}
@@ -468,8 +484,6 @@ func globalsStatementAllowed(toks []globalsToken) bool {
 		}
 	}
 	switch {
-	case isKeyword(toks, 0, "set"):
-		return true
 	case isKeyword(toks, 0, "create") || isKeyword(toks, 0, "alter"):
 		return isKeyword(toks, 1, "role") || isKeyword(toks, 1, "user") ||
 			isKeyword(toks, 1, "group") || isKeyword(toks, 1, "tablespace")
@@ -533,7 +547,8 @@ func identList(toks []globalsToken, i int, stop ...string) []string {
 			}
 			stopped := false
 			for _, kw := range stop {
-				if t.val == kw {
+				// A role may be called granted; only GRANTED BY ends the list.
+				if t.val == kw && (kw != "granted" || isKeyword(toks, i+1, "by")) {
 					stopped = true
 				}
 			}

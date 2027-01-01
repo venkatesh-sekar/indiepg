@@ -124,8 +124,9 @@ END $$;`,
 		// membership is idempotent (a no-op when no membership exists) and documents
 		// the invariant in the provisioning SQL itself.
 		fmt.Sprintf(`REVOKE %s FROM %s;`, adQ, roQ),
-		// Slow-query visibility.
-		`CREATE EXTENSION IF NOT EXISTS pg_stat_statements;`,
+		// Slow-query visibility. The schema is named because these statements run
+		// with search_path pinned to pg_catalog, where nothing can be created.
+		`CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public;`,
 	}
 	return stmts, nil
 }

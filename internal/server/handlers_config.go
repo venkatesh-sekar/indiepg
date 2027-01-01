@@ -93,7 +93,8 @@ type applyTuningRequest struct {
 // we re-read the live status and stamp the now-persisted profile so the response
 // reflects exactly what the box is running.
 func (s *Server) handleApplyTuning(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := s.changeContext(w, r, packageTimeout)
+	defer cancel()
 
 	var req applyTuningRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -112,6 +113,13 @@ func (s *Server) handleApplyTuning(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+
+	unlock, err := s.lockPostgresSettings(ctx) // applying restarts Postgres
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer unlock()
 
 	// Serialize the WHOLE apply-and-persist sequence below. Two overlapping applies
 	// could otherwise interleave ALTER SYSTEM / restart / rollback / persist, so the
@@ -225,12 +233,11 @@ type schedulesUpdate struct {
 // re-asserts the private-bind safety rule on the unchanged bind addr), and
 // persists. Validation failures return the typed core error unchanged.
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
 	// Applying backup settings may restart PostgreSQL (and wait for another
 	// self-heal first), which can outlast the server's WriteTimeout; a cut-off
 	// response invites a retry (a second restart).
-	s.extendForLongOperation(w)
+	ctx, cancel := s.changeContext(w, r, packageTimeout)
+	defer cancel()
 
 	var req updateConfigRequest
 	if err := decodeJSON(r, &req, maxBodyBytes); err != nil {
@@ -350,7 +357,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if release, ok := s.claimGateForConfigSave(ctx); ok {
 		perr = s.backups.WithBackupGuard(ctx, func(ctx context.Context) error {
 			var cerr error
-			changed, cerr = s.ensureBackupConfigured(ctx, cfg)
+			changed, cerr = s.applySavedBackupConfig(ctx)
 			return cerr
 		})
 		release()

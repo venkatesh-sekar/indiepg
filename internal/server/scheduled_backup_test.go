@@ -89,6 +89,7 @@ func shrinkGateWaits(t *testing.T, wait time.Duration) {
 func TestScheduledBackupSkipsWhileImportHoldsGate(t *testing.T) {
 	shrinkGateWaits(t, 50*time.Millisecond)
 	srv, fake := handEditedConfServer(t)
+	srv.describeDatabase = noDatabase
 	require.NoError(t, srv.claimImport(context.Background(), "appdb", "appdb"))
 
 	start := time.Now()
@@ -119,6 +120,7 @@ func TestScheduledBackupSkipsDuringRestoreOrUpgrade(t *testing.T) {
 func TestScheduledBackupWaitsForGate(t *testing.T) {
 	shrinkGateWaits(t, 10*time.Second)
 	srv, fake := handEditedConfServer(t)
+	srv.describeDatabase = noDatabase
 	require.NoError(t, srv.claimImport(context.Background(), "appdb", "appdb"))
 
 	done := make(chan error, 1)
@@ -237,6 +239,7 @@ func TestConfigSaveDoesNotApplyUnderImportRestoreOrUpgrade(t *testing.T) {
 		require.Zero(t, fake.CallCount(), "%s: nothing may run", what)
 	}
 
+	srv.describeDatabase = noDatabase
 	require.NoError(t, srv.claimImport(context.Background(), "appdb", "appdb"))
 	check("import")
 	srv.releaseImportTarget("appdb")
@@ -253,4 +256,28 @@ func TestConfigSaveDoesNotApplyUnderImportRestoreOrUpgrade(t *testing.T) {
 	cfg, err := config.Load(context.Background(), srv.store)
 	require.NoError(t, err)
 	require.Equal(t, 9, cfg.RetentionDays, "the settings themselves are saved")
+}
+
+// A backup that had to wait applies the settings as they are when it starts, not as
+// they were when it began to wait.
+func TestWaitingBackupUsesTheSettingsSavedMeanwhile(t *testing.T) {
+	shrinkGateWaits(t, 10*time.Second)
+	srv, _ := handEditedConfServer(t)
+	require.NoError(t, os.Remove(srv.backups.ConfigPath()))
+	release, ok := srv.claimRestoreExclusive()
+	require.True(t, ok)
+	defer release()
+
+	done := make(chan struct{})
+	go func() { defer close(done); _ = srv.scheduledBackup(backup.TypeFull)(context.Background()) }()
+	time.Sleep(50 * time.Millisecond) // it is waiting now
+	cfg, err := config.Load(t.Context(), srv.store)
+	require.NoError(t, err)
+	cfg.RetentionDays = 9
+	require.NoError(t, config.Save(t.Context(), srv.store, cfg))
+	release()
+	<-done
+	written, err := os.ReadFile(srv.backups.ConfigPath())
+	require.NoError(t, err)
+	require.Contains(t, string(written), "repo1-retention-full=9\n")
 }

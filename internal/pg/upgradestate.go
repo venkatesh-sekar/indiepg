@@ -82,6 +82,10 @@ type PreflightMemo struct {
 	TargetMajor int       `json:"target_major"`
 	HasFail     bool      `json:"has_fail"`
 	At          time.Time `json:"at"`
+	// Warnings are the ones the operator saw. The upgrade stops if there is another
+	// one when it starts, which is also what happens after a preflight by a release
+	// that did not record them.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // UpgradeState is the single persisted document for the feature: the current/

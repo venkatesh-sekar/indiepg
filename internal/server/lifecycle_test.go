@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,18 +21,71 @@ func TestUpdateScript(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, s, "curl -fsSL")
 	require.Contains(t, s, installScriptURL)
-	require.Contains(t, s, "| sh")
 
 	// wget is the fallback.
 	s, err = updateScript(false, true)
 	require.NoError(t, err)
-	require.Contains(t, s, "wget -qO-")
+	require.Contains(t, s, "wget -qO ")
+	require.NotContains(t, s, "curl")
 	require.Contains(t, s, installScriptURL)
 
 	// Neither present -> a clear validation error, not an opaque shell failure.
 	_, err = updateScript(false, false)
 	require.Error(t, err)
 	require.Equal(t, core.CodeValidation, core.CodeOf(err))
+}
+
+// The update counts as done only if the installer arrived and ran.
+func TestUpdateScriptReportsAFailedDownload(t *testing.T) {
+	for _, tool := range []string{"curl", "wget"} {
+		script, err := updateScript(tool == "curl", tool == "wget")
+		require.NoError(t, err)
+		for name, tc := range map[string]struct {
+			download string
+			ok, ran  bool
+		}{
+			"complete":            {`echo 'touch "$RAN"' > "$out"`, true, true},
+			"the installer fails": {`echo 'touch "$RAN"; exit 3' > "$out"`, false, true},
+			"no network":          {`exit 6`, false, false},
+			"cut off":             {`echo 'touch "$RAN"' > "$out"; exit 18`, false, false},
+			"empty":               {`: > "$out"`, false, false},
+		} {
+			t.Run(tool+", "+name, func(t *testing.T) {
+				bin, tmp, ran := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "ran")
+				// The file is the argument after -o or -qO; without one the output is standard output.
+				fake := "#!/bin/sh\nout=/dev/stdout\nwhile [ $# -gt 0 ]; do case $1 in -o|-qO) out=$2;; esac; shift; done\n" + tc.download + "\n"
+				require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte(fake), 0o755))
+				cmd := osexec.Command("sh", "-c", script)
+				cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "TMPDIR=" + tmp, "RAN=" + ran}
+				out, err := cmd.CombinedOutput()
+				require.Equal(t, tc.ok, err == nil, "%v: %s", err, out)
+				_, err = os.Stat(ran)
+				require.Equal(t, tc.ran, err == nil)
+				left, err := os.ReadDir(tmp)
+				require.NoError(t, err)
+				require.Empty(t, left, "the installer file is removed")
+			})
+		}
+	}
+}
+
+// The service is restarted only for a binary that runs and is the requested version.
+func TestInstalledBinaryVersion(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "indiepg")
+	install := func(script string) {
+		require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\n"+script+"\n"), 0o755))
+	}
+	install("echo v1.2.3")
+	got, err := installedBinaryVersion(t.Context(), bin, "v1.2.3")
+	require.NoError(t, err)
+	require.Equal(t, "v1.2.3", got)
+
+	install("echo v1.2.2")
+	_, err = installedBinaryVersion(t.Context(), bin, "v1.2.3")
+	require.ErrorContains(t, err, "is still version v1.2.2")
+	install("exit 1")
+	_, err = installedBinaryVersion(t.Context(), bin, "v1.2.3")
+	require.ErrorContains(t, err, "does not run after the update")
 }
 
 func TestPlanUpdate(t *testing.T) {

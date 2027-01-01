@@ -77,7 +77,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 // logoutAuthorized reports whether a logout request proves it comes from the
 // live session holder and so may invalidate the session server-side. A cookie
-// flow must additionally pass the CSRF origin check (a Bearer flow is immune to
+// flow must additionally pass the CSRF header check (a Bearer flow is immune to
 // CSRF). A missing, expired, tampered, or cross-origin credential returns false:
 // the cookie is still cleared, but no server-side rotation occurs. Logout is
 // always POST, so requireAuth's isUnsafeMethod guard is implicit here — the CSRF
@@ -87,7 +87,7 @@ func (s *Server) logoutAuthorized(r *http.Request) bool {
 	if token == "" {
 		return false
 	}
-	if src == tokenSourceCookie && !s.csrfOriginOK(r) {
+	if src == tokenSourceCookie && !csrfHeaderOK(r) {
 		return false
 	}
 	_, err := s.auth.VerifyToken(r.Context(), token)

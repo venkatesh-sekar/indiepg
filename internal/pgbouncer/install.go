@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
@@ -77,6 +78,9 @@ type Manager struct {
 	confDir    string
 	systemdDir string
 	hostAddrs  func() ([]string, error)
+	proofWait  time.Duration
+	// login tries a password through the running pooler; tests replace it.
+	login func(ctx context.Context, s Settings, p Proof, database string) error
 }
 
 // Options configure a Manager. Runner is required for any IO; a nil Logger is
@@ -104,7 +108,10 @@ func New(opts Options) *Manager {
 	if sysDir == "" {
 		sysDir = defaultSystemdDir
 	}
-	return &Manager{runner: opts.Runner, log: log, confDir: dir, systemdDir: sysDir, hostAddrs: localInterfaceAddresses}
+	return &Manager{
+		runner: opts.Runner, log: log, confDir: dir, systemdDir: sysDir, hostAddrs: localInterfaceAddresses,
+		proofWait: proofWait, login: loginThroughPooler,
+	}
 }
 
 // ConfigPath is the absolute path to the managed pgbouncer.ini.
@@ -412,6 +419,11 @@ func atomicInstall(path string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return core.InternalError("pgbouncer: write temp file").Wrap(err)
 	}
+	// Postgres keeps a new password through a power loss, so this file has to as well.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return core.InternalError("pgbouncer: sync temp file").Wrap(err)
+	}
 	if err := tmp.Close(); err != nil {
 		return core.InternalError("pgbouncer: close temp file").Wrap(err)
 	}
@@ -427,6 +439,18 @@ func atomicInstall(path string, data []byte, mode os.FileMode) error {
 
 	if err := os.Rename(tmpName, path); err != nil {
 		return core.InternalError("pgbouncer: install file %q", path).Wrap(err)
+	}
+	return syncDir(dir)
+}
+
+// syncDir makes a rename in dir survive a power loss.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err == nil {
+		err = errors.Join(d.Sync(), d.Close())
+	}
+	if err != nil {
+		return core.InternalError("pgbouncer: sync config dir %q", dir).Wrap(err)
 	}
 	return nil
 }

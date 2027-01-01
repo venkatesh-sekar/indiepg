@@ -35,7 +35,7 @@ func TestNewExporterNoOpWhenEndpointEmpty(t *testing.T) {
 func TestNewExporterEnabledWithEndpoint(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.Default()
-	cfg.OTLPEndpoint = "localhost:4318"
+	cfg.OTLPEndpoint = "127.0.0.1:1" // not the usual port: a collector of this machine could listen there
 	cfg.OTLPInsecure = true
 
 	exp, err := NewExporter(ctx, Options{

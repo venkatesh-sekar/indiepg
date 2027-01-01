@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "ok": false,
+  "command": "db show",
+  "changed": false,
+  "dry_run": false,
+  "data": {},
+  "steps": [],
+  "warnings": [],
+  "confirm": null,
+  "error": {
+    "code": "not_found",
+    "message": "database \"nope\" does not exist",
+    "hint": ""
+  }
+}

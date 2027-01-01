@@ -178,6 +178,8 @@ type DumpOpts struct {
 	// runs in (pg_dump --snapshot), so the dump and the row counts taken in the
 	// exporting transaction describe the exact same instant of the source.
 	Snapshot string
+	// schemaOnly leaves the data out (--schema-only).
+	schemaOnly bool
 }
 
 // GlobalsDump describes how a pg_dumpall -g ran.
@@ -202,14 +204,56 @@ type RestoreOpts struct {
 	// replayed. Single-database transports set this because, unlike cluster mode,
 	// they do not migrate the source cluster's global roles.
 	NoACL bool
-	// Create adds --create so pg_restore issues CREATE DATABASE from the archive.
+	// Create creates the database the archive was dumped from, with its owner,
+	// settings and grants, and restores into that.
 	Create bool
+	// Source is the database the archive was dumped from. A restore with Create
+	// reads the database's own properties there.
+	Source *ConnInfo
+	// CreateAs is the name Create gives the database at first. OnCreated is called then,
+	// before anything is restored; it records the database and gives it its real name.
+	CreateAs  string
+	OnCreated func(context.Context) error
+	// Opening receives the statements that give the database the access rules of the
+	// source. The caller runs them (OpenDatabase) once it has verified the copy.
+	Opening *[]string
+	// EventTriggersOff receives the event triggers a trusted restore left switched off.
+	EventTriggersOff *[]string
+	// Rights receives what could not stay as it was on the source.
+	Rights *rightsChange
+	// Trusted restores as the superuser, so that whatever the dump contains runs
+	// with every right on this server. Without it a temporary role restores the
+	// dump and only what needs no superuser rights can be imported.
+	Trusted bool
+	// As is another name for the database that Create makes.
+	As string
+	// Replaces is the database this one takes the place of. Functions and types everyone
+	// could use there stay open, unless they are closed on the source.
+	Replaces string
+	// scratch marks the trial run of CheckRestore: schema only, dropped again.
+	scratch bool
 }
 
 // PgEngine wraps the pg_dump/pg_restore/pg_dumpall/psql command-line tools behind
 // the exec.Runner so the migration orchestrator never shells out directly and is
 // fully unit-testable with a FakeRunner.
 type PgEngine interface {
+	// ClusterID names the server and the timeline it is on. Object IDs are unique in that.
+	ClusterID(ctx context.Context, conn ConnInfo) (string, error)
+	// DatabaseByOID finds a database by its object ID and returns the name it has now.
+	DatabaseByOID(ctx context.Context, conn ConnInfo, oid uint32) (string, DBIdentity, error)
+	// RenameExact is RenameDatabase for exactly the database with this object ID.
+	RenameExact(ctx context.Context, conn ConnInfo, from, to string, oid uint32) error
+	// RenameShut is RenameExact for a database that is only waiting to be dropped: nobody
+	// can connect to it any more.
+	RenameShut(ctx context.Context, conn ConnInfo, from, to string, oid uint32) error
+	// DropExact drops the database if it has this object ID and refuses if it has another.
+	DropExact(ctx context.Context, conn ConnInfo, name string, oid uint32) error
+	// CloseDatabase keeps every login out of a new database, its owner included.
+	CloseDatabase(ctx context.Context, conn ConnInfo, name string) error
+	// OpenDatabase lets the logins in: with the given statements, or as into any new
+	// database if there are none.
+	OpenDatabase(ctx context.Context, conn ConnInfo, name string, access []string) error
 	// Version returns the server version string (the output of "SHOW
 	// server_version") for the connection.
 	Version(ctx context.Context, conn ConnInfo) (string, error)
@@ -241,9 +285,32 @@ type PgEngine interface {
 	DataDirectory(ctx context.Context, conn ConnInfo) (string, error)
 	// DatabaseOwner returns the role that owns a database.
 	DatabaseOwner(ctx context.Context, conn ConnInfo, name string) (string, error)
+	// OpenTo returns the databases besides except that everybody may connect to, and those
+	// of roles that can log in.
+	OpenTo(ctx context.Context, conn ConnInfo, roles, except []string) (open, logins []string, err error)
 	// RenameDatabase renames from to to, refusing new connections and
 	// terminating existing ones for the duration (see the implementation).
 	RenameDatabase(ctx context.Context, conn ConnInfo, from, to string) error
+	// PrepareReplacement closes the new database name to PUBLIC and gives it the
+	// default privileges of the original it replaces, before data goes in. trusted
+	// says that the connecting superuser restores it, on behalf of the owner.
+	PrepareReplacement(ctx context.Context, conn ConnInfo, original, name string, trusted bool) error
+	// OpenReplacement gives name the grants, settings and limits of the original, and
+	// the logins of the original the access they had (see access.go). For a database
+	// that was restored into in place, original is the database itself, and held has the
+	// Relations from before: the import gives nobody rights on those.
+	OpenReplacement(ctx context.Context, conn ConnInfo, original, name string, held []string, trusted bool) error
+	// Access reads who may use the tables of a database.
+	Access(ctx context.Context, conn ConnInfo, database string) (access, error)
+	// ObjectsLost lists what original holds and the still empty database name does not.
+	ObjectsLost(ctx context.Context, conn ConnInfo, original, name string) ([]string, error)
+	// LikeNew tells whether a database is as CREATE DATABASE makes it, with nothing in
+	// it. Rights on it and on the schema public don't count: a replacement gets those.
+	LikeNew(ctx context.Context, conn ConnInfo, name string) (bool, error)
+	// Relations lists the object IDs of the tables, views and sequences in schema public.
+	Relations(ctx context.Context, conn ConnInfo, name string) ([]string, error)
+	// SetDatabaseOwner makes owner the owner of the database.
+	SetDatabaseOwner(ctx context.Context, conn ConnInfo, name, owner string) error
 	// AllowConnections sets ALLOW_CONNECTIONS true on a database, undoing a
 	// rename that was interrupted while connections were refused.
 	AllowConnections(ctx context.Context, conn ConnInfo, name string) error
@@ -259,29 +326,58 @@ type PgEngine interface {
 	// its snapshot so pg_dump and the row counts can share it. It returns an error
 	// when the source cannot export one (callers fall back to unfrozen counts).
 	ExportSnapshot(ctx context.Context, conn ConnInfo, database string) (Snapshot, error)
-	// RestoreGlobals replays a pg_dumpall -g SQL file (roles/grants/tablespaces)
-	// into the target by piping it through psql against the maintenance database.
-	// Globals that already exist on the target (e.g. the bootstrap "postgres" role)
-	// surface as benign `ERROR: ... already exists` lines that are tolerated; any
-	// other error:/fatal: line is fatal.
+	// RestoreGlobals runs a script about roles and tablespaces (see planRoles) and stops
+	// at the first error.
 	RestoreGlobals(ctx context.Context, conn ConnInfo, path string) error
-	// ListRoles returns the names of every role on the server.
-	ListRoles(ctx context.Context, conn ConnInfo) ([]string, error)
-	// Restore runs pg_restore of dumpPath into targetDatabase.
+	// ServerRoles describes the roles and tablespaces of a server.
+	ServerRoles(ctx context.Context, conn ConnInfo) (ServerRoles, error)
+	// CheckRestore reports, before anything is changed, what in a dump cannot be
+	// restored without superuser rights. It accepts everything when opts.Trusted.
+	CheckRestore(ctx context.Context, conn ConnInfo, dumpPath string, opts RestoreOpts) error
+	// CheckSource is CheckRestore for a live source database: it dumps the schema
+	// into workDir and checks that.
+	CheckSource(ctx context.Context, src, tgt ConnInfo, workDir, scratch string) error
+	// CleanupRestores removes the temporary roles and scratch databases that an
+	// interrupted import left behind.
+	CleanupRestores(ctx context.Context, conn ConnInfo) error
+	// Restore runs pg_restore of dumpPath into targetDatabase, as a temporary role
+	// without superuser rights unless opts.Trusted.
 	Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDatabase string, opts RestoreOpts) error
 	// GrantPanelReadAccess grants indiepg's internal read-only role read access to
 	// restored user schemas so the Data explorer can browse imported databases.
 	GrantPanelReadAccess(ctx context.Context, conn ConnInfo, database string) error
 	// RowCounts returns a "schema.table" -> count map for every user BASE TABLE
-	// in the database. The flattened key is convenient for display/storage but is
-	// AMBIGUOUS when a schema or table name contains a dot (schema "a"/table "b.c"
-	// collides with schema "a.b"/table "c"); callers that must compare counts
-	// table-by-table without that collision use RowCountsByTable instead.
+	// in the database, the shape counts are stored and shown in. It connects as
+	// conn's own user, so it is for a source; the target has CountTarget.
 	RowCounts(ctx context.Context, conn ConnInfo, database string) (map[string]int64, error)
-	// RowCountsByTable is RowCounts keyed by the unambiguous (schema, name) pair, so
-	// two tables whose names flatten to the same "schema.name" string never collapse
-	// onto each other. The drop-off verification uses it so a real per-table mismatch
-	// can never be masked by a name collision.
+	// CountTarget counts a database on this server, keyed by (schema, name), through
+	// a temporary login without superuser rights.
+	CountTarget(ctx context.Context, conn ConnInfo, database string) (map[TableKey]int64, error)
+	// CheckTarget fails when that login would be refused.
+	CheckTarget(ctx context.Context, conn ConnInfo) error
+	// ViewContent reads what the materialized views of a database hold, by their quoted
+	// names. For a database of this server a temporary login reads them.
+	ViewContent(ctx context.Context, conn ConnInfo, database string, here bool) (map[string]MatView, error)
+	// FillViews fills the materialized views that a single import restored as their owner.
+	FillViews(ctx context.Context, conn ConnInfo, database, dumpPath string) error
+	// ClosedInDump lists what a dump closes to everybody and a restore without grants leaves
+	// open: parts of PostgreSQL, and what extensions open.
+	ClosedInDump(ctx context.Context, conn ConnInfo, dumpPath string) ([]string, error)
+	// DatabaseFacts reads what belongs to a database itself: locale, settings, limits.
+	DatabaseFacts(ctx context.Context, conn ConnInfo, database string) (*DatabaseInfo, error)
+	// LimitConnections sets the connection limit of a database; -1 is none.
+	LimitConnections(ctx context.Context, conn ConnInfo, database string, limit int) error
+	// CreateReplacement creates name with the locale and tablespace of original.
+	CreateReplacement(ctx context.Context, conn ConnInfo, original, name, owner string) error
+	// CheckLocale fails when tgt can't create a database with the locale that the
+	// database has on from. scratch is the name for the database it tries that with.
+	CheckLocale(ctx context.Context, from, tgt ConnInfo, database, scratch string) error
+	// LeftOut lists what the database postgres of a source holds, what was added to its
+	// template1, and the databases it uses as templates: ListDatabases names none of them.
+	LeftOut(ctx context.Context, src ConnInfo) (contents, added, templates []string, err error)
+	// Details reads what an import can't bring along as it was.
+	Details(ctx context.Context, conn ConnInfo, database string) (*Details, error)
+	// RowCountsByTable is RowCounts keyed by the (schema, name) pair.
 	RowCountsByTable(ctx context.Context, conn ConnInfo, database string) (map[TableKey]int64, error)
 }
 
@@ -313,7 +409,7 @@ func NewEngine(runner exec.Runner, log *core.Logger) PgEngine {
 // with no startup file — ideal for scraping a value. The connection password (if
 // any) rides in PGPASSWORD and is kept out of logs via Sensitive + scrubbing.
 func (e *engine) psqlScalar(ctx context.Context, conn ConnInfo, database, sql string) (string, error) {
-	out, err := e.psql(ctx, conn, database, sql)
+	out, err := e.psql(ctx, conn, database, pinned(sql))
 	if err != nil {
 		return "", err
 	}
@@ -321,15 +417,17 @@ func (e *engine) psqlScalar(ctx context.Context, conn ConnInfo, database, sql st
 }
 
 // psql runs a single SQL statement via psql against the given database and
-// returns raw stdout (-tAqX). It builds the connection args from conn.connArgs()
+// returns raw stdout (-tAqX). Queries are passed through pinned first; the DO
+// blocks of the admin package pin their own search_path. It builds the connection args from conn.connArgs()
 // and scrubs the password from any error text.
-func (e *engine) psql(ctx context.Context, conn ConnInfo, database, sql string) (string, error) {
+func (e *engine) psql(ctx context.Context, conn ConnInfo, database, sql string, flags ...string) (string, error) {
 	if database == "" {
 		database = "postgres"
 	}
 	connArgs, asUser, env, sensitive := conn.connArgs()
 	args := append([]string{}, connArgs...)
-	args = append(args, "-v", "ON_ERROR_STOP=1", "-tAqX", "-d", dbArg(database), "-c", sql)
+	args = append(args, "-v", "ON_ERROR_STOP=1", "-tAqX", "-d", dbArg(database))
+	args = append(append(args, flags...), "-c", pinEncodingSQL, "-c", sql)
 	res, err := e.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    asUser,
@@ -382,33 +480,17 @@ func (e *engine) Version(ctx context.Context, conn ConnInfo) (string, error) {
 // postgres collides with the target's own (non-overwrite mode). Roles/grants
 // are carried separately by globals, so its contents are not user data to move.
 func (e *engine) ListDatabases(ctx context.Context, conn ConnInfo) ([]DatabaseSize, error) {
-	const sql = "SELECT datname, pg_database_size(datname), pg_size_pretty(pg_database_size(datname)) " +
-		"FROM pg_database WHERE datistemplate = false AND datname NOT IN ('template0','template1','postgres') " +
-		"ORDER BY datname"
-	out, err := e.psql(ctx, conn, "postgres", sql)
+	const sql = "SELECT coalesce(json_agg(json_build_object('Name', datname, 'SizeBytes', size, " +
+		"'SizePretty', pg_size_pretty(size)) ORDER BY datname), '[]') " +
+		"FROM (SELECT datname, pg_database_size(oid) AS size FROM pg_database " +
+		"WHERE datistemplate = false AND datname NOT IN ('template0','template1','postgres')) d"
+	out, err := e.psqlScalar(ctx, conn, "postgres", sql)
 	if err != nil {
 		return nil, err
 	}
 	var dbs []DatabaseSize
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		// -tA emits pipe-delimited fields.
-		fields := strings.Split(line, "|")
-		if len(fields) < 3 {
-			return nil, core.InternalError("malformed pg_database row %q", line)
-		}
-		size, err := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64)
-		if err != nil {
-			return nil, core.InternalError("malformed database size %q", fields[1]).Wrap(err)
-		}
-		dbs = append(dbs, DatabaseSize{
-			Name:       fields[0],
-			SizeBytes:  size,
-			SizePretty: strings.TrimSpace(fields[2]),
-		})
+	if err := json.Unmarshal([]byte(out), &dbs); err != nil {
+		return nil, core.InternalError("malformed database list from %s", conn.Redacted()).Wrap(err)
 	}
 	return dbs, nil
 }
@@ -424,22 +506,6 @@ func (e *engine) DatabaseExists(ctx context.Context, conn ConnInfo, name string)
 		return false, err
 	}
 	return out == "1", nil
-}
-
-// ListRoles returns every role name on the server. The names are aggregated as a
-// JSON array so any legal role name (even one containing a newline or '|')
-// round-trips exactly.
-func (e *engine) ListRoles(ctx context.Context, conn ConnInfo) ([]string, error) {
-	out, err := e.psqlScalar(ctx, conn, "postgres",
-		"SELECT coalesce(json_agg(rolname ORDER BY rolname), '[]') FROM pg_roles")
-	if err != nil {
-		return nil, err
-	}
-	var roles []string
-	if err := json.Unmarshal([]byte(out), &roles); err != nil {
-		return nil, core.InternalError("malformed role list from %s", conn.Redacted()).Wrap(err)
-	}
-	return roles, nil
 }
 
 // DatabaseNonEmpty reports whether the database exists and has at least one user
@@ -475,8 +541,20 @@ func (e *engine) CreateDatabase(ctx context.Context, conn ConnInfo, name, owner 
 		}
 		sql += " OWNER " + core.QuoteIdent(owner)
 	}
-	_, err := e.psql(ctx, conn, "postgres", sql)
-	return err
+	sql += shutAtFirst(name)
+	return admin.CreateFromTemplate(ctx, name, func() error {
+		// psql names the SQLSTATE only on request.
+		_, err := e.psql(ctx, conn, "postgres", sql, "-v", "VERBOSITY=verbose")
+		return err
+	}, func(err error) bool {
+		return strings.Contains(errorStderr(err), " "+admin.ObjectInUse+": ")
+	}, func() (found []admin.TemplateSession, err error) {
+		out, err := e.psqlScalar(ctx, conn, "postgres", admin.TemplateSessionsSQL)
+		if err != nil {
+			return nil, err
+		}
+		return found, json.Unmarshal([]byte(out), &found)
+	})
 }
 
 // DropDatabase drops the database if it exists with DROP DATABASE ... WITH
@@ -515,6 +593,29 @@ func (e *engine) DataDirectory(ctx context.Context, conn ConnInfo) (string, erro
 	return e.psqlScalar(ctx, conn, "postgres", "SHOW data_directory")
 }
 
+// OpenTo implements Engine.
+func (e *engine) OpenTo(ctx context.Context, conn ConnInfo, roles, except []string) (open, logins []string, err error) {
+	in := func(names []string) string {
+		quoted := make([]string, len(names))
+		for i, n := range names {
+			quoted[i] = core.QuoteLiteral(n)
+		}
+		return "= ANY (ARRAY[" + strings.Join(quoted, ", ") + "]::name[])"
+	}
+	out, err := e.psqlScalar(ctx, conn, "postgres", `SELECT json_build_object(
+ 'open', (SELECT json_agg(datname ORDER BY datname) FROM pg_database d WHERE datallowconn AND NOT datname `+in(except)+`
+   AND EXISTS (SELECT 1 FROM aclexplode(coalesce(datacl, acldefault('d', datdba))) a WHERE a.grantee = 0 AND a.privilege_type = 'CONNECT')),
+ 'logins', (SELECT json_agg(rolname ORDER BY rolname) FROM pg_roles WHERE rolcanlogin AND NOT rolsuper AND rolname `+in(roles)+`))`)
+	if err != nil {
+		return nil, nil, err
+	}
+	var found struct{ Open, Logins []string }
+	if err := json.Unmarshal([]byte(out), &found); err != nil {
+		return nil, nil, core.InternalError("malformed database list").Wrap(err)
+	}
+	return found.Open, found.Logins, nil
+}
+
 // DatabaseOwner returns the name of the role that owns database name. The name is
 // returned as JSON so any legal role name round-trips exactly.
 func (e *engine) DatabaseOwner(ctx context.Context, conn ConnInfo, name string) (string, error) {
@@ -549,6 +650,12 @@ const allowConnectionsTimeout = 30 * time.Second
 // are allowed again on whichever name it ends up with — also when the rename
 // fails. A database whose connections were already disallowed is left that way.
 func (e *engine) RenameDatabase(ctx context.Context, conn ConnInfo, from, to string) error {
+	return e.rename(ctx, conn, from, to, 0, true)
+}
+
+// rename renames a database, with an oid only if it is that one. reopen lets connections
+// in again if they were allowed before.
+func (e *engine) rename(ctx context.Context, conn ConnInfo, from, to string, oid uint32, reopen bool) error {
 	if err := core.ValidateCatalogName(from, "database"); err != nil {
 		return err
 	}
@@ -563,26 +670,42 @@ func (e *engine) RenameDatabase(ctx context.Context, conn ConnInfo, from, to str
 	if allowed == "" {
 		return core.NotFoundError("database %s does not exist", core.QuoteIdent(from))
 	}
+	if oid != 0 {
+		if _, id, err := e.databaseWhere(ctx, conn, "datname = "+core.QuoteLiteral(from)); err != nil {
+			return err
+		} else if id.OID != oid {
+			return core.ConflictError("database %s is another one by now; it was left as it is", core.QuoteIdent(from))
+		}
+	}
 	current := from
 	if allowed == "t" {
-		if _, err := e.psql(ctx, conn, "postgres", "ALTER DATABASE "+core.QuoteIdent(from)+" ALLOW_CONNECTIONS false"); err != nil {
-			return err
-		}
+		// Registered before connections are refused: that statement can work
+		// although its answer is lost.
 		defer func() {
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), allowConnectionsTimeout)
 			defer cancel()
+			if current == to && !reopen {
+				return
+			}
 			if aerr := e.AllowConnections(rctx, conn, current); aerr != nil {
 				e.log.Error("could not allow connections to a database again after renaming it",
 					"database", current, "error", aerr)
 			}
 		}()
+		if _, err := e.psql(ctx, conn, "postgres", "ALTER DATABASE "+core.QuoteIdent(from)+" ALLOW_CONNECTIONS false"); err != nil {
+			return err
+		}
 	}
 	terminate := "SELECT pg_terminate_backend(pid) FROM pg_stat_activity " +
 		"WHERE datname = " + core.QuoteLiteral(from) + " AND pid <> pg_backend_pid()"
-	if _, err := e.psql(ctx, conn, "postgres", terminate); err != nil {
+	if _, err := e.psql(ctx, conn, "postgres", pinned(terminate)); err != nil {
 		return err
 	}
-	if _, err := e.psql(ctx, conn, "postgres",
+	if oid != 0 {
+		if err := e.runScript(ctx, conn, "postgres", checkedRename(from, to, oid), true); err != nil {
+			return err
+		}
+	} else if _, err := e.psql(ctx, conn, "postgres",
 		"ALTER DATABASE "+core.QuoteIdent(from)+" RENAME TO "+core.QuoteIdent(to)); err != nil {
 		return err
 	}
@@ -608,6 +731,11 @@ type DBIdentity struct {
 	// -2, set when a DROP DATABASE was interrupted part-way): it cannot be
 	// connected to and must only be dropped.
 	Valid bool
+	// Closed is true when the database refuses connections (datallowconn off).
+	Closed bool
+	// Open is true when a login other than the panel's may connect. No copy is open before
+	// its import has finished it.
+	Open bool
 }
 
 // DatabaseIdentity looks a database up in pg_database. The answer is one JSON
@@ -617,23 +745,8 @@ func (e *engine) DatabaseIdentity(ctx context.Context, conn ConnInfo, name strin
 	if err := core.ValidateCatalogName(name, "database"); err != nil {
 		return DBIdentity{}, err
 	}
-	out, err := e.psqlScalar(ctx, conn, "postgres",
-		"SELECT json_build_object('oid', oid::bigint, 'valid', datconnlimit <> -2) FROM pg_catalog.pg_database WHERE datname = "+
-			core.QuoteLiteral(name))
-	if err != nil {
-		return DBIdentity{}, err
-	}
-	if out == "" {
-		return DBIdentity{}, nil
-	}
-	var row struct {
-		OID   uint32 `json:"oid"`
-		Valid bool   `json:"valid"`
-	}
-	if err := json.Unmarshal([]byte(out), &row); err != nil || row.OID == 0 {
-		return DBIdentity{}, core.InternalError("malformed identity of database %s", core.QuoteIdent(name)).Wrap(err)
-	}
-	return DBIdentity{Exists: true, OID: row.OID, Valid: row.Valid}, nil
+	_, id, err := e.databaseWhere(ctx, conn, "datname = "+core.QuoteLiteral(name))
+	return id, err
 }
 
 // ReassignRestoredObjects hands the objects a --no-owner restore left owned by
@@ -648,6 +761,9 @@ func (e *engine) DatabaseIdentity(ctx context.Context, conn ConnInfo, name strin
 //
 // REASSIGN OWNED BY postgres cannot be used: PostgreSQL refuses it for the
 // bootstrap superuser, whose objects include the system catalogs.
+//
+// No code stays with a privileged owner (see handOver): databaseOwnerRole gets it, the
+// functions behind event triggers included, which is why those are switched off.
 func (e *engine) ReassignRestoredObjects(ctx context.Context, conn ConnInfo, database, owner string) error {
 	if err := core.ValidateCatalogName(database, "database"); err != nil {
 		return err
@@ -658,6 +774,21 @@ func (e *engine) ReassignRestoredObjects(ctx context.Context, conn ConnInfo, dat
 	if from == "" {
 		from = "postgres"
 	}
+	privileged, err := e.privilegedRoles(ctx, conn, database)
+	if err != nil {
+		return err
+	}
+	if privileged[owner] {
+		hasCode, err := e.psqlScalar(ctx, conn, database, importedCode+core.QuoteLiteral(from))
+		if err != nil {
+			return err
+		}
+		if hasCode == "t" {
+			owner = databaseOwnerRole
+		} else if owner == from {
+			return nil
+		}
+	}
 	block, err := admin.ReassignObjects(from, owner)
 	if err != nil {
 		return err
@@ -665,6 +796,29 @@ func (e *engine) ReassignRestoredObjects(ctx context.Context, conn ConnInfo, dat
 	if _, err := e.psql(ctx, conn, database, block); err != nil {
 		return core.ExecError("handing restored objects in %s to %s failed",
 			core.QuoteIdent(database), core.QuoteIdent(owner)).Wrap(err)
+	}
+	return nil
+}
+
+// disableEventTriggers switches off the event triggers of a trusted import and names them.
+// An event trigger runs in the session of whoever changes the schema, often a superuser,
+// and what it calls belongs to ordinary logins, who can rewrite it. They stay in place,
+// and only a superuser can switch them on.
+func (e *engine) disableEventTriggers(ctx context.Context, conn ConnInfo, database string, opts RestoreOpts) error {
+	found, err := e.jsonList(ctx, conn, database, `SELECT json_agg(quote_ident(evtname) ORDER BY evtname) FROM pg_event_trigger t
+ WHERE evtenabled <> 'D' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_event_trigger'::regclass AND d.objid = t.oid AND d.deptype = 'e')`)
+	if err == nil && len(found) > 0 {
+		stmts := make([]string, len(found))
+		for i, t := range found {
+			stmts[i] = "ALTER EVENT TRIGGER " + t + " DISABLE"
+		}
+		err = e.runScript(ctx, conn, database, stmts, true)
+	}
+	if err != nil {
+		return carryStderr(core.ExecError("switching off the event triggers in %s failed", core.QuoteIdent(database)), err).Wrap(err)
+	}
+	if opts.EventTriggersOff != nil {
+		*opts.EventTriggersOff = append(*opts.EventTriggersOff, found...)
 	}
 	return nil
 }
@@ -680,9 +834,18 @@ func (e *engine) Dump(ctx context.Context, conn ConnInfo, database, outPath stri
 	if level <= 0 {
 		level = 6
 	}
+	// The dump is in the encoding of the database, not in one its owner set for
+	// its sessions.
+	encoding, err := e.psqlScalar(ctx, conn, database, "SHOW server_encoding")
+	if err != nil {
+		return DumpInfo{}, err
+	}
 	connArgs, asUser, env, sensitive := conn.connArgs()
 	args := append([]string{}, connArgs...)
-	args = append(args, "-Fc", "-Z", strconv.Itoa(level))
+	args = append(args, "-Fc", "-Z", strconv.Itoa(level), "--encoding="+encoding)
+	if opts.schemaOnly {
+		args = append(args, "--schema-only")
+	}
 	if opts.Snapshot != "" {
 		args = append(args, "--snapshot="+opts.Snapshot)
 	}
@@ -709,7 +872,11 @@ func (e *engine) Dump(ctx context.Context, conn ConnInfo, database, outPath stri
 		// its own message; attach it here, password-scrubbed, so the operator sees
 		// WHY ("server version mismatch", "permission denied for table x") rather
 		// than a bare "exit status 1".
-		return DumpInfo{}, core.ExecError("pg_dump of %s failed", conn.Redacted()).
+		reason := ""
+		if strings.Contains(res.Stderr, "row-level security") {
+			reason = ": row level security applies to this login. " + rowSecurityAdvice
+		}
+		return DumpInfo{}, core.ExecError("pg_dump of %s failed%s", conn.Redacted(), reason).
 			WithDetail("stderr", e.scrubText(conn, strings.TrimSpace(res.Stderr))).Wrap(err)
 	}
 
@@ -751,7 +918,8 @@ func (e *engine) DumpGlobals(ctx context.Context, conn ConnInfo, outPath string)
 		}
 		connArgs, asUser, env, sensitive := conn.connArgs()
 		args := append([]string{}, connArgs...)
-		args = append(args, "-g")
+		// The filter reads the script as UTF-8 (see globalsHeader).
+		args = append(args, "-g", "--encoding=UTF8")
 		args = append(args, extra...)
 		args = append(args, "-f", outPath)
 		res, err := e.runner.Run(ctx, exec.RunSpec{
@@ -780,54 +948,25 @@ func (e *engine) DumpGlobals(ctx context.Context, conn ConnInfo, outPath string)
 	return GlobalsDump{NoRolePasswords: true}, nil
 }
 
-// RestoreGlobals replays a pg_dumpall -g SQL file into the target by piping it to
-// psql against the maintenance database. The globals file (roles, grants,
-// tablespaces) re-declares globals that already exist on the target — most
-// notably the bootstrap superuser, which surfaces as a hard
-// `ERROR: role "postgres" already exists` (NOT a mere NOTICE). That collision is
-// benign and expected when seeding globals into a cluster that already has its
-// own bootstrap roles, so it is excluded from the fatal check (see
-// globalsStderrFatal); every other error:/fatal: line stays fatal. A tolerated
-// run is logged as a warning and considered successful.
-//
-// The file is read here and streamed to psql via Stdin rather than passed as -f
-// so the run goes through the same connection-arg/Sensitive path as every other
-// command.
+// RestoreGlobals implements Engine. The script can hold password hashes, so it goes
+// through stdin, and terse messages keep psql from quoting it.
 func (e *engine) RestoreGlobals(ctx context.Context, conn ConnInfo, path string) error {
 	sql, err := os.ReadFile(path)
 	if err != nil {
 		return core.InternalError("cannot read globals file %s", path).Wrap(err)
 	}
-	connArgs, asUser, env, sensitive := conn.connArgs()
-	args := append([]string{}, connArgs...)
-	// No ON_ERROR_STOP: globals replay tolerates "role already exists" notices.
-	args = append(args, "-tAqX", "-d", "postgres")
+	connArgs, asUser, env, _ := conn.connArgs()
 	res, err := e.runner.Run(ctx, exec.RunSpec{
 		Name:      "psql",
 		AsUser:    asUser,
-		Args:      args,
+		Args:      append(append([]string{}, connArgs...), "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-tAqX", "-d", "postgres"),
 		Env:       env,
 		Stdin:     string(sql),
-		Sensitive: sensitive,
+		Sensitive: true,
 	})
-	stderr := e.scrubText(conn, res.Stderr)
 	if err != nil {
-		if globalsStderrFatal(stderr) {
-			return core.ExecError("restoring globals into %s failed", conn.Redacted()).
-				WithDetail("stderr", stderr).Wrap(err)
-		}
-		e.log.Warn("globals replay completed with warnings", "stderr", stderr)
-		return nil
-	}
-	// psql without ON_ERROR_STOP exits 0 even when SQL statements fail, so
-	// inspect stderr on the success path to catch fatal errors that did not
-	// affect the exit code (e.g. failed GRANTs, ALTER ROLE, tablespace errors).
-	if globalsStderrFatal(stderr) {
-		return core.ExecError("restoring globals into %s failed (psql exited 0 but stderr contains errors)", conn.Redacted()).
-			WithDetail("stderr", stderr)
-	}
-	if stderr != "" {
-		e.log.Warn("globals replay completed with warnings", "stderr", stderr)
+		return core.ExecError("adding the roles of the source to %s failed", conn.Redacted()).
+			WithDetail("stderr", e.scrubText(conn, strings.TrimSpace(res.Stderr))).Wrap(err)
 	}
 	return nil
 }
@@ -841,6 +980,9 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 	if err := core.ValidateCatalogName(targetDatabase, "database"); err != nil {
 		return err
 	}
+	if !opts.Trusted {
+		return e.restoreRestricted(ctx, conn, dumpPath, targetDatabase, opts)
+	}
 	jobs := opts.Jobs
 	if jobs <= 0 {
 		jobs = 4
@@ -853,9 +995,19 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 	// the echoed DDL into its own error message and logs. Marking it Sensitive keeps the
 	// argv and the stderr tail out of the runner's error/logs; the DDL body is then also
 	// stripped from anything we persist or log via SanitizeRestoreStderr below.
+	var facts *databaseFacts
+	if opts.Create {
+		var err error
+		if facts, targetDatabase, err = e.createFrom(ctx, conn, opts); err != nil {
+			return err
+		}
+	}
 	connArgs, asUser, env, _ := conn.connArgs()
 	args := append([]string{}, connArgs...)
 	args = append(args, "-j", strconv.Itoa(jobs), "-d", dbArg(targetDatabase))
+	// A materialized view is filled as its owner. Row security that also holds for the
+	// owner (FORCE) then applies, as it did on the source; without this it is an error.
+	args = append(args, "--enable-row-security")
 	if opts.Clean {
 		args = append(args, "--clean", "--if-exists")
 	}
@@ -865,11 +1017,15 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 	if opts.NoACL {
 		args = append(args, "--no-acl")
 	}
-	if opts.Create {
-		args = append(args, "--create")
-	}
 	args = append(args, dumpPath)
 
+	open := func() error { return nil }
+	if opts.NoACL {
+		var err error
+		if open, err = e.closeForRestore(ctx, conn, dumpPath, targetDatabase, opts.Replaces); err != nil {
+			return err
+		}
+	}
 	res, err := e.runner.Run(ctx, exec.RunSpec{
 		Name:      "pg_restore",
 		AsUser:    asUser,
@@ -881,17 +1037,69 @@ func (e *engine) Restore(ctx context.Context, conn ConnInfo, dumpPath, targetDat
 		// Scrub the password, THEN strip the echoed DDL body before this stderr flows
 		// into the wrapped error, logs, and migration history.
 		stderr := SanitizeRestoreStderr(e.scrubText(conn, res.Stderr))
-		if restoreStderrFatal(stderr) {
-			return core.ExecError("pg_restore into %s failed", core.QuoteIdent(targetDatabase)).
-				WithDetail("stderr", stderr).Wrap(err)
+		// Warnings alone leave the exit code at 0. Without an error line in stderr
+		// pg_restore was stopped from outside, or its messages are translated.
+		if err := newerRelease(stderr, ""); err != nil {
+			return err
 		}
-		// Non-zero exit with only warnings: pg_restore frequently does this for
-		// missing roles/comments. Surface as a warning, not a failure.
-		e.log.Warn("pg_restore completed with warnings",
-			"database", targetDatabase, "stderr", stderr)
-		return nil
+		return core.ExecError("pg_restore into %s failed", core.QuoteIdent(targetDatabase)).
+			WithDetail("stderr", stderr).Wrap(err)
 	}
-	return nil
+	if facts != nil {
+		super := conn.User
+		if super == "" {
+			super = "postgres"
+		}
+		if err := e.applyDatabaseFacts(ctx, conn, targetDatabase, core.QuoteIdent(super), facts, opts); err != nil {
+			return carryStderr(core.ExecError("applying the settings of %s failed", core.QuoteIdent(targetDatabase)), err).Wrap(err)
+		}
+	}
+	if err := e.disableEventTriggers(ctx, conn, targetDatabase, opts); err != nil {
+		return err
+	}
+	return open()
+}
+
+// closeForRestore keeps everyone out of a new database while the superuser restores a
+// dump into it without the grants of the source: a function that was closed there is open
+// here until the end. What it returns closes those functions and lets everyone in again,
+// if they could get in before. The restore itself may have failed, or been stopped, and
+// then the database stays closed.
+func (e *engine) closeForRestore(ctx context.Context, conn ConnInfo, dumpPath, database, replaces string) (func() error, error) {
+	fail := func(err error) error {
+		return carryStderr(core.ExecError("setting who may use %s during the import failed", core.QuoteIdent(database)), err).Wrap(err)
+	}
+	plan, err := e.readPlan(ctx, conn, dumpPath, false)
+	if err != nil {
+		return nil, err
+	}
+	end, err := admin.EndSessionsWithoutAccess(database)
+	if err != nil {
+		return nil, err
+	}
+	public, err := e.psqlScalar(ctx, conn, database, `SELECT string_agg(a.privilege_type, ', ') FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+ WHERE d.datname = current_database() AND a.grantee = 0`)
+	if err != nil {
+		return nil, fail(err)
+	}
+	db := core.QuoteIdent(database)
+	if err := e.runScript(ctx, conn, database, []string{"REVOKE ALL ON DATABASE " + db + " FROM PUBLIC", end}, false); err != nil {
+		return nil, fail(err)
+	}
+	again, err := e.openAgain(ctx, conn, replaces)
+	if err != nil {
+		return nil, fail(err)
+	}
+	return func() error {
+		stmts := []string{openExtensions, again, closeObjects(plan.closed)}
+		if public != "" {
+			stmts = append(stmts, "GRANT "+public+" ON DATABASE "+db+" TO PUBLIC")
+		}
+		if err := e.runScript(ctx, conn, database, stmts, true); err != nil {
+			return fail(err)
+		}
+		return nil
+	}, nil
 }
 
 // panelReadOnlyRole mirrors pg.ReadOnlyRole without importing internal/pg into
@@ -916,42 +1124,10 @@ func (e *engine) GrantPanelReadAccess(ctx context.Context, conn ConnInfo, databa
 	if err != nil {
 		return err
 	}
-	if _, err := e.psql(ctx, conn, database, strings.Join(stmts, "\n")); err != nil {
-		return core.ExecError("granting panel read access on %s failed", core.QuoteIdent(database)).Wrap(err)
+	if err := e.runScript(ctx, conn, database, []string{strings.Join(stmts, "\n")}, true); err != nil {
+		return carryStderr(core.ExecError("granting panel read access on %s failed", core.QuoteIdent(database)), err).Wrap(err)
 	}
 	return nil
-}
-
-// restoreStderrFatal reports whether pg_restore stderr contains a genuine error
-// (an "error:" or "fatal:" line) versus benign warnings. It runs on the sanitized
-// stderr, whose pg_restore diagnostic lines (which carry the error:/fatal: markers)
-// are preserved — only the echoed DDL command body is stripped.
-func restoreStderrFatal(stderr string) bool {
-	lower := strings.ToLower(stderr)
-	return strings.Contains(lower, "error:") || strings.Contains(lower, "fatal:")
-}
-
-// globalsStderrFatal is restoreStderrFatal specialised for a pg_dumpall -g replay.
-// A globals replay idempotently re-declares roles/tablespaces that already exist
-// on the target — `ERROR: role "postgres" already exists` is the canonical one,
-// emitted because the target cluster already has its bootstrap superuser. That
-// line carries the "error:" marker but is a benign, expected collision, so any
-// error:/fatal: line whose message is an "already exists" is NOT fatal. Every
-// other error:/fatal: line (a real failure: bad SQL, permission denied, a missing
-// tablespace path) keeps the run fatal. Evaluated line-by-line so a real error on
-// one line is never excused by an "already exists" on another.
-func globalsStderrFatal(stderr string) bool {
-	for _, line := range strings.Split(stderr, "\n") {
-		lower := strings.ToLower(line)
-		if !strings.Contains(lower, "error:") && !strings.Contains(lower, "fatal:") {
-			continue
-		}
-		if strings.Contains(lower, "already exists") {
-			continue // benign idempotent re-declaration of an existing global
-		}
-		return true
-	}
-	return false
 }
 
 // SanitizeRestoreStderr removes the DDL body pg_restore echoes after a "Command was:"
@@ -990,21 +1166,13 @@ func SanitizeRestoreStderr(stderr string) string {
 }
 
 // RowCounts returns a "schema.table" -> row count map for every user BASE TABLE in
-// the database. It delegates to RowCountsByTable and flattens the result; the flat
-// key is kept for display/storage (History row counts, the ssh-less session
-// document) where its potential collision is harmless. Callers that VERIFY counts
-// table-by-table use RowCountsByTable directly so a name collision cannot mask a
-// real mismatch.
+// the database: RowCountsByTable, flattened.
 func (e *engine) RowCounts(ctx context.Context, conn ConnInfo, database string) (map[string]int64, error) {
 	byTable, err := e.RowCountsByTable(ctx, conn, database)
 	if err != nil {
 		return nil, err
 	}
-	counts := make(map[string]int64, len(byTable))
-	for k, n := range byTable {
-		counts[k.Schema+"."+k.Name] = n
-	}
-	return counts, nil
+	return flattenRowCounts(byTable), nil
 }
 
 // RowCountsByTable returns a (schema, name) -> row count map for every user BASE
@@ -1020,56 +1188,49 @@ func (e *engine) RowCountsByTable(ctx context.Context, conn ConnInfo, database s
 	// so a name containing a '|', a newline, or leading/trailing spaces survives intact.
 	// This keeps the (schema, name) keys byte-identical to meta.json, which
 	// migrate-push.sh builds the SAME way (json_build_object('schema',…,'name',…)) — a
-	// flattened text parse here would corrupt those identifiers and break parity. coalesce
-	// guarantees a "[]" for an empty database; json_agg honours the ORDER BY for stable
-	// counting order.
-	out, err := e.psqlScalar(ctx, conn, database, rowCountListSQL)
+	// flattened text parse here would corrupt those identifiers and break parity.
+	out, err := e.psqlScalar(ctx, conn, database, tableListSQL)
 	if err != nil {
 		return nil, err
 	}
-	if out == "" {
-		out = "[]" // defensive: an empty scalar is an empty listing
+	listed, err := parseTableList(out)
+	if err != nil {
+		return nil, err
 	}
-
-	var listed []struct {
-		Schema string `json:"schema"`
-		Name   string `json:"name"`
-	}
-	if err := json.Unmarshal([]byte(out), &listed); err != nil {
-		return nil, core.InternalError("malformed table listing from %s", conn.Redacted()).Wrap(err)
-	}
-
-	counts := make(map[TableKey]int64, len(listed))
-	for _, t := range listed {
-		n, err := e.countRows(ctx, conn, database, t.Schema, t.Name)
-		if err != nil {
-			return nil, err
-		}
-		counts[TableKey{Schema: t.Schema, Name: t.Name}] = n
-	}
-	return counts, nil
+	return countTables(listed, func(t listedTable) (int64, error) {
+		return e.countRows(ctx, conn, database, t)
+	})
 }
 
-// rowCountListSQL lists every user BASE TABLE as a JSON array of
-// {"schema","name"} objects; shared by RowCountsByTable and the snapshot counts.
-const rowCountListSQL = "SELECT coalesce(json_agg(json_build_object('schema', table_schema, 'name', table_name) " +
-	"ORDER BY table_schema, table_name), '[]'::json) " +
-	"FROM information_schema.tables " +
-	"WHERE table_type = 'BASE TABLE' " +
-	"AND table_schema NOT IN ('pg_catalog','information_schema')"
-
-// countRows returns the row count of a single schema-qualified table.
-func (e *engine) countRows(ctx context.Context, conn ConnInfo, database, schema, table string) (int64, error) {
-	sql := "SELECT count(*) FROM " + core.QuoteQualified(schema, table)
-	out, err := e.psqlScalar(ctx, conn, database, sql)
+// countRows returns the number of rows stored in one table. psql's \copy reads
+// them into /dev/null and reports how many there were ("COPY 42"), so the rows
+// never reach this process.
+func (e *engine) countRows(ctx context.Context, conn ConnInfo, database string, t listedTable) (int64, error) {
+	connArgs, asUser, env, sensitive := conn.connArgs()
+	args := append([]string{}, connArgs...)
+	// Without -q: the "COPY 42" line is the answer.
+	args = append(args, "-v", "ON_ERROR_STOP=1", "-tAX", "-d", dbArg(database), "-c", pinEncodingSQL,
+		"-c", "BEGIN READ ONLY", "-c", pinLocalSQL, "-c", rowSecurityOffSQL,
+		"-c", `\copy `+copyTarget(t)+" TO '/dev/null' "+copyAsStored, "-c", "COMMIT")
+	res, err := e.runner.Run(ctx, exec.RunSpec{
+		Name:      "psql",
+		AsUser:    asUser,
+		Args:      args,
+		Env:       env,
+		Sensitive: sensitive,
+	})
 	if err != nil {
-		return 0, err
+		return 0, e.scrub(conn, core.ExecError("counting the rows of %s failed against %s", core.QuoteQualified(t.Schema, t.Name), conn.Redacted()).
+			WithDetail("stderr", e.scrubText(conn, res.Stderr)).Wrap(err))
 	}
-	n, err := strconv.ParseInt(out, 10, 64)
-	if err != nil {
-		return 0, core.InternalError("malformed row count %q for %s.%s", out, schema, table).Wrap(err)
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		if tag, ok := strings.CutPrefix(strings.TrimSpace(line), "COPY "); ok {
+			if n, perr := strconv.ParseInt(tag, 10, 64); perr == nil {
+				return n, nil
+			}
+		}
 	}
-	return n, nil
+	return 0, core.InternalError("malformed row count for %s.%s", t.Schema, t.Name)
 }
 
 // fileSHA256 returns the hex-encoded SHA-256 of a file's contents, streaming it

@@ -64,24 +64,6 @@ func (r *failOnceRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunRe
 
 func (r *failOnceRunner) DryRun() bool { return r.base.DryRun() }
 
-type inactiveOnceRunner struct {
-	base      *exec.FakeRunner
-	remaining int
-}
-
-func (r *inactiveOnceRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResult, error) {
-	res, err := r.base.Run(ctx, spec)
-	if r.remaining > 0 && strings.Contains(argvOf(spec), "systemctl is-active pgbouncer") {
-		r.remaining--
-		res.Stdout = "inactive\n"
-		res.ExitCode = 3
-		return res, nil
-	}
-	return res, err
-}
-
-func (r *inactiveOnceRunner) DryRun() bool { return r.base.DryRun() }
-
 func (s *fakeState) GetConfig(_ context.Context, key string) (string, error) {
 	if s.getErr != nil {
 		return "", s.getErr
@@ -182,23 +164,6 @@ func TestEnable_HappyPath_WiresEveryStepInOrder(t *testing.T) {
 	require.True(t, enabled)
 }
 
-func TestEnable_SecondRunIsIdempotentNoBounce(t *testing.T) {
-	m, _ := newEnableManager(t)
-	src := okSource()
-	state := newFakeState()
-
-	_, err := m.Enable(context.Background(), src, state, okParams())
-	require.NoError(t, err)
-
-	// Re-run with identical inputs: nothing changes on disk, so no reload fires.
-	res2, err := m.Enable(context.Background(), src, state, okParams())
-	require.NoError(t, err)
-	require.False(t, res2.ConfigChanged, "unchanged config must not be rewritten")
-	require.False(t, res2.UserlistChanged, "unchanged auth_file must not be rewritten")
-	require.False(t, res2.Reloaded, "an unchanged pooler must never be bounced")
-	require.True(t, res2.Running)
-}
-
 func TestEnable_ListenerRestartFailureRestoresLastKnownGood(t *testing.T) {
 	base := exec.NewFakeRunner()
 	base.On("is-active pgbouncer", exec.FakeResponse{Stdout: "active\n"})
@@ -236,64 +201,74 @@ func TestEnable_ListenerRestartFailureRestoresLastKnownGood(t *testing.T) {
 		"one failed apply restart must be followed by one rollback restart")
 }
 
-func TestEnable_ReloadsOnlyWhenSomethingChanged(t *testing.T) {
-	m, _ := newEnableManager(t)
-	state := newFakeState()
-
-	// First enable for role "app".
-	_, err := m.Enable(context.Background(), okSource(), state, okParams())
-	require.NoError(t, err)
-
-	// Adding a second role changes the auth_file (but the pool config is unchanged
-	// at the same max_connections): a reload must still fire to pick up the user.
-	src2 := &fakeVerifierSource{out: []pg.RoleVerifier{
-		{Name: "app", Verifier: testVerifier},
-		{Name: "worker", Verifier: testVerifier},
-	}}
-	p2 := okParams()
-	p2.RoleNames = []string{"app", "worker"}
-	res, err := m.Enable(context.Background(), src2, state, p2)
-	require.NoError(t, err)
-	require.True(t, res.UserlistChanged)
-	require.False(t, res.ConfigChanged)
-	require.True(t, res.Reloaded, "an auth_file change must trigger a reload")
-	require.ElementsMatch(t, []string{"app", "worker"}, res.PooledRoles)
+// Saving the Pooler page while apps are connected: PgBouncer takes the change from
+// a reload, is asked whether it did, and is never restarted.
+func TestEnable_SaveOfARunningPoolerOnlyReloads(t *testing.T) {
+	const enable, reload, start = "systemctl enable --now pgbouncer", "RELOAD", "systemctl start pgbouncer"
+	both := EnableParams{RoleNames: []string{"other_app", "myapp_app"}, Databases: []string{"other", "myapp"}, PGMaxConnections: 100, Profile: pg.ProfileMixed}
+	same := EnableParams{RoleNames: []string{"other_app"}, Databases: []string{"other"}, PGMaxConnections: 100, Profile: pg.ProfileMixed}
+	tests := map[string]struct {
+		params  EnableParams
+		arrange func(*routeRig)
+		code    core.Code
+		says    string
+		calls   []string
+	}{
+		"saved":           {params: both, calls: []string{enable, reload}},
+		"nothing changed": {params: same, calls: []string{enable, reload}},
+		"it was down":     {params: both, arrange: func(r *routeRig) { r.unit.state = "failed" }, calls: []string{enable, reload}},
+		"rejected": {both, func(r *routeRig) { r.unit.reloadErrs = 1 }, core.CodeExec, "undone",
+			[]string{enable, reload, reload}},
+		"silently not in": {both, func(r *routeRig) { r.unit.ignores = 1 }, core.CodeExec, `does not route "myapp"`,
+			[]string{enable, reload, reload}},
+		"pgbouncer dies": {both, func(r *routeRig) { r.unit.diesOn = 1 }, core.CodeExec, "started again",
+			[]string{enable, reload, start}},
+		"it was down and stays down": {same, func(r *routeRig) { r.unit.state, r.unit.startErr = "failed", true }, core.CodeInternal, "it is down",
+			[]string{enable, start}},
+		"settings not saved": {both, func(r *routeRig) { r.state.setErr = core.InternalError("disk full") }, core.CodeExec, "undone",
+			[]string{enable, reload, reload}},
+		"no answer about the service": {same, func(r *routeRig) { r.unit.unknown = true }, core.CodeExec, "could not determine service state",
+			[]string{enable, reload}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rig := newRouteRig(t)
+			before := rig.files(t)
+			if tc.arrange != nil {
+				tc.arrange(rig)
+			}
+			res, err := rig.m.Enable(t.Context(), rig.src, rig.state, tc.params)
+			require.Equal(t, tc.calls, rig.unit.changes())
+			if tc.code == "" {
+				require.NoError(t, err)
+				require.True(t, res.Running)
+				require.False(t, res.Restarted)
+				require.ElementsMatch(t, tc.params.Databases, rig.unit.config.routes, "PgBouncer uses the change")
+				return
+			}
+			requireCode(t, err, tc.code)
+			require.ErrorContains(t, err, tc.says)
+			require.Equal(t, before, rig.files(t))
+		})
+	}
 }
 
-func TestEnable_AuthReloadFailureRestoresLastKnownGood(t *testing.T) {
-	base := exec.NewFakeRunner()
-	base.On("is-active pgbouncer", exec.FakeResponse{Stdout: "active\n"})
-	runner := &inactiveOnceRunner{base: base}
-	m := New(Options{Runner: runner, Logger: core.Discard(), ConfDir: t.TempDir(), SystemdDir: t.TempDir()})
-	state := newFakeState()
-
-	_, err := m.Enable(context.Background(), okSource(), state, okParams())
+// A save that stopped after writing the files is finished by saving again, although
+// no file changes then.
+func TestEnable_FinishesASaveThatWasInterrupted(t *testing.T) {
+	rig := newRouteRig(t)
+	saved := rig.state.kv[SettingsConfigKey]
+	params := EnableParams{RoleNames: []string{"myapp_app"}, Databases: []string{"myapp"}, PGMaxConnections: 100, Profile: pg.ProfileMixed}
+	_, err := rig.m.Enable(t.Context(), rig.src, rig.state, params)
 	require.NoError(t, err)
-	before, err := os.ReadFile(m.UserlistPath())
+	rig.state.kv[SettingsConfigKey] = saved
+	rig.unit.config.routes = []string{"other"} // what the reload would have replaced
+
+	res, err := rig.m.Enable(t.Context(), rig.src, rig.state, params)
 	require.NoError(t, err)
-
-	base.Reset()
-	runner.remaining = 1
-	params := okParams()
-	params.RoleNames = []string{"app", "worker"}
-	source := &fakeVerifierSource{out: []pg.RoleVerifier{
-		{Name: "app", Verifier: testVerifier},
-		{Name: "worker", Verifier: testVerifier},
-	}}
-	res, err := m.Enable(context.Background(), source, state, params)
-	require.Error(t, err)
-	require.Equal(t, core.CodeExec, core.CodeOf(err))
-	require.Contains(t, err.Error(), "automatically rolled back")
-	require.True(t, res.UserlistChanged)
-
-	after, readErr := os.ReadFile(m.UserlistPath())
-	require.NoError(t, readErr)
-	require.Equal(t, before, after)
-	settings, loadErr := LoadSettings(context.Background(), state)
-	require.NoError(t, loadErr)
-	require.Equal(t, []string{"app"}, settings.Roles)
-	require.Contains(t, allArgv(base), "systemctl restart pgbouncer",
-		"a failed live reload must restore the files and restart last-known-good")
+	require.False(t, res.ConfigChanged)
+	require.True(t, res.Reloaded)
+	require.Equal(t, []string{"myapp"}, rig.unit.config.routes)
 }
 
 func TestEnable_VerifierErrorStopsBeforeWritingFiles(t *testing.T) {
@@ -367,103 +342,6 @@ func TestEnable_ServiceNotRunningAfterStartIsNotRecorded(t *testing.T) {
 	// report success over a pooler that never came up.
 	require.Equal(t, core.CodeExec, core.CodeOf(err))
 	require.False(t, res.Running)
-}
-
-// TestEnable_NoConfigChangeReRunOverDeadPoolerFailsAtFinalGate covers the OTHER
-// dead-pooler catch point: the flow's final IsRunning gate (enable.go:213-216).
-// On an idempotent re-run where nothing changed, Reload is skipped entirely, so
-// that final gate is the ONLY thing standing between a pooler that has since
-// died and the code persisting enabled=true — which would make the panel report
-// a live pooler over a dead one. TestEnable_ServiceNotRunningAfterStartIsNotRecorded
-// only exercises the first-run path, where Reload's own post-apply verify fires
-// first; deleting the final gate leaves that test (and the whole suite) green.
-func TestEnable_NoConfigChangeReRunOverDeadPoolerFailsAtFinalGate(t *testing.T) {
-	m, r := newEnableManager(t)
-	state := newFakeState()
-
-	// First enable succeeds on a healthy pooler: both files are written, the unit
-	// reports active, and enabled=true is persisted.
-	res1, err := m.Enable(context.Background(), okSource(), state, okParams())
-	require.NoError(t, err)
-	require.True(t, res1.Running)
-	require.Equal(t, "true", state.kv[EnabledConfigKey])
-	persistsAfterFirst := len(state.setKeys)
-
-	// The pooler then dies out from under us. A definitive "inactive" (no runner
-	// error) makes IsRunning return a clean (false, nil), so the failure can only
-	// be caught by the flow's own gate, not by an IsRunning transport error.
-	r.On("is-active pgbouncer", exec.FakeResponse{Stdout: "inactive\n"})
-
-	// Re-run with identical inputs: nothing changes on disk, so Reload is skipped.
-	// The final IsRunning gate must catch the dead pooler.
-	res2, err := m.Enable(context.Background(), okSource(), state, okParams())
-	require.Error(t, err)
-
-	// Proof it was the FINAL gate (not Reload, not an IsRunning transport error):
-	//   - Reload was skipped, so nothing changed on this run.
-	require.False(t, res2.ConfigChanged, "an unchanged config must not be rewritten")
-	require.False(t, res2.UserlistChanged, "an unchanged auth_file must not be rewritten")
-	require.False(t, res2.Reloaded, "no reload may fire when nothing changed")
-	//   - The final gate reports CodeInternal ("did not come up after enable");
-	//     Reload's dead-pooler error is CodeExec ("not running afterward") and
-	//     IsRunning's transport error is CodeExec ("could not determine state"),
-	//     so this uniquely pins the enable.go:213 gate.
-	require.Equal(t, core.CodeInternal, core.CodeOf(err))
-	require.ErrorContains(t, err, "did not come up after enable")
-	require.False(t, res2.Running, "a dead pooler must be reported down, never up")
-
-	// The gate short-circuits before the persist step, so enabled is NOT
-	// re-written over a dead pooler — SetConfig is not called again.
-	require.Len(t, state.setKeys, persistsAfterFirst,
-		"the final gate must return before persisting when the pooler is down")
-}
-
-// TestEnable_NoConfigChangeReRunUndeterminableStateFailsAtFinalGate is the
-// error-arm counterpart to the test above. The flow's final gate (enable.go:208)
-// has TWO ways to catch a bad pooler on the no-change re-run: `if !running`
-// (definitive dead, covered above) AND `if err != nil` — IsRunning could not even
-// ask systemctl, so the state is genuinely UNKNOWN. That "couldn't ask" arm must
-// surface loudly, never be swallowed. IsRunning returns (false, err) only when
-// stdout is empty AND the runner errored, so this drives exactly that branch.
-// Without this test, dropping IsRunning's error return (`running, _ :=
-// m.IsRunning(ctx)`) would silently downgrade "unknown" to the definitive "did
-// not come up" — a regression the definitive-dead test cannot catch, since it
-// never exercises the error branch.
-func TestEnable_NoConfigChangeReRunUndeterminableStateFailsAtFinalGate(t *testing.T) {
-	m, r := newEnableManager(t)
-	state := newFakeState()
-
-	// First enable succeeds on a healthy pooler.
-	res1, err := m.Enable(context.Background(), okSource(), state, okParams())
-	require.NoError(t, err)
-	require.True(t, res1.Running)
-	persistsAfterFirst := len(state.setKeys)
-
-	// systemctl itself can no longer be reached: an EMPTY stdout paired with a
-	// runner error is the only shape that makes IsRunning return (false, err)
-	// rather than a definitive (false, nil), so this exercises the gate's
-	// error-propagation arm and not its `!running` arm.
-	r.On("is-active pgbouncer", exec.FakeResponse{Err: errors.New("systemctl: command not found")})
-
-	// Re-run with identical inputs: nothing changes on disk, so Reload is skipped
-	// and the final IsRunning gate is the only thing that can react.
-	res2, err := m.Enable(context.Background(), okSource(), state, okParams())
-	require.Error(t, err)
-	require.False(t, res2.Reloaded, "no reload may fire when nothing changed")
-
-	// The gate must propagate IsRunning's "couldn't ask" error verbatim (CodeExec,
-	// "could not determine service state") — NOT downgrade it to the definitive
-	// "did not come up after enable" (CodeInternal). If IsRunning's error return
-	// were dropped, the flow would report the latter instead, failing here.
-	require.Equal(t, core.CodeExec, core.CodeOf(err))
-	require.ErrorContains(t, err, "could not determine service state")
-	require.NotContains(t, err.Error(), "did not come up after enable",
-		"an unknown state must not be reported as a definitive down")
-	require.False(t, res2.Running, "an undeterminable state must never report the pooler up")
-
-	// An unknown state must not persist enabled=true either — no re-persist.
-	require.Len(t, state.setKeys, persistsAfterFirst,
-		"an undeterminable pooler state must not persist enabled=true")
 }
 
 func TestEnable_DoesNotPersistWhenBringUpFails(t *testing.T) {

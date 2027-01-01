@@ -3,7 +3,7 @@
 - **Date:** 2026-06-21
 - **Status:** Approved design (pre-implementation)
 - **Working name:** `indiepg` (placeholder — trivially renamed; it's just the binary/module name)
-- **Supersedes:** the `sm` CLI at `/primary01/git/server-management` (fresh rewrite, not a fork)
+- **Supersedes:** the `sm` CLI, its predecessor (fresh rewrite, not a fork)
 
 ---
 

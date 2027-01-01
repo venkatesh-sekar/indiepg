@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,7 +56,7 @@ func (e liveEnv) connect(t *testing.T, c ConnInfo, user, password, db string) *p
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		c.Host, c.Port, user, password, core.QuoteLiteral(db)))
+		c.Host, c.Port, user, password, "'"+strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(db)+"'"))
 	require.NoError(t, err, "connect %s@%s/%s", user, c.Port, db)
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn
@@ -125,8 +126,8 @@ func TestMigrateIntegration(t *testing.T) {
 		`INSERT INTO public.events (at) SELECT now() FROM generate_series(1, 100)`,
 	)
 
-	// --- target fixtures: the panel's read-only role, an empty pre-created
-	// database (cluster item 8) and an app-owned target (single-db item 2).
+	// --- target fixtures: the panel's read-only role, a database with a name of the
+	// source and an app-owned target (single-db item 2).
 	execAll(t, tgtAdmin,
 		`CREATE ROLE indiepg_readonly NOLOGIN`,
 		`CREATE ROLE owner_role LOGIN PASSWORD 'ownerpw'`,
@@ -134,9 +135,13 @@ func TestMigrateIntegration(t *testing.T) {
 		`CREATE DATABASE "order"`, // exists, holds no tables
 	)
 
-	t.Run("cluster keeps ownership, strips SUPERUSER, restores into an empty existing db", func(t *testing.T) {
+	t.Run("cluster refuses an existing db, keeps ownership, strips SUPERUSER", func(t *testing.T) {
 		rec := &notesRecorder{}
 		job := Job{Mode: ModeCluster, Source: env.src, Target: env.tgt, ExcludeDatabases: []string{"single_src"}}
+		require.ErrorContains(t, env.orch(t).Direct(ctx, job, rec), `already exist on this server, nothing was changed: "order"`)
+		require.False(t, scalar[bool](t, tgtAdmin, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app')`))
+		execAll(t, tgtAdmin, `DROP DATABASE "order"`)
+		rec = &notesRecorder{}
 		require.NoError(t, env.orch(t).Direct(ctx, job, rec), "failed: %v", rec.failed)
 		require.True(t, rec.succeeded)
 		require.True(t, notesContain(rec.notes, `"app": SUPERUSER, REPLICATION`), rec.notes)
@@ -226,13 +231,18 @@ func TestMigrateIntegration(t *testing.T) {
 	})
 
 	t.Run("a newer source major is refused before anything is dumped", func(t *testing.T) {
-		src := env.tgt // PG17
+		const majorSQL = `SELECT current_setting('server_version_num')::int / 10000`
+		newer, older := scalar[int](t, tgtAdmin, majorSQL), scalar[int](t, srcAdmin, majorSQL)
+		if newer == older {
+			t.Skip("both servers run the same major version")
+		}
+		src := env.tgt
 		src.Database = "postgres"
 		rec := &fakeRecorder{}
-		err := env.orch(t).Direct(ctx, Job{Mode: ModeSingleDB, Source: src, Target: env.src /* PG16 */, TargetDatabase: "never_created"}, rec)
+		err := env.orch(t).Direct(ctx, Job{Mode: ModeSingleDB, Source: src, Target: env.src, TargetDatabase: "never_created"}, rec)
 		require.Error(t, err)
 		require.Equal(t, core.CodeValidation, core.CodeOf(err))
-		require.Contains(t, err.Error(), "PostgreSQL 17 but this server runs PostgreSQL 16")
+		require.Contains(t, err.Error(), fmt.Sprintf("PostgreSQL %d but this server runs PostgreSQL %d", newer, older))
 		require.False(t, scalar[bool](t, srcAdmin, `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'never_created')`))
 	})
 
@@ -248,7 +258,7 @@ func TestMigrateIntegration(t *testing.T) {
 		src.User, src.Password = "limited", "limpw"
 		rec := &notesRecorder{}
 		job := Job{Mode: ModeCluster, Source: src, Target: env.tgt, Overwrite: true,
-			ExcludeDatabases: []string{"my-app", "order", "single_src"}}
+			ExcludeDatabases: []string{"my-app", "order", "single_src"}, ExistingRoles: []string{"app", "app2"}}
 		require.NoError(t, env.orch(t).Direct(ctx, job, rec), "failed: %v", rec.failed)
 		require.True(t, notesContain(rec.notes, "created without one"), rec.notes)
 		require.Equal(t, "limited", scalar[string](t, tgtAdmin, `SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = 'limited_db'`))

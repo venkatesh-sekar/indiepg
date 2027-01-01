@@ -152,70 +152,6 @@ func TestIsUnsafeMethod(t *testing.T) {
 	}
 }
 
-func TestCSRFOriginOK(t *testing.T) {
-	srv := &Server{cfg: config.Config{BindAddr: "127.0.0.1:8443"}}
-
-	newReq := func() *http.Request {
-		return httptest.NewRequest(http.MethodPost, "/api/config", nil)
-	}
-
-	t.Run("matching Origin host accepted", func(t *testing.T) {
-		r := newReq()
-		r.Header.Set("Origin", "https://127.0.0.1:8443")
-		require.True(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("matching Origin host with different port accepted", func(t *testing.T) {
-		// A TLS-terminating proxy may rewrite the port; host match suffices.
-		r := newReq()
-		r.Header.Set("Origin", "https://127.0.0.1")
-		require.True(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("matching Referer accepted when no Origin", func(t *testing.T) {
-		r := newReq()
-		r.Header.Set("Referer", "https://127.0.0.1:8443/app/config")
-		require.True(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("foreign Origin rejected", func(t *testing.T) {
-		r := newReq()
-		r.Header.Set("Origin", "https://evil.example.com")
-		require.False(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("foreign Referer rejected", func(t *testing.T) {
-		r := newReq()
-		r.Header.Set("Referer", "https://evil.example.com/x")
-		require.False(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("no Origin or Referer rejected", func(t *testing.T) {
-		require.False(t, srv.csrfOriginOK(newReq()))
-	})
-
-	t.Run("custom CSRF header accepted regardless of origin", func(t *testing.T) {
-		r := newReq()
-		r.Header.Set(csrfHeaderName, "1")
-		require.True(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("custom header accepted even with foreign Origin", func(t *testing.T) {
-		// The non-simple header cannot be set cross-site without a preflight,
-		// so its presence is an independent same-origin proof.
-		r := newReq()
-		r.Header.Set("Origin", "https://evil.example.com")
-		r.Header.Set(csrfHeaderName, "1")
-		require.True(t, srv.csrfOriginOK(r))
-	})
-
-	t.Run("garbage Origin value rejected", func(t *testing.T) {
-		r := newReq()
-		r.Header.Set("Origin", "://::not a url")
-		require.False(t, srv.csrfOriginOK(r))
-	})
-}
-
 // TestRequireAuthCSRF exercises the CSRF backstop end to end through the
 // requireAuth middleware: cookie-authenticated unsafe methods need a same-origin
 // signal, while Bearer clients and safe methods are unaffected.
@@ -245,12 +181,17 @@ func TestRequireAuthCSRF(t *testing.T) {
 		require.Equal(t, http.StatusConflict, code)
 	})
 
-	t.Run("cookie POST with same-origin allowed", func(t *testing.T) {
-		code := do(func(r *http.Request) {
-			r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
-			r.Header.Set("Origin", bindOrigin)
-		})
-		require.Equal(t, http.StatusOK, code)
+	// The host name alone does not tell the panel from another application there.
+	t.Run("cookie POST with only an origin or referer of this host blocked", func(t *testing.T) {
+		for _, header := range []string{"Origin", "Referer"} {
+			for _, from := range []string{bindOrigin, "https://127.0.0.1:9443", "https://127.0.0.1"} {
+				code := do(func(r *http.Request) {
+					r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+					r.Header.Set(header, from)
+				})
+				require.Equal(t, http.StatusConflict, code, "%s: %s", header, from)
+			}
+		}
 	})
 
 	t.Run("cookie POST with foreign origin blocked", func(t *testing.T) {

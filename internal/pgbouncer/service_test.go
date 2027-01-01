@@ -222,6 +222,18 @@ func TestIsRunning_TrueWhenActive(t *testing.T) {
 	require.True(t, running)
 }
 
+// PgBouncer tells systemd when it begins to read its files again and when it is
+// done. In between the unit is "reloading": it runs, and serves its clients.
+func TestIsRunning_TrueWhileReloading(t *testing.T) {
+	m, r := newServiceManager()
+	r.On("is-active pgbouncer", exec.FakeResponse{Stdout: "reloading\n"})
+
+	running, err := m.IsRunning(context.Background())
+	require.NoError(t, err)
+	require.True(t, running)
+	require.NoError(t, m.Reload(context.Background()), "a reload that is under way is no reason to roll back")
+}
+
 func TestIsRunning_FalseWhenInactiveExitNonZero(t *testing.T) {
 	m, r := newServiceManager()
 	// systemctl is-active exits non-zero for an inactive/failed unit; with a

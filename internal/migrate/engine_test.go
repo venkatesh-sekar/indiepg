@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,6 +57,7 @@ func (w writingRunner) Run(ctx context.Context, spec exec.RunSpec) (exec.RunResu
 // newDumpingEngine is newEngine whose pg_dump "writes" payload to its -f path.
 func newDumpingEngine(t *testing.T, payload []byte) (*engine, *exec.FakeRunner) {
 	r := exec.NewFakeRunner()
+	r.On("SHOW server_encoding", exec.FakeResponse{Stdout: "UTF8\n"})
 	w := writingRunner{FakeRunner: r, onRun: func(spec exec.RunSpec) {
 		if spec.Name != "pg_dump" {
 			return
@@ -194,7 +196,7 @@ func TestVersion_localArgv(t *testing.T) {
 	require.False(t, call.Sensitive)
 	require.Equal(t, []string{
 		"-h", "/var/run/postgresql", "-p", "5432",
-		"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", "appdb", "-c", "SHOW server_version",
+		"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", "appdb", "-c", pinEncodingSQL, "-c", pinned("SHOW server_version"),
 	}, call.Args)
 }
 
@@ -211,7 +213,7 @@ func TestVersion_remoteArgvSensitive(t *testing.T) {
 	require.Contains(t, call.Env, "PGPASSWORD=s3cr3t-pass")
 	require.Equal(t, []string{
 		"-h", "db.example.com", "-p", "5433", "-U", "migrator",
-		"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", "appdb", "-c", "SHOW server_version",
+		"-v", "ON_ERROR_STOP=1", "-tAqX", "-d", "appdb", "-c", pinEncodingSQL, "-c", pinned("SHOW server_version"),
 	}, call.Args)
 }
 
@@ -236,33 +238,34 @@ func TestPsql_errorScrubsPasswordInStderr(t *testing.T) {
 func TestListDatabases_parses(t *testing.T) {
 	e, r := newEngine()
 	r.On("pg_database_size", exec.FakeResponse{
-		Stdout: "appdb|10485760|10 MB\nshop|2048|2048 bytes\n",
+		Stdout: `[{"Name":" sales|2025\ntwo ","SizeBytes":10485760,"SizePretty":"10 MB"},` +
+			`{"Name":"shop","SizeBytes":2048,"SizePretty":"2048 bytes"}]` + "\n",
 	})
 	dbs, err := e.ListDatabases(context.Background(), localConn())
 	require.NoError(t, err)
 	require.Equal(t, []DatabaseSize{
-		{Name: "appdb", SizeBytes: 10485760, SizePretty: "10 MB"},
+		{Name: " sales|2025\ntwo ", SizeBytes: 10485760, SizePretty: "10 MB"},
 		{Name: "shop", SizeBytes: 2048, SizePretty: "2048 bytes"},
 	}, dbs)
 	// Verify it queries the maintenance database, not conn.Database.
 	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "-d postgres")
 }
 
-func TestListRoles_parsesJSON(t *testing.T) {
+func TestServerRoles_parsesJSON(t *testing.T) {
 	e, r := newEngine()
-	r.On("pg_roles", exec.FakeResponse{Stdout: `["app","odd|name\nx","postgres"]` + "\n"})
-	roles, err := e.ListRoles(context.Background(), localConn())
+	r.On("pg_roles", exec.FakeResponse{Stdout: `{"tablespaces": ["pg_default"], "roles": {"odd|name\nx": {"admin": true, "owns": null, "uses": ["a"], "comment": null}}}` + "\n"})
+	s, err := e.ServerRoles(context.Background(), localConn())
 	require.NoError(t, err)
-	require.Equal(t, []string{"app", "odd|name\nx", "postgres"}, roles)
+	require.Equal(t, ServerRoles{Tablespaces: []string{"pg_default"}, Roles: map[string]roleUse{"odd|name\nx": {Admin: true, Databases: []string{"a"}}}}, s)
 
 	r.On("pg_roles", exec.FakeResponse{Stdout: "not json"})
-	_, err = e.ListRoles(context.Background(), localConn())
+	_, err = e.ServerRoles(context.Background(), localConn())
 	require.Equal(t, core.CodeInternal, core.CodeOf(err))
 }
 
 func TestListDatabases_empty(t *testing.T) {
 	e, r := newEngine()
-	r.On("pg_database_size", exec.FakeResponse{Stdout: "\n"})
+	r.On("pg_database_size", exec.FakeResponse{Stdout: "[]\n"})
 	dbs, err := e.ListDatabases(context.Background(), localConn())
 	require.NoError(t, err)
 	require.Empty(t, dbs)
@@ -270,7 +273,7 @@ func TestListDatabases_empty(t *testing.T) {
 
 func TestListDatabases_malformed(t *testing.T) {
 	e, r := newEngine()
-	r.On("pg_database_size", exec.FakeResponse{Stdout: "appdb|notanumber|10 MB\n"})
+	r.On("pg_database_size", exec.FakeResponse{Stdout: `[{"Name":"appdb","SizeBytes":"x"}]` + "\n"})
 	_, err := e.ListDatabases(context.Background(), localConn())
 	require.Error(t, err)
 	require.Equal(t, core.CodeInternal, core.CodeOf(err))
@@ -286,7 +289,7 @@ func TestListDatabases_malformed(t *testing.T) {
 // quoted literal is unambiguous — the -d postgres connection arg is unquoted).
 func TestListDatabases_excludesPostgresMaintenanceDB(t *testing.T) {
 	e, r := newEngine()
-	r.On("pg_database_size", exec.FakeResponse{Stdout: "appdb|2048|2048 bytes\n"})
+	r.On("pg_database_size", exec.FakeResponse{Stdout: "[]\n"})
 	_, err := e.ListDatabases(context.Background(), localConn())
 	require.NoError(t, err)
 	query := strings.Join(r.Calls()[0].Args, " ")
@@ -415,12 +418,12 @@ func TestDump_argvAndChecksum(t *testing.T) {
 	want := sha256.Sum256(payload)
 	require.Equal(t, hex.EncodeToString(want[:]), info.Checksum)
 
-	call := r.Calls()[0]
+	call := r.Calls()[1]
 	require.Equal(t, "pg_dump", call.Name)
 	require.True(t, call.Sensitive)
 	require.Equal(t, []string{
 		"-h", "db.example.com", "-p", "5433", "-U", "migrator",
-		"-Fc", "-Z", "9",
+		"-Fc", "-Z", "9", "--encoding=UTF8",
 		"--exclude-table", "audit_log",
 		"-d", "appdb", "-f", out,
 	}, call.Args)
@@ -432,7 +435,7 @@ func TestDump_defaultCompression(t *testing.T) {
 
 	_, err := e.Dump(context.Background(), localConn(), "appdb", out, DumpOpts{})
 	require.NoError(t, err)
-	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "-Z 6")
+	require.Contains(t, strings.Join(r.Calls()[1].Args, " "), "-Z 6")
 }
 
 // The dump file exists, owner-only, BEFORE pg_dump runs: pg_dump keeps an
@@ -442,6 +445,9 @@ func TestDump_outputFileIsPrivateBeforeDumpRuns(t *testing.T) {
 	r := exec.NewFakeRunner()
 	var modeAtRun os.FileMode
 	w := writingRunner{FakeRunner: r, onRun: func(spec exec.RunSpec) {
+		if spec.Name != "pg_dump" {
+			return
+		}
 		st, err := os.Stat(out)
 		require.NoError(t, err, "the output file must exist before pg_dump starts")
 		modeAtRun = st.Mode().Perm()
@@ -457,7 +463,7 @@ func TestDump_snapshotArg(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "dump.bin")
 	_, err := e.Dump(context.Background(), remoteConn(), "appdb", out, DumpOpts{Snapshot: "00000003-0000001B-1"})
 	require.NoError(t, err)
-	require.Contains(t, r.Calls()[0].Args, "--snapshot=00000003-0000001B-1")
+	require.Contains(t, r.Calls()[1].Args, "--snapshot=00000003-0000001B-1")
 }
 
 // pg_dump runs Sensitive (PGPASSWORD), so the runner drops its stderr; the
@@ -497,14 +503,14 @@ func TestDumpGlobals_argv(t *testing.T) {
 	call := r.Calls()[0]
 	require.Equal(t, "pg_dumpall", call.Name)
 	require.Equal(t, "postgres", call.AsUser)
-	require.Equal(t, []string{"-h", "/var/run/postgresql", "-p", "5432", "-g", "-f", out}, call.Args)
+	require.Equal(t, []string{"-h", "/var/run/postgresql", "-p", "5432", "-g", "--encoding=UTF8", "-f", out}, call.Args)
 }
 
 // A non-superuser source (managed Postgres) cannot read pg_authid: the dump is
 // retried with --no-role-passwords and the result says so.
 func TestDumpGlobals_fallsBackWithoutRolePasswords(t *testing.T) {
 	e, r := newEngine()
-	r.On("pg_dumpall -h db.example.com -p 5433 -U migrator -g -f", exec.FakeResponse{
+	r.On("pg_dumpall -h db.example.com -p 5433 -U migrator -g --encoding=UTF8 -f", exec.FakeResponse{
 		Stderr:   "pg_dumpall: error: query failed: ERROR:  permission denied for table pg_authid",
 		ExitCode: 1, Err: core.ExecError("exit status 1"),
 	})
@@ -535,27 +541,52 @@ func TestDumpGlobals_otherFailureCarriesStderr(t *testing.T) {
 
 func TestReassignRestoredObjects_runsOneServerSideBlock(t *testing.T) {
 	e, r := newEngine()
+	r.On(privilegedRoleList, exec.FakeResponse{Stdout: `["boss"]`})
 	require.NoError(t, e.ReassignRestoredObjects(context.Background(), localConn(), "my-app", "o'wner"))
-	require.Equal(t, 1, r.CallCount(), "the catalog is read and every ALTER runs inside one DO block")
-	block := cArg(r.Calls()[0])
+	require.Equal(t, 2, r.CallCount(), "after the lookup every ALTER runs inside one call")
+	block := cArg(r.Calls()[1])
 	require.True(t, strings.HasPrefix(block, "DO $indiepg_reassign$"))
 	require.Contains(t, block, "'pg_catalog', true", "search_path is pinned inside the block")
 	require.Contains(t, block, "'o''wner'", "the owner reaches SQL only as an escaped literal fed to format(%I)")
 	require.Contains(t, block, "'postgres'", "a local connection's objects belong to the postgres peer role")
 	require.Contains(t, block, "deptype = 'e'", "extension members keep their owner")
-	require.Contains(t, r.Calls()[0].Args, "my-app")
+	require.Contains(t, r.Calls()[1].Args, "my-app")
+}
+
+// What a superuser owns runs with a superuser's rights for whoever calls it.
+func TestReassignRestoredObjects_noCodeForAPrivilegedOwner(t *testing.T) {
+	for _, owner := range []string{"boss", "postgres"} {
+		for _, code := range []string{"t", "f"} {
+			e, r := newEngine()
+			r.On(privilegedRoleList, exec.FakeResponse{Stdout: `["boss"]`})
+			r.On(importedCode, exec.FakeResponse{Stdout: code})
+			require.NoError(t, e.ReassignRestoredObjects(context.Background(), localConn(), "appdb", owner))
+			last := cArg(r.Calls()[r.CallCount()-1])
+			switch {
+			case code == "t":
+				require.Contains(t, last, "'pg_database_owner'")
+				require.NotContains(t, last, "'boss'")
+			case owner == "postgres":
+				require.NotContains(t, last, "$indiepg_reassign$", "it owns everything already")
+			default:
+				require.Contains(t, last, "'boss'")
+			}
+		}
+	}
 }
 
 func TestReassignRestoredObjects_remoteUsesTheConnectingRole(t *testing.T) {
 	e, r := newEngine()
 	conn := remoteConn()
 	conn.User = "migrator"
+	r.On(privilegedRoleList, exec.FakeResponse{Stdout: "[]"})
 	require.NoError(t, e.ReassignRestoredObjects(context.Background(), conn, "appdb", "app"))
-	require.Contains(t, cArg(r.Calls()[0]), "'migrator'")
+	require.Contains(t, cArg(r.Calls()[1]), "'migrator'")
 }
 
 func TestReassignRestoredObjects_failureIsReported(t *testing.T) {
 	e, r := newEngine()
+	r.On(privilegedRoleList, exec.FakeResponse{Stdout: "[]"})
 	r.On("$indiepg_reassign$", exec.FakeResponse{ExitCode: 1, Err: core.ExecError("exit status 1"), Stderr: "ERROR: boom"})
 	err := e.ReassignRestoredObjects(context.Background(), localConn(), "appdb", "app")
 	require.Error(t, err)
@@ -595,9 +626,9 @@ func TestRenameDatabase_refusesConnectionsForTheRename(t *testing.T) {
 		got = append(got, cArg(c))
 	}
 	require.Equal(t, []string{
-		`SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'my-app'`,
+		pinned(`SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = 'my-app'`),
 		`ALTER DATABASE "my-app" ALLOW_CONNECTIONS false`,
-		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'my-app' AND pid <> pg_backend_pid()`,
+		pinned(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'my-app' AND pid <> pg_backend_pid()`),
 		`ALTER DATABASE "my-app" RENAME TO "indiepg_replaced_x"`,
 		`ALTER DATABASE "indiepg_replaced_x" ALLOW_CONNECTIONS true`,
 	}, got)
@@ -610,6 +641,16 @@ func TestRenameDatabase_failedRenameAllowsConnectionsAgain(t *testing.T) {
 	require.Error(t, e.RenameDatabase(context.Background(), localConn(), "my-app", "indiepg_replaced_x"))
 	last := r.Calls()[r.CallCount()-1]
 	require.Equal(t, `ALTER DATABASE "my-app" ALLOW_CONNECTIONS true`, cArg(last), "the original accepts connections again")
+}
+
+// Closing the database can work although its answer is lost.
+func TestRenameDatabase_lostAnswerAllowsConnectionsAgain(t *testing.T) {
+	e, r := newEngine()
+	r.On("SELECT datallowconn", exec.FakeResponse{Stdout: "t\n"})
+	r.On("ALLOW_CONNECTIONS false", exec.FakeResponse{ExitCode: 2, Err: core.ExecError("exit status 2"), Stderr: "server closed the connection unexpectedly"})
+	require.Error(t, e.RenameDatabase(context.Background(), localConn(), "my-app", "indiepg_replaced_x"))
+	last := r.Calls()[r.CallCount()-1]
+	require.Equal(t, `ALTER DATABASE "my-app" ALLOW_CONNECTIONS true`, cArg(last))
 }
 
 func TestRenameDatabase_keepsDisallowedConnectionsDisallowed(t *testing.T) {
@@ -648,9 +689,9 @@ func TestRestoreGlobals_localArgvAndStdin(t *testing.T) {
 	call := r.Calls()[0]
 	require.Equal(t, "psql", call.Name)
 	require.Equal(t, "postgres", call.AsUser, "local globals replay runs as the postgres OS user (peer auth)")
-	require.Equal(t, []string{"-h", "/var/run/postgresql", "-p", "5432", "-tAqX", "-d", "postgres"}, call.Args)
+	require.Equal(t, []string{"-h", "/var/run/postgresql", "-p", "5432", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-tAqX", "-d", "postgres"}, call.Args)
 	require.Equal(t, "CREATE ROLE app;", call.Stdin, "the globals SQL is piped via stdin")
-	require.False(t, call.Sensitive, "a local (peer-auth) command carries no password")
+	require.True(t, call.Sensitive, "the script can hold password hashes")
 }
 
 func TestRestoreGlobals_remoteIsSensitive(t *testing.T) {
@@ -662,20 +703,6 @@ func TestRestoreGlobals_remoteIsSensitive(t *testing.T) {
 	call := r.Calls()[0]
 	require.True(t, call.Sensitive, "a remote command carrying PGPASSWORD must be Sensitive")
 	require.Contains(t, call.Env, "PGPASSWORD=s3cr3t-pass")
-}
-
-func TestRestoreGlobals_warningsAreNotFatal(t *testing.T) {
-	e, r := newEngine()
-	path := filepath.Join(t.TempDir(), "globals.sql")
-	require.NoError(t, os.WriteFile(path, []byte("CREATE ROLE app;"), 0o600))
-	// Replaying globals onto a target that already has the roles produces benign
-	// "already exists" notices on a non-zero exit -> still success.
-	r.On("psql", exec.FakeResponse{
-		Stderr:   `psql:globals.sql:1: NOTICE: role "app" already exists, skipping`,
-		ExitCode: 1,
-		Err:      core.ExecError("exit status 1"),
-	})
-	require.NoError(t, e.RestoreGlobals(context.Background(), localConn(), path))
 }
 
 func TestRestoreGlobals_realErrorIsFatal(t *testing.T) {
@@ -692,61 +719,6 @@ func TestRestoreGlobals_realErrorIsFatal(t *testing.T) {
 	require.Equal(t, core.CodeExec, core.CodeOf(err))
 }
 
-// TestRestoreGlobals_roleAlreadyExistsIsNotFatal is the cluster-migration bug:
-// pg_dumpall -g re-declares the bootstrap "postgres" role, which psql reports as
-// a hard `ERROR: role "postgres" already exists` (NOT a NOTICE). That benign,
-// expected collision must be tolerated, not treated as a fatal failure.
-func TestRestoreGlobals_roleAlreadyExistsIsNotFatal(t *testing.T) {
-	e, r := newEngine()
-	path := filepath.Join(t.TempDir(), "globals.sql")
-	require.NoError(t, os.WriteFile(path, []byte("CREATE ROLE postgres;"), 0o600))
-	r.On("psql", exec.FakeResponse{
-		Stderr:   `psql:globals.sql:5: ERROR:  role "postgres" already exists`,
-		ExitCode: 1,
-		Err:      core.ExecError("exit status 1"),
-	})
-	require.NoError(t, e.RestoreGlobals(context.Background(), localConn(), path),
-		`ERROR: role "postgres" already exists is a benign idempotent collision, not a failure`)
-}
-
-// TestRestoreGlobals_realErrorAmongAlreadyExistsStaysFatal proves a genuine error
-// on one line is never excused by an "already exists" on another.
-func TestRestoreGlobals_realErrorAmongAlreadyExistsStaysFatal(t *testing.T) {
-	e, r := newEngine()
-	path := filepath.Join(t.TempDir(), "globals.sql")
-	require.NoError(t, os.WriteFile(path, []byte("CREATE ROLE postgres;"), 0o600))
-	r.On("psql", exec.FakeResponse{
-		Stderr: `psql:globals.sql:5: ERROR:  role "postgres" already exists` + "\n" +
-			`psql:globals.sql:9: ERROR:  permission denied to create role`,
-		ExitCode: 1,
-		Err:      core.ExecError("exit status 1"),
-	})
-	err := e.RestoreGlobals(context.Background(), localConn(), path)
-	require.Error(t, err)
-	require.Equal(t, core.CodeExec, core.CodeOf(err))
-}
-
-func TestGlobalsStderrFatal(t *testing.T) {
-	cases := []struct {
-		name   string
-		stderr string
-		fatal  bool
-	}{
-		{"empty", "", false},
-		{"role already exists", `ERROR:  role "postgres" already exists`, false},
-		{"tablespace already exists", `ERROR:  tablespace "ts" already exists`, false},
-		{"notice only", `NOTICE:  role "app" already exists, skipping`, false},
-		{"real error", `error: syntax error at or near "CRATE"`, true},
-		{"real fatal", `FATAL:  password authentication failed`, true},
-		{"mixed: benign then real", "ERROR: role \"postgres\" already exists\nerror: permission denied", true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.fatal, globalsStderrFatal(tc.stderr))
-		})
-	}
-}
-
 func TestRestoreGlobals_missingFile(t *testing.T) {
 	e, _ := newEngine()
 	err := e.RestoreGlobals(context.Background(), localConn(), filepath.Join(t.TempDir(), "nope.sql"))
@@ -760,13 +732,17 @@ func TestRestore_argvWithClean(t *testing.T) {
 	e, r := newEngine()
 	dump := filepath.Join(t.TempDir(), "d.bin")
 	require.NoError(t, e.Restore(context.Background(), localConn(), dump, "appdb",
-		RestoreOpts{Jobs: 8, Clean: true, NoOwner: true, NoACL: true, Create: true}))
-	call := r.Calls()[0]
-	require.Equal(t, "pg_restore", call.Name)
+		RestoreOpts{Trusted: true, Jobs: 8, Clean: true, NoOwner: true, NoACL: true}))
+	var call exec.RunSpec
+	for _, c := range r.Calls() {
+		if c.Name == "pg_restore" && slices.Contains(c.Args, "-d") {
+			call = c
+		}
+	}
 	require.Equal(t, []string{
 		"-h", "/var/run/postgresql", "-p", "5432",
-		"-j", "8", "-d", "appdb",
-		"--clean", "--if-exists", "--no-owner", "--no-acl", "--create",
+		"-j", "8", "-d", "appdb", "--enable-row-security",
+		"--clean", "--if-exists", "--no-owner", "--no-acl",
 		dump,
 	}, call.Args)
 }
@@ -774,21 +750,30 @@ func TestRestore_argvWithClean(t *testing.T) {
 func TestRestore_defaultJobs(t *testing.T) {
 	e, r := newEngine()
 	dump := filepath.Join(t.TempDir(), "d.bin")
-	require.NoError(t, e.Restore(context.Background(), localConn(), dump, "appdb", RestoreOpts{}))
+	require.NoError(t, e.Restore(context.Background(), localConn(), dump, "appdb", RestoreOpts{Trusted: true}))
 	require.Contains(t, strings.Join(r.Calls()[0].Args, " "), "-j 4")
 	require.NotContains(t, r.Calls()[0].Args, "--no-acl", "cluster-style restores keep archived ACLs unless explicitly disabled")
 }
 
 func TestRestore_warningsAreNotFatal(t *testing.T) {
 	e, r := newEngine()
-	// pg_restore exits non-zero but stderr has only warnings -> success.
-	r.On("pg_restore", exec.FakeResponse{
-		Stderr:   "pg_restore: warning: errors ignored on restore: 0\nWARNING: no privileges could be revoked",
-		ExitCode: 1,
-		Err:      core.ExecError("exit status 1"),
-	})
-	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{})
-	require.NoError(t, err, "non-zero exit with only warnings must be treated as success")
+	r.On("pg_restore", exec.FakeResponse{Stderr: "WARNING: no privileges could be revoked"})
+	require.NoError(t, e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{Trusted: true}))
+}
+
+// An incomplete restore is a failure whatever pg_restore could still say about it.
+func TestRestore_everyNonZeroExitIsFatal(t *testing.T) {
+	for name, stderr := range map[string]string{
+		"stopped from outside": "",
+		"only a warning":       "WARNING: no privileges could be revoked",
+		"translated messages":  "pg_restore: Fehler: Fehler in Phase PROCESSING TOC",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, r := newEngine()
+			r.On("pg_restore", exec.FakeResponse{Stderr: stderr, ExitCode: 1, Err: core.ExecError("exit status 1")})
+			require.Error(t, e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{Trusted: true}))
+		})
+	}
 }
 
 func TestRestore_realErrorIsFatal(t *testing.T) {
@@ -798,7 +783,7 @@ func TestRestore_realErrorIsFatal(t *testing.T) {
 		ExitCode: 1,
 		Err:      core.ExecError("exit status 1"),
 	})
-	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{})
+	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{Trusted: true})
 	require.Error(t, err)
 	require.Equal(t, core.CodeExec, core.CodeOf(err))
 }
@@ -810,7 +795,7 @@ func TestRestore_fatalLineIsFatal(t *testing.T) {
 		ExitCode: 1,
 		Err:      core.ExecError("exit status 1"),
 	})
-	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{})
+	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{Trusted: true})
 	require.Error(t, err)
 }
 
@@ -821,7 +806,7 @@ func TestRestore_passwordScrubbedFromFatal(t *testing.T) {
 		ExitCode: 1,
 		Err:      core.ExecError("exit status 1"),
 	})
-	err := e.Restore(context.Background(), remoteConn(), "/tmp/d.bin", "appdb", RestoreOpts{})
+	err := e.Restore(context.Background(), remoteConn(), "/tmp/d.bin", "appdb", RestoreOpts{Trusted: true})
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "s3cr3t-pass")
 }
@@ -836,7 +821,7 @@ func TestGrantPanelReadAccess_grantsOnlyReadPrivileges(t *testing.T) {
 	require.Contains(t, call.Args, "-d")
 	require.Contains(t, call.Args, "appdb")
 
-	sql := cArg(call)
+	sql := call.Stdin
 	require.Contains(t, sql, "GRANT CONNECT ON DATABASE")
 	require.Contains(t, sql, "GRANT USAGE ON SCHEMA")
 	require.Contains(t, sql, "GRANT SELECT ON")
@@ -854,11 +839,12 @@ func TestGrantPanelReadAccess_coversFutureObjects(t *testing.T) {
 	e, r := newEngine()
 	require.NoError(t, e.GrantPanelReadAccess(context.Background(), localConn(), "appdb"))
 
-	sql := cArg(r.Calls()[0])
+	sql := r.Calls()[0].Stdin
 	// Same builder as the panel's own database-creating paths: one definition.
 	want, err := admin.PanelReadAccess("appdb", "indiepg_readonly")
 	require.NoError(t, err)
-	require.Equal(t, strings.Join(want, "\n"), sql)
+	require.Contains(t, sql, strings.Join(want, "\n"))
+	require.Contains(t, sql, "SET default_transaction_read_only = off", "a read-only database gets the grants as well")
 	require.Contains(t, sql, "ALTER DEFAULT PRIVILEGES FOR ROLE")
 	// A --no-owner restore leaves everything owned by postgres: always a creator.
 	require.Contains(t, sql, "ARRAY['postgres']")
@@ -878,12 +864,12 @@ func TestRowCounts_parses(t *testing.T) {
 	e, r := newEngine()
 	// The table listing now comes back as JSON (not pipe-delimited text) so
 	// identifiers are decoded exactly; see RowCountsByTable.
-	r.On("information_schema.tables", exec.FakeResponse{
-		Stdout: `[{"schema":"public","name":"users"},{"schema":"public","name":"orders"},{"schema":"shop","name":"items"}]` + "\n",
+	r.On("pg_catalog.pg_inherits", exec.FakeResponse{
+		Stdout: `[{"oid":1,"schema":"public","name":"users","column":"id"},{"oid":2,"schema":"public","name":"orders","column":"id"},{"oid":3,"schema":"shop","name":"items","column":""}]` + "\n",
 	})
-	r.On(`count(*) FROM "public"."users"`, exec.FakeResponse{Stdout: "42\n"})
-	r.On(`count(*) FROM "public"."orders"`, exec.FakeResponse{Stdout: "7\n"})
-	r.On(`count(*) FROM "shop"."items"`, exec.FakeResponse{Stdout: "0\n"})
+	r.On(`\copy "public"."users" ("id") TO`, exec.FakeResponse{Stdout: "BEGIN\nSET\nCOPY 42\nCOMMIT\n"})
+	r.On(`\copy "public"."orders" ("id") TO`, exec.FakeResponse{Stdout: "BEGIN\nSET\nCOPY 7\nCOMMIT\n"})
+	r.On(`\copy "shop"."items" TO`, exec.FakeResponse{Stdout: "BEGIN\nSET\nCOPY 0\nCOMMIT\n"})
 
 	counts, err := e.RowCounts(context.Background(), localConn(), "appdb")
 	require.NoError(t, err)
@@ -896,7 +882,7 @@ func TestRowCounts_parses(t *testing.T) {
 
 func TestRowCounts_emptyDatabase(t *testing.T) {
 	e, r := newEngine()
-	r.On("information_schema.tables", exec.FakeResponse{Stdout: "[]\n"})
+	r.On("pg_catalog.pg_inherits", exec.FakeResponse{Stdout: "[]\n"})
 	counts, err := e.RowCounts(context.Background(), localConn(), "appdb")
 	require.NoError(t, err)
 	require.Empty(t, counts)
@@ -904,8 +890,8 @@ func TestRowCounts_emptyDatabase(t *testing.T) {
 
 func TestRowCounts_malformedCount(t *testing.T) {
 	e, r := newEngine()
-	r.On("information_schema.tables", exec.FakeResponse{Stdout: `[{"schema":"public","name":"users"}]` + "\n"})
-	r.On(`count(*) FROM "public"."users"`, exec.FakeResponse{Stdout: "notanumber\n"})
+	r.On("pg_catalog.pg_inherits", exec.FakeResponse{Stdout: `[{"oid":1,"schema":"public","name":"users"}]` + "\n"})
+	r.On(`\copy "public"."users" TO`, exec.FakeResponse{Stdout: "BEGIN\nSET\nCOMMIT\n"})
 	_, err := e.RowCounts(context.Background(), localConn(), "appdb")
 	require.Error(t, err)
 	require.Equal(t, core.CodeInternal, core.CodeOf(err))
@@ -913,10 +899,10 @@ func TestRowCounts_malformedCount(t *testing.T) {
 
 // ---- helpers ------------------------------------------------------------
 
-// cArg returns the value of the -c flag (the SQL) from a psql RunSpec.
+// cArg returns the first statement of a psql RunSpec after the encoding pin.
 func cArg(spec exec.RunSpec) string {
 	for i, a := range spec.Args {
-		if a == "-c" && i+1 < len(spec.Args) {
+		if a == "-c" && i+1 < len(spec.Args) && spec.Args[i+1] != pinEncodingSQL {
 			return spec.Args[i+1]
 		}
 	}
@@ -947,7 +933,7 @@ func TestRestore_sanitizesEchoedCommandDDL(t *testing.T) {
 		ExitCode: 1,
 		Err:      core.ExecError("exit status 1"),
 	})
-	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{})
+	err := e.Restore(context.Background(), localConn(), "/tmp/d.bin", "appdb", RestoreOpts{Trusted: true})
 	require.Error(t, err)
 	require.Equal(t, core.CodeExec, core.CodeOf(err))
 
@@ -992,11 +978,11 @@ func TestSanitizeRestoreStderr(t *testing.T) {
 // keeping the (schema, name) keys byte-identical to the source's meta.json.
 func TestRowCountsByTable_preservesTrickyIdentifiers(t *testing.T) {
 	e, r := newEngine()
-	r.On("information_schema.tables", exec.FakeResponse{
-		Stdout: `[{"schema":"public","name":"weird|name"},{"schema":"my schema","name":" spaced "}]` + "\n",
+	r.On("pg_catalog.pg_inherits", exec.FakeResponse{
+		Stdout: `[{"oid":1,"schema":"public","name":"weird|name"},{"oid":2,"schema":"my schema","name":" spaced ","column":"a\"b"}]` + "\n",
 	})
-	r.On(`count(*) FROM "public"."weird|name"`, exec.FakeResponse{Stdout: "3\n"})
-	r.On(`count(*) FROM "my schema"." spaced "`, exec.FakeResponse{Stdout: "5\n"})
+	r.On(`\copy "public"."weird|name" TO`, exec.FakeResponse{Stdout: "COPY 3\n"})
+	r.On(`\copy "my schema"." spaced " ("a""b") TO`, exec.FakeResponse{Stdout: "COPY 5\n"})
 
 	counts, err := e.RowCountsByTable(context.Background(), localConn(), "appdb")
 	require.NoError(t, err)

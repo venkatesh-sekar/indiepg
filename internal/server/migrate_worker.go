@@ -17,6 +17,7 @@ import (
 	"github.com/venkatesh-sekar/indiepg/internal/backup"
 	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/migrate"
+	"github.com/venkatesh-sekar/indiepg/internal/oplock"
 	"github.com/venkatesh-sekar/indiepg/internal/scheduler"
 	"github.com/venkatesh-sekar/indiepg/internal/store"
 )
@@ -93,12 +94,12 @@ func workerContext() (context.Context, context.CancelFunc) {
 // An unprivileged panel (no postgres user, or no right to chown) cannot hand the
 // dir over; it then falls back to a traversable 0711 job dir so a restore run as
 // postgres still works, which is the only case where the per-file modes matter.
-func jobWorkDir(id int64) (string, error) {
-	dir := filepath.Join(migrateWorkBaseDir, strconv.FormatInt(id, 10))
+func jobWorkDir(base string, id int64) (string, error) {
+	dir := filepath.Join(base, strconv.FormatInt(id, 10))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", core.InternalError("cannot create migration work dir %s", dir).Wrap(err)
 	}
-	for _, d := range []string{filepath.Dir(migrateWorkBaseDir), migrateWorkBaseDir} {
+	for _, d := range []string{filepath.Dir(base), base} {
 		if err := os.Chmod(d, 0o711); err != nil {
 			return "", core.InternalError("cannot make migration work dir %s traversable for the postgres restore user", d).Wrap(err)
 		}
@@ -223,8 +224,18 @@ func (r *storeRecorder) FailWithNotes(ctx context.Context, cause error, notes []
 // the row; the actionable pg_restore reason is in the first lines.
 const maxPersistedDiagnostic = 2000
 
+// errorAndHint is the text of an error with what to do about it. A record keeps only
+// text, so a hint that isn't in it never reaches the person. The panel says itself what
+// to do about a list of reasons (ImportError in Migrate.tsx).
+func errorAndHint(err error) string {
+	if pe, ok := core.AsError(err); ok && pe.Hint != "" && !strings.Contains(err.Error(), "\n- ") {
+		return err.Error() + "; " + pe.Hint
+	}
+	return err.Error()
+}
+
 // failErrorText builds the error string persisted for a failed migration: the
-// (already password-redacted) cause, plus — when the cause carries a structured
+// (already password-redacted) cause with its hint, plus — when the cause carries a structured
 // "stderr" diagnostic (the actual pg_restore/psql failure reason) — a bounded summary
 // of it. Without this an operator sees only a generic "exit status 1" while the
 // actionable PostgreSQL reason sits unread in Error.Details. The diagnostic is re-run
@@ -233,7 +244,7 @@ const maxPersistedDiagnostic = 2000
 // "Command was:" DDL body — which can embed a secret — while keeping pg_restore's
 // error:/fatal: reason lines.
 func failErrorText(cause error) string {
-	msg := cause.Error()
+	msg := errorAndHint(cause)
 	pe, ok := core.AsError(cause)
 	if !ok {
 		return msg
@@ -363,7 +374,7 @@ func marshalCounts(m map[string]int64) string {
 // the HTTP response, builds a fresh Orchestrator with a per-job work dir, and
 // drives Direct. All failures are recorded by the Orchestrator via the recorder;
 // this wrapper only logs the terminal outcome.
-func (s *Server) runDirectJob(id int64, job migrate.Job) {
+func (s *Server) runDirectJob(id int64, job migrate.Job, trusted trustedFlag) {
 	ctx, cancel := workerContext()
 	defer cancel()
 	// Release the process-local target claim startDirectJob acquired, so the next
@@ -379,8 +390,14 @@ func (s *Server) runDirectJob(id int64, job migrate.Job) {
 		return
 	}
 	job.Target = target
+	if job.Mode != migrate.ModeCluster {
+		if err := s.confirmImportTarget(ctx, job.TargetDatabase); err != nil {
+			_ = rec.Fail(ctx, err)
+			return
+		}
+	}
 
-	workDir, err := jobWorkDir(id)
+	workDir, err := jobWorkDir(s.migrateWorkBase, id)
 	if err != nil {
 		_ = rec.Fail(ctx, err)
 		return
@@ -389,6 +406,7 @@ func (s *Server) runDirectJob(id int64, job migrate.Job) {
 	orch := migrate.NewOrchestrator(s.migrateEngine, s.migrateService(), nil, workDir, s.log)
 	// Cluster mode replays source globals; re-apply the panel role hardening after.
 	orch.SetPanelRoleHardener(s.pg.HardenPanelRoles)
+	orch.SetTrustedSource(bool(trusted))
 	if derr := orch.Direct(ctx, job, rec); derr != nil {
 		s.log.Warn("direct migration failed", "id", id, "err", derr)
 	}
@@ -411,7 +429,7 @@ func (s *Server) runExportJob(id int64, sess *migrate.MigrationSession, src migr
 		return
 	}
 
-	workDir, err := jobWorkDir(id)
+	workDir, err := jobWorkDir(s.migrateWorkBase, id)
 	if err != nil {
 		_ = rec.Fail(ctx, err)
 		return
@@ -426,7 +444,7 @@ func (s *Server) runExportJob(id int64, sess *migrate.MigrationSession, src migr
 // the shared session document until the source has finished exporting (or the
 // session fails/expires), then downloads, restores, and verifies the dump into
 // the local Postgres. It requires the S3-backed Service.
-func (s *Server) runImportWorker(id int64, code, targetDB string) {
+func (s *Server) runImportWorker(id int64, code, targetDB string, trusted trustedFlag) {
 	ctx, cancel := workerContext()
 	defer cancel()
 	// Release the process-local target claim handleCreateMigrationSession acquired.
@@ -470,12 +488,29 @@ func (s *Server) runImportWorker(id int64, code, targetDB string) {
 		}
 		switch sess.Status {
 		case migrate.StatusExported:
-			workDir, werr := jobWorkDir(id)
+			workDir, werr := jobWorkDir(s.migrateWorkBase, id)
 			if werr != nil {
 				_ = rec.Fail(ctx, werr)
 				return
 			}
+			// From here an update of indiepg would end the import half way. While the
+			// panel only waited for the source, it could be updated.
+			allowUpdates, err := oplock.StopsPostgres(ctx, s.lockPath, sessionImportLockWait)
+			if err != nil {
+				_ = rec.Fail(ctx, err)
+				return
+			}
+			defer allowUpdates()
+			if err := s.recordSessionImport(ctx, rec); err != nil {
+				_ = rec.Fail(ctx, err)
+				return
+			}
+			if err := s.confirmImportTarget(ctx, targetDB); err != nil {
+				_ = rec.Fail(ctx, err)
+				return
+			}
 			orch := migrate.NewOrchestrator(s.migrateEngine, svc, svc.ObjectStore(), workDir, s.log)
+			orch.SetTrustedSource(bool(trusted))
 			if ierr := orch.ImportFromSession(ctx, sess, tgt, rec); ierr != nil {
 				s.log.Warn("ssh-less import failed", "id", id, "code", code, "err", ierr)
 			}
@@ -494,6 +529,23 @@ func (s *Server) runImportWorker(id int64, code, targetDB string) {
 		}
 	}
 }
+
+// recordSessionImport marks the local record as importing before the import
+// begins, under the lock like startDirectJob: until then the record only says
+// that the panel waits for the source, which does not keep changes to the
+// target database out.
+func (s *Server) recordSessionImport(ctx context.Context, rec migrate.Recorder) error {
+	unlock, err := oplock.Shared(ctx, s.lockPath, sessionImportLockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return rec.Stage(ctx, migrate.StatusImporting, migrate.PhaseValidating)
+}
+
+// sessionImportLockWait is generous: nobody is waiting for an answer, and the
+// source's export would have to be repeated.
+const sessionImportLockWait = 10 * time.Minute
 
 // migrationResponse is the wire shape of a migration record. It is the local
 // store's MigrationRecord with the row-count JSON blobs decoded into maps so the

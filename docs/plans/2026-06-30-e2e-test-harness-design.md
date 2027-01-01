@@ -168,4 +168,4 @@ Conductor (main) does **zero implementation** — only orchestration and review.
 - Run all `docker`/`docker compose` with the **sandbox disabled**; `export DOCKER_CONTEXT=default`.
 - Keep `--cgroupns=host` and the systemd flags from §4.
 - `go` is a snap and is sandbox-blocked → run `go build/test/vet` with the sandbox disabled too.
-- Work in the worktree `/primary01/git/indiepg-e2e` on branch `feat/e2e-test-harness`.
+- Work in a worktree next to the main checkout (`../indiepg-e2e`) on branch `feat/e2e-test-harness`.

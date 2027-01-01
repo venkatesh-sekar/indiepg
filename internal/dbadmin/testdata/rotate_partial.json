@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "ok": false,
+  "command": "db rotate-password",
+  "changed": true,
+  "dry_run": false,
+  "data": {
+    "login": "myapp_app",
+    "pooled": true,
+    "databases": [
+      "myapp"
+    ],
+    "sessions": 4,
+    "credentials_file": null
+  },
+  "steps": [
+    {
+      "name": "password",
+      "detail": "myapp_app",
+      "status": "done"
+    },
+    {
+      "name": "pool",
+      "detail": "password",
+      "status": "failed"
+    }
+  ],
+  "warnings": [],
+  "confirm": {
+    "value": "myapp_app",
+    "reason": "whatever uses myapp_app needs the new password for new connections; it is pooled, so open connections on port 6432 may drop and new ones may be refused for a short time"
+  },
+  "error": {
+    "code": "partial",
+    "message": "Postgres has the new password of \"myapp_app\", but the pooler was not brought up to date: exec: RELOAD failed",
+    "hint": "run the same command again to finish it"
+  }
+}

@@ -84,13 +84,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, resp)
 }
 
+// auditTimeout bounds writing one audit entry.
+const auditTimeout = 5 * time.Second
+
 // audit records a panel action. It best-effort writes to the store and never
-// fails the request on an audit error (a failed audit is logged, not surfaced).
+// fails the request on an audit error (a failed audit is logged, not surfaced). The
+// request may have timed out or lost its client by now; the entry is written anyway.
 func (s *Server) audit(ctx context.Context, action, target, result, summary string, code core.Code) {
 	detail := ""
 	if code != "" {
 		detail = string(code)
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
+	defer cancel()
 	entry := storeAuditEntry(action, target, result, summary, detail)
 	if _, err := s.store.AppendAudit(ctx, entry); err != nil {
 		s.log.Warn("audit append failed", "action", action, "err", err)

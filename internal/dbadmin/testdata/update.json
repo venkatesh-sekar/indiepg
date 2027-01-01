@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "ok": true,
+  "command": "db update",
+  "changed": true,
+  "dry_run": false,
+  "data": {
+    "database": {
+      "name": "myapp",
+      "owner": "myapp_owner",
+      "state": "ready",
+      "size_bytes": 7500000,
+      "connection_limit": 50,
+      "connections": 7,
+      "public_connect": false,
+      "app_schemas": false,
+      "extensions": [
+        "pgcrypto"
+      ],
+      "logins": [
+        {
+          "name": "myapp_app",
+          "kind": "app",
+          "managed": true
+        },
+        {
+          "name": "myapp_readonly",
+          "kind": "readonly",
+          "managed": true
+        }
+      ],
+      "read_access": [],
+      "pooled": true
+    },
+    "connection": {
+      "port": 5432,
+      "pooler_port": 6432,
+      "pool_size": 20
+    },
+    "pool": {
+      "enabled": true,
+      "port": 6432,
+      "databases": [
+        {
+          "name": "myapp",
+          "pool_size_now": null,
+          "pool_size_new": 10
+        },
+        {
+          "name": "shop",
+          "pool_size_now": 20,
+          "pool_size_new": 10
+        }
+      ],
+      "logins_added": [
+        "myapp_app",
+        "myapp_readonly"
+      ],
+      "logins_removed": []
+    }
+  },
+  "steps": [
+    {
+      "name": "extension",
+      "detail": "pgcrypto",
+      "status": "done"
+    },
+    {
+      "name": "connection_limit",
+      "detail": "50",
+      "status": "done"
+    },
+    {
+      "name": "pool",
+      "detail": "on",
+      "status": "done"
+    },
+    {
+      "name": "app_schemas",
+      "detail": "off",
+      "status": "done"
+    },
+    {
+      "name": "read_access",
+      "detail": "myapp_readonly",
+      "status": "unchanged"
+    },
+    {
+      "name": "owner",
+      "detail": "myapp_owner",
+      "status": "unchanged"
+    }
+  ],
+  "warnings": [],
+  "confirm": {
+    "value": "myapp",
+    "reason": "myapp_app can no longer create schemas, which its migrations may need; myapp and everything in it that belongs to the superuser is handed to myapp_owner"
+  },
+  "error": null
+}

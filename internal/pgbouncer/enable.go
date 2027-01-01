@@ -79,7 +79,7 @@ type EnableResult struct {
 // Enable turns the opt-in pooler on and is the single entry point that wires the
 // primitives together. It is OFF by default (nothing here runs until called) and
 // idempotent/re-runnable: a second call with the same inputs installs nothing
-// new, rewrites nothing, and does not bounce a healthy pooler.
+// new, rewrites nothing, and does not restart a healthy pooler.
 //
 // The steps run in a deliberate order:
 //  1. InstallPackage — first, because it creates /etc/pgbouncer and the packaged
@@ -108,9 +108,10 @@ type EnableResult struct {
 //     the package's boot-time runtime provisioning, so the daemon could not open
 //     its pidfile ("No such file or directory").
 //  5. EnableNow — enable + start the unit (idempotent).
-//  6. Reload — apply a changed config/auth_file with a SIGHUP (no dropped client
-//     connections), and ONLY when something changed, so an unchanged pooler is
-//     never bounced.
+//  6. Reload — a pooler that was already on reloads its files, whether or not they
+//     changed, and proves that it uses them: an earlier save may have been stopped
+//     between writing them and reloading. Client connections stay open. Only a new
+//     listen address or port restarts it, because PgBouncer cannot reload those.
 //  7. IsRunning — verify the unit is actually up before recording success;
 //     "couldn't ask" surfaces as an error, never a silent "down".
 //  8. Persist enabled=true — last, only once the pooler is confirmed up, so the
@@ -236,6 +237,10 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 	}
 	res.UserlistChanged = userlistChanged
 
+	// PgBouncer opens its listener only when it starts. Everything else it takes from
+	// a reload, which keeps the connections of the apps.
+	listenerChanged := wasEnabled && (previous.ListenAddr != settings.ListenAddr || previous.ListenPort != settings.ListenPort)
+
 	rollbackFiles := func() error {
 		// Restore auth_file first, then config, mirroring their apply order in
 		// reverse so the config never points at a partially-restored auth file.
@@ -261,11 +266,8 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 			return core.InternalError("pgbouncer: apply failed and restoring the previous managed files also failed; PgBouncer may be down").Wrap(err)
 		}
 		if wasEnabled {
-			// If no managed file changed, there is no service configuration to
-			// restore. Preserve the original error without disrupting a previously
-			// enabled service.
-			if !configChanged && !userlistChanged {
-				return applyErr
+			if !listenerChanged {
+				return m.settle(ctx, previous.ListenPort, applyErr)
 			}
 			if err := m.Restart(ctx); err != nil {
 				return core.InternalError("pgbouncer: apply failed and the rollback restart also failed; PgBouncer is down").Wrap(err)
@@ -293,20 +295,24 @@ func (m *Manager) Enable(ctx context.Context, src VerifierSource, state PoolerSt
 		return res, rollbackApplied(err)
 	}
 
-	if configChanged || userlistChanged {
-		// PgBouncer only applies listener changes at process start. Role/database
-		// allowlists and pool sizing are reloadable without dropping clients.
-		listenerChanged := wasEnabled && (previous.ListenAddr != settings.ListenAddr || previous.ListenPort != settings.ListenPort)
-		if listenerChanged {
-			if err := m.Restart(ctx); err != nil {
-				return res, rollbackApplied(err)
-			}
-			res.Restarted = true
-		} else if err := m.Reload(ctx); err != nil {
+	// Not only when a file changed: an earlier attempt may have stopped between
+	// writing the files and applying them.
+	switch {
+	case listenerChanged:
+		if err := m.Restart(ctx); err != nil {
 			return res, rollbackApplied(err)
-		} else {
-			res.Reloaded = true
 		}
+		res.Restarted = true
+	case wasEnabled:
+		if err := m.reload(ctx, settings.ListenPort, roles); err != nil {
+			return res, rollbackApplied(err)
+		}
+		res.Reloaded = true
+	case configChanged || userlistChanged:
+		if err := m.Reload(ctx); err != nil {
+			return res, rollbackApplied(err)
+		}
+		res.Reloaded = true
 	}
 
 	running, err := m.IsRunning(ctx)

@@ -21,7 +21,7 @@ implemented and unit-tested, but:
 2. The server never imports `internal/migrate`, has no migrate field, and never
    constructs the Service. The five handlers are placeholder stubs.
 
-Inspiration: `/primary01/git/server-management` (`sm postgres migrate`), a Python
+Inspiration: the predecessor's `sm postgres migrate`, a Python
 CLI that does this across two hosts. indiepg is a single-binary **web panel**, so
 the design adapts that flow to a browser-driven, no-SSH context.
 

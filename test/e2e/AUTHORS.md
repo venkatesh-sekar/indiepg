@@ -70,7 +70,7 @@ subprocesses; set it yourself for direct `go test` runs.)
    your scenario, STOP and report it precisely (file, line, root cause, proposed fix) and
    mark the scenario "blocked on central fix" — the conductor batches product fixes and
    re-runs you. (This is exactly how the `-contrib` bug was handled.)
-5. **Commit ONLY your own files**: `git -C /primary01/git/indiepg-e2e add -- <your files>`
+5. **Commit ONLY your own files**: `git add -- <your files>` in the worktree
    then `git commit` (sandbox disabled; trailer
    `Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>`). **Never**
    `git add -A` / `git commit -a` (would sweep other agents' in-flight work). If `git

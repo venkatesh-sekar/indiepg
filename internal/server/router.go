@@ -77,6 +77,7 @@ func (s *Server) buildRouter() http.Handler {
 			pr.Post("/databases", s.handleCreateDatabase)
 			pr.Post("/databases/new-app", s.handleNewApp)
 			pr.Post("/databases/{name}/schemas", s.handleCreateSchema)
+			pr.Get("/databases/{name}/deletion", s.handleGetDeletion)
 			pr.Delete("/databases/{name}", s.handleDropDatabase)
 			// Grant the panel's own read-only role browse access to a database
 			// (SELECT/USAGE/CONNECT only; idempotent; audited).
@@ -138,6 +139,8 @@ func (s *Server) buildRouter() http.Handler {
 			//   - ssh-less handshake (sessions): two panels coordinate via a shared
 			//     S3 bucket. The session endpoints are the ONLY ones that require S3.
 			pr.Get("/migrate", s.handleListMigrations)
+			pr.Get("/migrate/leftovers", s.handleListLeftovers)
+			pr.Post("/migrate/leftovers/remove", s.handleRemoveLeftover)
 			pr.Get("/migrate/{id}", s.handleGetMigration)
 			pr.Post("/migrate/single-db", s.handleMigrateSingleDB)
 			pr.Post("/migrate/cluster", s.handleMigrateCluster)

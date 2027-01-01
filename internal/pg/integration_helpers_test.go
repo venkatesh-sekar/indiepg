@@ -31,6 +31,9 @@ import (
 // on the test cluster once, so every test can connect as them.
 func TestMain(m *testing.M) {
 	if sock := os.Getenv("INDIEPG_TEST_SOCKET"); sock != "" {
+		if app := os.Getenv(childRunEnv); app != "" {
+			os.Exit(runInChild(sock, app))
+		}
 		if err := provisionTestCluster(sock); err != nil {
 			fmt.Fprintln(os.Stderr, "provisioning the integration cluster:", err)
 			os.Exit(1)
@@ -99,21 +102,23 @@ func (r psqlAsPostgres) Run(ctx context.Context, spec exec.RunSpec) (exec.RunRes
 // superuser path works, closed when the test ends.
 func integrationManager(t *testing.T) *Manager {
 	t.Helper()
-	sock := testSocket(t)
-	runner := psqlAsPostgres{
-		os:        exec.NewOSRunner(core.Discard(), false),
-		container: os.Getenv("INDIEPG_TEST_CONTAINER"),
-		sock:      sock,
-	}
-	m := New(Options{Runner: runner, Config: config.Config{
-		PGSocketDir:      sock,
-		StatementTimeout: 5 * time.Second,
-	}})
+	m := testManager(testSocket(t))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	require.NoError(t, m.Connect(ctx))
 	t.Cleanup(m.Close)
 	return m
+}
+
+func testManager(sock string) *Manager {
+	return New(Options{Runner: psqlAsPostgres{
+		os:        exec.NewOSRunner(core.Discard(), false),
+		container: os.Getenv("INDIEPG_TEST_CONTAINER"),
+		sock:      sock,
+	}, Config: config.Config{
+		PGSocketDir:      sock,
+		StatementTimeout: 5 * time.Second,
+	}})
 }
 
 // connectAs opens a connection to database as user (trust auth on the test

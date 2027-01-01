@@ -9,19 +9,22 @@ import (
 )
 
 // clusterMainMajor resolves the major version of the managed "main" cluster from
-// pg_lsclusters, which lists the cluster whether or not it is currently running
-// (so it works between a stop and the following start of a restore). The indiepg
-// box provisions exactly one main cluster; if several majors carry a main, an
-// online one is preferred, otherwise the highest major.
+// pg_lsclusters. Several majors can carry a main: a major upgrade and its rollback
+// leave the other cluster parked on another port. So the cluster on the live port is
+// the managed one, whether it runs or not. Without one an online cluster is
+// preferred, otherwise the highest major.
 func (m *Manager) clusterMainMajor(ctx context.Context) (int, error) {
 	clusters, err := m.listClusters(ctx)
 	if err != nil {
 		return 0, err
 	}
-	best, online := 0, 0
+	live, best, online := 0, 0, 0
 	for _, c := range clusters {
 		if c.Name != "main" {
 			continue
+		}
+		if c.Port == "5432" && c.Major > live {
+			live = c.Major
 		}
 		if c.Major > best {
 			best = c.Major
@@ -29,6 +32,9 @@ func (m *Manager) clusterMainMajor(ctx context.Context) (int, error) {
 		if c.Status == "online" && c.Major > online {
 			online = c.Major
 		}
+	}
+	if live > 0 {
+		return live, nil
 	}
 	if online > 0 {
 		return online, nil

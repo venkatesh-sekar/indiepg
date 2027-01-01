@@ -102,6 +102,9 @@ func (m *Manager) ListExtensions(ctx context.Context, database string) (*Extensi
 		return nil, err
 	}
 	defer release()
+	if err := pinReadPath(ctx, conn); err != nil {
+		return nil, err
+	}
 
 	rows, err := conn.Query(ctx, listAvailableExtensionsSQL)
 	if err != nil {
@@ -320,8 +323,13 @@ func (m *Manager) InstallExtension(ctx context.Context, database, name, confirm 
 	// use. The privileged pool role is NOSUPERUSER and lacks CREATE on the
 	// database, so it cannot create untrusted extensions (e.g. PostGIS) or ones
 	// owned by postgres; the superuser can. IF NOT EXISTS makes re-adding an
-	// already-present extension a no-op.
-	createStmt, err := admin.CreateExtension(name)
+	// already-present extension a no-op. The schema is named, because the
+	// search_path of the database is its owner's to set.
+	fixedSchema, err := m.extensionSchema(ctx, database, name)
+	if err != nil {
+		return core.Result{}, err
+	}
+	createStmt, err := createExtensionStatement(name, fixedSchema)
 	if err != nil {
 		return core.Result{}, err
 	}
@@ -391,6 +399,28 @@ func (m *Manager) UpdateExtension(ctx context.Context, database, name string) (c
 		WithStatements(stmt), nil
 }
 
+// extensionSchema returns the schema that the default version of an extension
+// insists on, or "" when it can go anywhere.
+func (m *Manager) extensionSchema(ctx context.Context, database, name string) (string, error) {
+	lit := core.QuoteLiteral(name)
+	out, err := m.runPsql(ctx, database, "SELECT v.schema FROM pg_available_extension_versions v JOIN pg_available_extensions e "+
+		"ON e.name = v.name AND e.default_version = v.version WHERE e.name = "+lit)
+	if err != nil {
+		return "", core.ExecError("pg: reading the schema of extension %q failed", name).Wrap(err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// pinReadPath makes the rest of a read transaction ignore the search_path of
+// the database, which is its owner's to set.
+func pinReadPath(ctx context.Context, conn queryier) error {
+	var path string
+	if err := conn.QueryRow(ctx, "SELECT pg_catalog.set_config('search_path', 'pg_catalog', true)").Scan(&path); err != nil {
+		return core.InternalError("pg: reading extensions").Wrap(err)
+	}
+	return nil
+}
+
 // extensionOnDisk reports whether name's control file is present in database
 // (i.e. it appears in pg_available_extensions). The name is bound as a query
 // parameter, never interpolated.
@@ -400,6 +430,9 @@ func (m *Manager) extensionOnDisk(ctx context.Context, database, name string) (b
 		return false, err
 	}
 	defer release()
+	if err := pinReadPath(ctx, conn); err != nil {
+		return false, err
+	}
 
 	var exists bool
 	if err := conn.QueryRow(ctx,

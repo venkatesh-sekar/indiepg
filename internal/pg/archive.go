@@ -10,7 +10,7 @@ import (
 // EnsureArchiving makes Postgres ship WAL to pgBackRest's archive — the
 // prerequisite for `pgbackrest backup`, which otherwise fails with
 // "archive_mode must be enabled". It mirrors the archive setup the predecessor
-// (server-management) applied at install time: archive_mode=on,
+// applied at install time: archive_mode=on,
 // archive_command=pgbackrest archive-push, wal_level>=replica, wal_compression=on.
 //
 // Settings are written with ALTER SYSTEM as the postgres superuser (peer-auth via

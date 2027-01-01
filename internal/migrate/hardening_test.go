@@ -56,13 +56,21 @@ func TestDirect_cluster_restoresWithOwnership(t *testing.T) {
 // ---- #2 single-db ownership -------------------------------------------------
 
 func TestDirect_single_handsObjectsToDatabaseOwner(t *testing.T) {
-	eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app", dumpInfo: DumpInfo{SizeBytes: 1}}
-	rec := &notesRecorder{}
-	o := newOrch(t, eng, nil, nil)
-	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "appdb"}, rec))
-	require.Equal(t, []string{"appdb->app"}, eng.reassigned)
-	require.True(t, notesContain(rec.notes, `owned by "app", the database owner`), rec.notes)
-	require.Equal(t, []string{"appdb"}, eng.readGrants, "the panel grant runs after the hand-over")
+	for _, trusted := range []bool{false, true} {
+		eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app", dumpInfo: DumpInfo{SizeBytes: 1}}
+		rec := &notesRecorder{}
+		o := newOrch(t, eng, nil, nil)
+		o.SetTrustedSource(trusted)
+		require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "appdb"}, rec))
+		if trusted {
+			require.Equal(t, []string{"appdb->app"}, eng.reassigned)
+		} else {
+			require.Empty(t, eng.reassigned, "the restore did it, and what postgres owns there is its own")
+		}
+		require.True(t, notesContain(rec.notes, `owned by "app", the database owner`), rec.notes)
+		require.True(t, notesContain(rec.notes, `Who may use the 1 table(s) in "appdb"`), rec.notes)
+		require.Equal(t, []string{"appdb"}, eng.readGrants, "the panel grant runs after the hand-over")
+	}
 }
 
 func TestDirect_single_postgresOwnedDatabaseKeepsPostgres(t *testing.T) {
@@ -82,11 +90,26 @@ func TestDirect_single_panelRoleOwnerNotReassigned(t *testing.T) {
 	require.Empty(t, eng.reassigned)
 }
 
+// With superuser rights the restore leaves everything to postgres, functions included. A
+// failure to hand them over fails the import and leaves the new database behind for nobody.
+func TestDirect_single_failedHandOverUndoesTheImport(t *testing.T) {
+	for _, owner := range []string{"app", "postgres"} {
+		eng := &fakeEngine{owner: owner, dumpInfo: DumpInfo{SizeBytes: 1}, reassignErr: core.ExecError("boom")}
+		o := newOrch(t, eng, nil, nil)
+		o.SetTrustedSource(true)
+		err := o.Direct(context.Background(), Job{Mode: ModeSingleDB, Source: srcConn("appdb"), Target: tgtConn(), TargetDatabase: "newdb"}, &fakeRecorder{})
+		require.ErrorContains(t, err, `could not hand the imported objects in "newdb" to "`+owner+`"`)
+		require.Equal(t, []string{"newdb->" + owner}, eng.reassigned)
+		require.Contains(t, eng.dropped, "newdb")
+	}
+}
+
 func TestImportFromSession_handsObjectsToOwner(t *testing.T) {
 	svc, fs := newSessionSvc(t)
 	sess := exportedSession(t, svc, fs, map[string]int64{})
 	eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app"}
 	o := newOrch(t, eng, svc, fs)
+	o.SetTrustedSource(true)
 	require.NoError(t, o.ImportFromSession(context.Background(), sess, tgtConn(), &fakeRecorder{}))
 	require.Equal(t, []string{"appdb->app"}, eng.reassigned)
 }
@@ -96,6 +119,7 @@ func TestImportFromDrop_handsObjectsToOwner(t *testing.T) {
 	stageDrop(t, tr, "ABCDEF", []byte("PGDMP"), map[string]int64{})
 	eng := &fakeEngine{existing: map[string]bool{"appdb": true}, owner: "app"}
 	o := newOrch(t, eng, nil, nil)
+	o.SetTrustedSource(true)
 	require.NoError(t, o.ImportFromDrop(context.Background(), tr, dropSpec("ABCDEF"), &fakeRecorder{}))
 	require.Equal(t, []string{"appdb->app"}, eng.reassigned)
 }
@@ -197,20 +221,20 @@ func TestDirect_cluster_badSourceNameRefusedBeforeAnything(t *testing.T) {
 	require.Empty(t, eng.dropped)
 }
 
-// ---- #8 cluster into an existing empty database ---------------------------------
+// ---- #8 cluster into an existing database ---------------------------------------
 
-func TestDirect_cluster_existingEmptyDatabaseRestoredInPlace(t *testing.T) {
+// Not even an empty one: what is in it was made for something else.
+func TestDirect_cluster_existingDatabaseIsRefused(t *testing.T) {
 	eng := &fakeEngine{
 		databases: []DatabaseSize{{Name: "appdb"}, {Name: "fresh"}},
-		existing:  map[string]bool{"appdb": true}, // exists but holds no tables
+		existing:  map[string]bool{"appdb": true},
 	}
 	o := newOrch(t, eng, nil, nil)
-	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, &fakeRecorder{}))
-	require.Equal(t, []string{"appdb", "postgres"}, eng.restores, "existing empty db restored in place; absent one via --create")
-	require.False(t, eng.restoreOpts[0].Create)
-	require.True(t, eng.restoreOpts[1].Create)
-	require.Empty(t, eng.dropped)
-	require.Empty(t, eng.renames)
+	err := o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, &fakeRecorder{})
+	require.Equal(t, core.CodeConflict, core.CodeOf(err))
+	require.Contains(t, err.Error(), `already exist on this server, nothing was changed: "appdb"`)
+	require.Zero(t, eng.globalsRestore)
+	require.Empty(t, eng.dumps)
 }
 
 // ---- #9 snapshot ------------------------------------------------------------------
@@ -278,7 +302,7 @@ func TestImportFromDrop_refusesWhenDiskTooSmall(t *testing.T) {
 	stageDrop(t, tr, "ABCDEF", []byte("PGDMP"), map[string]int64{})
 	rec := &fakeRecorder{}
 	o := newOrch(t, &fakeEngine{}, nil, nil)
-	o.SetDiskFree(func(string) (uint64, error) { return 1 << 20, nil }) // below the 256 MiB floor
+	o.SetDiskFree(func(string) (uint64, error) { return 1 << 20, nil }) // below the 512 MiB floor
 	err := o.ImportFromDrop(context.Background(), tr, dropSpec("ABCDEF"), rec)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not enough free disk space")
@@ -378,7 +402,7 @@ func TestPrepareGlobals_keepsFileOwnerOnly(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "globals.sql")
 	require.NoError(t, os.WriteFile(path, []byte("CREATE ROLE app;\n"), 0o644))
 	o := newOrch(t, &fakeEngine{}, nil, nil)
-	_, err := o.prepareGlobals(context.Background(), Job{Overwrite: true}, path)
+	_, err := o.prepareRoles(context.Background(), Job{Source: srcConn(""), Target: tgtConn()}, path, nil)
 	require.NoError(t, err)
 	st, err := os.Stat(path)
 	require.NoError(t, err)
@@ -427,7 +451,7 @@ func TestImportFromSession_failureDropsCreatedTarget(t *testing.T) {
 func TestImportFromSession_failureKeepsPreExistingTarget(t *testing.T) {
 	svc, fs := newSessionSvc(t)
 	sess := exportedSession(t, svc, fs, map[string]int64{})
-	eng := &fakeEngine{existing: map[string]bool{"appdb": true}, restoreErr: core.ExecError("pg_restore error: boom")}
+	eng := &fakeEngine{existing: map[string]bool{"appdb": true}, lost: []string{"function public.f()"}, restoreErr: core.ExecError("pg_restore error: boom")}
 	o := newOrch(t, eng, svc, fs)
 	require.Error(t, o.ImportFromSession(context.Background(), sess, tgtConn(), &fakeRecorder{}))
 	require.Empty(t, eng.dropped)
@@ -441,7 +465,7 @@ func TestDirect_cluster_stripsPrivilegedAttributesAndNotes(t *testing.T) {
 	rec := &notesRecorder{}
 	o := newOrch(t, eng, nil, nil)
 	require.NoError(t, o.Direct(context.Background(), Job{Mode: ModeCluster, Source: srcConn(""), Target: tgtConn()}, rec))
-	require.Contains(t, eng.restoredGlobals, "ALTER ROLE app WITH NOSUPERUSER INHERIT NOCREATEROLE CREATEDB LOGIN NOREPLICATION NOBYPASSRLS PASSWORD 'SCRAM-SHA-256$x';")
+	require.Contains(t, eng.restoredGlobals, "ALTER ROLE \"app\" WITH NOSUPERUSER INHERIT NOCREATEROLE CREATEDB LOGIN NOREPLICATION NOBYPASSRLS PASSWORD 'SCRAM-SHA-256$x';")
 	require.True(t, notesContain(rec.notes, `"app": SUPERUSER, REPLICATION, BYPASSRLS`), rec.notes)
 	require.True(t, notesContain(rec.notes, "created without one"), rec.notes)
 }

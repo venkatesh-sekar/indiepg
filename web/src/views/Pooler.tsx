@@ -412,8 +412,18 @@ function PoolerConfiguration({
   const initialDatabases = storedDatabases.length > 0 ? storedDatabases : enabled ? databases.map((db) => db.name) : [];
   const initialListen = status.listen_addr || status.host || "127.0.0.1";
   const initiallyLoopback = initialListen.split(",").every((address) => ["127.0.0.1", "::1"].includes(address.trim()));
-  const [selectedRoles, setSelectedRoles] = useState<string[]>(storedRoles);
+  const [chosenRoles, setSelectedRoles] = useState<string[]>(storedRoles);
   const [selectedDatabases, setSelectedDatabases] = useState<string[]>(initialDatabases);
+  // Saved logins that were deleted in Postgres since have no checkbox, so nobody
+  // could take them out. A saved database that is not in the list may only be closed
+  // for a while: it stays until somebody takes it out. An empty list may just have
+  // failed to load.
+  const goneRoles = roles.length > 0 ? storedRoles.filter((name) => !roles.some((role) => role.name === name && role.can_login)) : [];
+  const unlisted = storedDatabases.filter((name) => !databases.some((db) => db.name === name));
+  const selectedRoles = chosenRoles.filter((name) => !goneRoles.includes(name));
+  // What the selection below started from. The server refuses to save over a
+  // change that was made elsewhere since then.
+  const [loaded, setLoaded] = useState({ loaded_roles: storedRoles, loaded_databases: storedDatabases });
   const [profile, setProfile] = useState<WorkloadProfile>(status.profile || "mixed");
   const [network, setNetwork] = useState<"local" | "internal" | "all">(
     initialListen === "*" ? "all" : initiallyLoopback ? "local" : "internal",
@@ -436,10 +446,11 @@ function PoolerConfiguration({
   const apply = async (confirm = "") => {
     setBusy(true);
     setError(null);
-    const request = { roles: selectedRoles, databases: selectedDatabases, profile, listen_addr: listenAddr, confirm };
+    const request = { roles: selectedRoles, databases: selectedDatabases, profile, listen_addr: listenAddr, confirm, ...loaded };
     try {
       if (enabled) await api.updatePooler(request);
       else await api.enablePooler(request);
+      setLoaded({ loaded_roles: selectedRoles, loaded_databases: selectedDatabases });
       toast.success(enabled ? "PgBouncer configuration updated." : "Connection pooler enabled.");
       setConfirming(false);
       onChanged();
@@ -466,6 +477,12 @@ function PoolerConfiguration({
 
   return (
     <div className="flex flex-col gap-4">
+      {goneRoles.length > 0 && (
+        <Callout tone="warn" title="Some saved logins can no longer be used">
+          {goneRoles.join(", ")}: the login was deleted, or may no longer log in. Saving removes{" "}
+          {goneRoles.length === 1 ? "it" : "them"} from the pooler.
+        </Callout>
+      )}
       <FieldSet>
         <FieldLegend variant="label">Allowed login roles</FieldLegend>
         <FieldDescription>PgBouncer stores SCRAM verifiers only for these roles. Add or remove roles while it is running.</FieldDescription>
@@ -490,10 +507,12 @@ function PoolerConfiguration({
           <EmptyState title="No databases to route" hint="Create a database on Roles & Databases first." />
         ) : (
           <FieldGroup>
-            {databases.map((database) => (
-              <Field orientation="horizontal" key={database.name}>
-                <Checkbox id={`pool-db-${database.name}`} checked={selectedDatabases.includes(database.name)} onCheckedChange={() => toggle(selectedDatabases, setSelectedDatabases, database.name)} />
-                <FieldLabel htmlFor={`pool-db-${database.name}`} className="font-normal">{database.name}</FieldLabel>
+            {[...databases.map((db) => db.name), ...unlisted].map((name) => (
+              <Field orientation="horizontal" key={name}>
+                <Checkbox id={`pool-db-${name}`} checked={selectedDatabases.includes(name)} onCheckedChange={() => toggle(selectedDatabases, setSelectedDatabases, name)} />
+                <FieldLabel htmlFor={`pool-db-${name}`} className="font-normal">
+                  {name}{unlisted.includes(name) ? " (closed or deleted; stays routed until you untick it)" : ""}
+                </FieldLabel>
               </Field>
             ))}
           </FieldGroup>

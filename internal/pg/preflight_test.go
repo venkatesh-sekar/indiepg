@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/venkatesh-sekar/indiepg/internal/core"
 	"github.com/venkatesh-sekar/indiepg/internal/exec"
 )
 
@@ -195,6 +196,49 @@ func TestScalarCount_ParsesInteger(t *testing.T) {
 	}
 }
 
+func TestDatabasesWithDefinitionFunctions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		counts      string
+		app, opaque []string
+		fails       bool
+	}{
+		"none":        {counts: `{"app":0,"opaque":0}`},
+		"by an app":   {counts: `{"app":2,"opaque":1}`, app: []string{" my app\n"}},
+		"text bodies": {counts: `{"app":0,"opaque":1}`, opaque: []string{" my app\n"}},
+		"no counts":   {counts: `{}`, fails: true},
+		"unreadable":  {counts: "", fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A database name reaches the check exactly as the cluster holds it.
+			fake := exec.NewFakeRunner().
+				On("FROM pg_database", exec.FakeResponse{Stdout: `[" my app\n"]`}).
+				On("pg_attrdef", exec.FakeResponse{Stdout: tc.counts})
+			app, opaque, err := (&Manager{runner: fake}).databasesWithDefinitionFunctions(context.Background())
+			require.Equal(t, tc.fails, err != nil, "%v", err)
+			require.Equal(t, tc.app, app)
+			require.Equal(t, tc.opaque, opaque)
+			calls := fake.Calls()
+			require.Contains(t, calls[len(calls)-1].Args, core.LibpqDBName(" my app\n"))
+		})
+	}
+}
+
+// The advice for functions in table definitions must not raise anybody's rights: a
+// SECURITY DEFINER function runs with the rights of its owner.
+func TestDefinitionFunctionChecks_neverAdviseASuperuserOwner(t *testing.T) {
+	require.Empty(t, definitionFunctionChecks(nil, nil))
+	checks := definitionFunctionChecks([]string{"myapp"}, []string{"other"})
+	require.Len(t, checks, 2)
+	for _, c := range checks {
+		require.Equal(t, CheckWarn, c.Status)
+		require.NotContains(t, c.Remediation, "OWNER TO postgres")
+	}
+	require.Contains(t, checks[0].Message, "myapp")
+	require.Contains(t, checks[0].Remediation, "NOLOGIN")
+	require.Contains(t, checks[0].Remediation, "SECURITY DEFINER")
+	require.Contains(t, checks[1].Message, "other")
+}
+
 func TestScalarCount_FailsLoudOnUnparseableOutput(t *testing.T) {
 	// The fail-loud invariant. `return 0, nil` on the parse-error branch would
 	// defeat BOTH the prepared-transaction and logical-slot blockers at once.
@@ -230,24 +274,22 @@ func TestScalarCount_PropagatesPsqlError(t *testing.T) {
 // installedExtensions discovers the extensions installed across every database.
 // Its output drives the extension-parity blocker (an extension with no
 // target-major build fails the upgrade) and the preview, so it must union +
-// dedup across databases, drop blank lines, and — critically — FAIL LOUD if any
+// dedup across databases and — critically — FAIL LOUD if any
 // per-database query errors instead of returning a partial set that would
 // silently under-report the parity requirement and miss a missing-build blocker.
 // (The plpgsql exclusion is enforced in the SQL itself: `extname <> 'plpgsql'`.)
 
 func TestInstalledExtensions_DedupsAndSortsAcrossDatabases(t *testing.T) {
-	// pg_trgm is present in both databases (must be counted once) and an interior
-	// blank line must not become an empty extension.
+	// pg_trgm is present in both databases and must be counted once.
 	fake := exec.NewFakeRunner().
-		On("datname FROM pg_database", exec.FakeResponse{Stdout: "app\nshop\n"}).
-		On("-d app -c", exec.FakeResponse{Stdout: "vector\n\npg_trgm\n"}).
-		On("-d shop -c", exec.FakeResponse{Stdout: "pg_trgm\npostgis\n"})
+		On("FROM pg_database", exec.FakeResponse{Stdout: `["app","shop"]`}).
+		On("-d app -c", exec.FakeResponse{Stdout: `["vector","pg_trgm"]`}).
+		On("-d shop -c", exec.FakeResponse{Stdout: `["pg_trgm","postgis"]`})
 	m := &Manager{runner: fake}
 
 	exts, err := m.installedExtensions(context.Background())
 	require.NoError(t, err)
 	require.Len(t, exts, 3, "pg_trgm appears in both databases but must be de-duplicated to one entry")
-	require.NotContains(t, exts, "", "a blank line must not be recorded as an empty extension")
 	require.Equal(t, []string{"pg_trgm", "postgis", "vector"}, exts, "sorted, de-duplicated union across databases")
 
 	// The plpgsql exclusion is enforced in the query text, which the FakeRunner
@@ -274,8 +316,8 @@ func TestInstalledExtensions_FailsLoudOnPerDatabaseError(t *testing.T) {
 	// that error — NOT a partial ["vector"] set that would let the parity check
 	// under-report — and the error must name the failing database.
 	fake := exec.NewFakeRunner().
-		On("datname FROM pg_database", exec.FakeResponse{Stdout: "app\nshop\n"}).
-		On("-d app -c", exec.FakeResponse{Stdout: "vector\n"}).
+		On("FROM pg_database", exec.FakeResponse{Stdout: `["app","shop"]`}).
+		On("-d app -c", exec.FakeResponse{Stdout: `["vector"]`}).
 		On("-d shop -c", exec.FakeResponse{Err: errors.New(`psql: FATAL: database "shop" does not exist`)})
 	m := &Manager{runner: fake}
 
@@ -289,7 +331,7 @@ func TestInstalledExtensions_FailsLoudWhenDatabaseListErrors(t *testing.T) {
 	// If enumerating the databases itself fails (via listDatabaseNames), the error
 	// must propagate rather than yield an empty "no extensions" set.
 	fake := exec.NewFakeRunner().
-		On("datname FROM pg_database", exec.FakeResponse{Err: errors.New("psql: could not connect to server")})
+		On("FROM pg_database", exec.FakeResponse{Err: errors.New("psql: could not connect to server")})
 	m := &Manager{runner: fake}
 
 	exts, err := m.installedExtensions(context.Background())

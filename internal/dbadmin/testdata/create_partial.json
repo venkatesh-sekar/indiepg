@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "ok": false,
+  "command": "db create",
+  "changed": true,
+  "dry_run": false,
+  "data": {
+    "database": {
+      "name": "myapp",
+      "owner": "myapp_owner",
+      "state": "partial",
+      "size_bytes": 0,
+      "connection_limit": -1,
+      "connections": 0,
+      "public_connect": false,
+      "app_schemas": true,
+      "extensions": [],
+      "logins": [
+        {
+          "name": "myapp_app",
+          "kind": "app",
+          "managed": true
+        },
+        {
+          "name": "myapp_readonly",
+          "kind": "readonly",
+          "managed": true
+        }
+      ],
+      "read_access": [],
+      "pooled": false
+    },
+    "connection": {
+      "port": 5432,
+      "pooler_port": 6432,
+      "pool_size": null
+    },
+    "pool": {
+      "enabled": true,
+      "port": 6432,
+      "databases": [
+        {
+          "name": "myapp",
+          "pool_size_now": null,
+          "pool_size_new": 10
+        },
+        {
+          "name": "shop",
+          "pool_size_now": 20,
+          "pool_size_new": 10
+        }
+      ],
+      "logins_added": [
+        "myapp_app",
+        "myapp_readonly"
+      ],
+      "logins_removed": []
+    },
+    "credentials_file": "/root/myapp.json"
+  },
+  "steps": [
+    {
+      "name": "owner_role",
+      "detail": "myapp_owner",
+      "status": "done"
+    },
+    {
+      "name": "database",
+      "detail": "myapp",
+      "status": "failed"
+    }
+  ],
+  "warnings": [],
+  "confirm": null,
+  "error": {
+    "code": "partial",
+    "message": "database \"myapp\" is not finished: exec: server closed the connection",
+    "hint": "run the same command again to finish it"
+  }
+}
