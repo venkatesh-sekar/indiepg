@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -68,7 +70,7 @@ func NewExporter(ctx context.Context, opts Options) (*Exporter, error) {
 		return nil, err
 	}
 
-	endpoint := opts.Config.OTLPEndpoint
+	endpoint := strings.TrimSpace(opts.Config.OTLPEndpoint)
 	if endpoint == "" {
 		// No-op: provider with the resource but no reader. Instruments still
 		// work; their measurements simply have nowhere to go.
@@ -81,8 +83,13 @@ func NewExporter(ctx context.Context, opts Options) (*Exporter, error) {
 		}, nil
 	}
 
-	exp, err := newOTLPExporter(ctx, opts.Config)
+	cfg := opts.Config
+	cfg.OTLPEndpoint = endpoint
+	exp, err := newOTLPExporter(ctx, cfg)
 	if err != nil {
+		if core.CodeOf(err) == core.CodeValidation {
+			return nil, err
+		}
 		return nil, core.InternalError("build OTLP metric exporter").Wrap(err)
 	}
 
@@ -125,16 +132,70 @@ func buildResource(ctx context.Context, instanceID string) (*resource.Resource, 
 	return merged, nil
 }
 
-// newOTLPExporter builds the OTLP/HTTP metric exporter from config, honoring the
-// insecure flag for plaintext local collectors.
+// newOTLPExporter builds the OTLP/HTTP metric exporter from config, accepting
+// both bare host[:port] endpoints (legacy WithEndpoint format) and full
+// http(s):// URLs (WithEndpointURL format) while honoring OTLPInsecure for
+// bare endpoints.
 func newOTLPExporter(ctx context.Context, cfg config.Config) (*otlpmetrichttp.Exporter, error) {
-	o := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpoint(cfg.OTLPEndpoint),
-	}
-	if cfg.OTLPInsecure {
-		o = append(o, otlpmetrichttp.WithInsecure())
+	o, err := otlpEndpointOptions(cfg.OTLPEndpoint, cfg.OTLPInsecure)
+	if err != nil {
+		return nil, err
 	}
 	return otlpmetrichttp.New(ctx, o...)
+}
+
+// otlpEndpointOptions translates cfg.OTLPEndpoint + cfg.OTLPInsecure into
+// otlpmetrichttp options. Bare host[:port] values use WithEndpoint (plus
+// WithInsecure when requested), while full http(s):// URLs use
+// WithEndpointURL so scheme, host, port, and optional custom path all work
+// cleanly without triggering double-scheme URLs.
+func otlpEndpointOptions(rawEndpoint string, insecure bool) ([]otlpmetrichttp.Option, error) {
+	ep := strings.TrimSpace(rawEndpoint)
+	if ep == "" {
+		return nil, core.ValidationError("OTLP endpoint must not be empty")
+	}
+
+	if strings.Contains(ep, "://") {
+		u, err := url.Parse(ep)
+		if err != nil || u.Host == "" {
+			return nil, core.ValidationError("invalid OTLP endpoint URL %q", rawEndpoint)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return nil, core.ValidationError("unsupported OTLP endpoint scheme %q", u.Scheme)
+		}
+		// Normalize bare root "/" so otlpmetrichttp applies the default
+		// "/v1/metrics" path instead of posting to "/".
+		if u.Path == "/" {
+			u.Path = ""
+		}
+		return []otlpmetrichttp.Option{otlpmetrichttp.WithEndpointURL(u.String())}, nil
+	}
+
+	// Bare host[:port] with an inline path (e.g. "collector:4318/v1/metrics"):
+	// synthesize a URL according to the insecure flag so WithEndpointURL can
+	// split host and path cleanly.
+	if strings.Contains(ep, "/") {
+		scheme := "https"
+		if insecure {
+			scheme = "http"
+		}
+		u, err := url.Parse(scheme + "://" + ep)
+		if err != nil || u.Host == "" {
+			return nil, core.ValidationError("invalid OTLP endpoint %q", rawEndpoint)
+		}
+		if u.Path == "/" {
+			u.Path = ""
+		}
+		return []otlpmetrichttp.Option{otlpmetrichttp.WithEndpointURL(u.String())}, nil
+	}
+
+	o := []otlpmetrichttp.Option{
+		otlpmetrichttp.WithEndpoint(ep),
+	}
+	if insecure {
+		o = append(o, otlpmetrichttp.WithInsecure())
+	}
+	return o, nil
 }
 
 // MeterProvider returns the underlying SDK meter provider (always non-nil).

@@ -16,6 +16,7 @@ import (
 type Collector struct {
 	sampler Sampler
 	store   *store.Store
+	expMu   sync.RWMutex
 	exp     *Exporter
 	log     *core.Logger
 
@@ -56,6 +57,15 @@ func (c *Collector) UseBackupOutcome(src BackupOutcomeSource) {
 	c.backupOutcome = src
 }
 
+// UseExporter attaches or clears the OTLP Exporter used by SampleOnce. Passing
+// nil disables OTLP recording while preserving local store buffering. Safe to
+// call concurrently with SampleOnce.
+func (c *Collector) UseExporter(exp *Exporter) {
+	c.expMu.Lock()
+	c.exp = exp
+	c.expMu.Unlock()
+}
+
 // SampleOnce performs one sampling cycle: take a snapshot, buffer its samples in
 // the store for the in-panel dashboard, and record it to OTLP. A sampling error
 // aborts the cycle and is returned. Buffering errors are logged but do not abort
@@ -79,8 +89,11 @@ func (c *Collector) SampleOnce(ctx context.Context) (Snapshot, error) {
 
 	c.buffer(ctx, snap)
 
-	if c.exp != nil {
-		c.exp.Record(ctx, snap)
+	c.expMu.RLock()
+	exp := c.exp
+	c.expMu.RUnlock()
+	if exp != nil {
+		exp.Record(ctx, snap)
 	}
 
 	return snap, nil

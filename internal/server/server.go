@@ -151,11 +151,13 @@ type Server struct {
 	settling atomic.Bool
 
 	// Background telemetry + alerting. collector samples host/PG metrics (folding
-	// in backup health) and buffers them; engine evaluates the persisted alert
+	// in backup health) and buffers them; exporter pushes snapshots over OTLP
+	// when cfg.OTLPEndpoint is configured; engine evaluates the persisted alert
 	// rules against each snapshot; sched drives the loop on the configured
-	// cadence. These are built here but only run once ListenAndServe starts the
-	// scheduler — see background.go.
+	// cadence. The exporter and scheduler are started only when ListenAndServe
+	// starts background jobs — see background.go.
 	collector *telemetry.Collector
+	exporter  *telemetry.Exporter
 	engine    *alert.Engine
 	sched     *scheduler.Scheduler
 
@@ -940,11 +942,11 @@ func newServerWithRunner(runner exec.Runner, cfg config.Config, st *store.Store,
 	}
 
 	// Telemetry collector + alert engine. The collector buffers samples into the
-	// store for the dashboard and folds backup health in from the store; OTLP
-	// export is left unwired (nil exporter) — NewCollector degrades gracefully and
-	// still buffers/evaluates. The scheduler that drives them is created when
-	// ListenAndServe starts the background loop, so test servers built via
-	// newServer (and never served) carry no running goroutines.
+	// store for the dashboard and folds backup health in from the store. Both
+	// the OTLP exporter (when cfg.OTLPEndpoint != "") and the scheduler are
+	// started when ListenAndServe starts background jobs and torn down on stop,
+	// so test servers built via newServer (and never served) carry no running
+	// goroutines or PeriodicReader tickers.
 	s.collector = telemetry.NewCollector(s.sampler, st, nil, log)
 	// Keep the backup-failed alert loud even if a failed backup's history-row
 	// insert also fails: the collector consults the manager's in-memory outcome,
@@ -954,6 +956,41 @@ func newServerWithRunner(runner exec.Runner, cfg config.Config, st *store.Store,
 
 	s.handler = s.buildRouter()
 	return s, nil
+}
+
+// telemetryExporterFor builds and starts the OTLP/HTTP metrics exporter when
+// cfg.OTLPEndpoint is configured, or returns nil when empty or on error.
+// Best-effort by design: a bad OTLP endpoint logs a warning and disables export
+// rather than preventing the panel from serving.
+func telemetryExporterFor(ctx context.Context, st *store.Store, cfg config.Config, log *core.Logger) *telemetry.Exporter {
+	if strings.TrimSpace(cfg.OTLPEndpoint) == "" {
+		return nil
+	}
+	var instanceID string
+	if st != nil {
+		if id, err := identity.Load(ctx, st); err == nil {
+			instanceID = id.InstanceID
+		} else if core.CodeOf(err) != core.CodeNotFound {
+			log.Warn("OTLP telemetry exporter: could not load panel identity; continuing without service.instance.id", "err", err)
+		}
+	}
+	exp, err := telemetry.NewExporter(ctx, telemetry.Options{
+		Config:     cfg,
+		InstanceID: instanceID,
+		Logger:     log,
+	})
+	if err != nil {
+		log.Warn("OTLP telemetry exporter disabled: could not initialize", "endpoint", cfg.OTLPEndpoint, "err", err)
+		return nil
+	}
+	if err := exp.Start(ctx); err != nil {
+		log.Warn("OTLP telemetry exporter disabled: could not start instruments", "endpoint", cfg.OTLPEndpoint, "err", err)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exp.Stop(stopCtx)
+		cancel()
+		return nil
+	}
+	return exp
 }
 
 // Handler returns the composed http.Handler (chi router) for tests via

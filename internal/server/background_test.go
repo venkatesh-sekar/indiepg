@@ -7,11 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/venkatesh-sekar/indiepg/internal/alert"
+	"github.com/venkatesh-sekar/indiepg/internal/store"
 	"github.com/venkatesh-sekar/indiepg/internal/telemetry"
 )
 
@@ -209,4 +212,91 @@ func TestRunTelemetryCycleWithoutChannelsDoesNotError(t *testing.T) {
 	require.Equal(t, "backup-failed", history[0].RuleID)
 	require.Equal(t, "skipped", history[0].Result)
 	require.Contains(t, history[0].Error, "no enabled notification channels")
+}
+
+// TestStartBackgroundJobsWiresOTLPExporterEndToEnd proves that when
+// cfg.OTLPEndpoint is configured, startBackgroundJobs wires a live OTLP
+// Exporter with the panel's instance ID into the collector and stopBackgroundJobs
+// flushes all sampled gauges to the collector before shutting down.
+func TestStartBackgroundJobsWiresOTLPExporterEndToEnd(t *testing.T) {
+	var hits atomic.Int32
+	var gotPath atomic.Value
+	var gotBodyLen atomic.Int64
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotPath.Store(r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		gotBodyLen.Add(int64(len(body)))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	srv, st := newTestServer(t)
+	ctx := context.Background()
+	require.NoError(t, st.SaveInstance(ctx, store.Instance{
+		InstanceID:   "inst-server-otlp-test",
+		Label:        "test-pg",
+		Hostname:     "test-pg",
+		PanelVersion: "v0.22.0-test",
+		CreatedAt:    time.Now().UTC(),
+	}))
+
+	srv.cfg.OTLPEndpoint = ts.URL
+	srv.cfg.Schedules.TelemetrySample = "" // drive cycle explicitly without racing cron
+	srv.collector = telemetry.NewCollector(
+		telemetry.SamplerFunc(func(context.Context) (telemetry.Snapshot, error) {
+			return telemetry.Snapshot{
+				TakenAt:               time.Now().UTC(),
+				CPUPercent:            12.5,
+				MemUsedBytes:          1024,
+				MemTotalBytes:         4096,
+				DiskUsedBytes:         2048,
+				DiskTotalBytes:        8192,
+				Load1:                 0.4,
+				Connections:           4,
+				MaxConnections:        100,
+				CacheHitRatio:         0.99,
+				TPS:                   15.2,
+				Deadlocks:             0,
+				ReplicationLagSeconds: 0,
+				LastBackupAgeSeconds:  300,
+				LastBackupFailed:      0,
+			}, nil
+		}), st, nil, srv.log)
+
+	srv.startBackgroundJobs(ctx)
+	require.NotNil(t, srv.exporter, "exporter must be wired when OTLPEndpoint is set")
+	require.True(t, srv.exporter.Enabled())
+
+	require.NoError(t, srv.runTelemetryCycle(ctx))
+
+	srv.stopBackgroundJobs()
+	require.Nil(t, srv.exporter, "stopBackgroundJobs must clear exporter after shutdown")
+	require.GreaterOrEqual(t, hits.Load(), int32(1), "OTLP collector must receive flushed metrics on shutdown")
+	require.Equal(t, "/v1/metrics", gotPath.Load())
+	require.Greater(t, gotBodyLen.Load(), int64(0), "OTLP payload must be non-empty")
+}
+
+// TestStartBackgroundJobsOTLPDisabledWhenEmpty proves no OTLP exporter is
+// created when cfg.OTLPEndpoint is blank.
+func TestStartBackgroundJobsOTLPDisabledWhenEmpty(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.startBackgroundJobs(context.Background())
+	defer srv.stopBackgroundJobs()
+
+	require.Nil(t, srv.exporter)
+}
+
+// TestStartBackgroundJobsInvalidOTLPEndpointDoesNotBreakServer proves a
+// malformed OTLP endpoint degrades gracefully (logs and leaves exporter nil)
+// without breaking the scheduler or panel startup.
+func TestStartBackgroundJobsInvalidOTLPEndpointDoesNotBreakServer(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.cfg.OTLPEndpoint = "ftp://invalid-scheme:4318"
+	srv.startBackgroundJobs(context.Background())
+	defer srv.stopBackgroundJobs()
+
+	require.Nil(t, srv.exporter)
+	require.NotEmpty(t, srv.sched.Jobs(), "background jobs must still start despite invalid OTLP endpoint")
 }

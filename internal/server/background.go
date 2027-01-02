@@ -95,6 +95,13 @@ func (s *Server) startBackgroundJobs(ctx context.Context) {
 	s.registerJob(migrationSessionSweepJob, dropoffSweepSchedule, s.scheduledMigrationSessionSweep(),
 		"migration session sweep is disabled; expired ssh-less migration dumps may linger in S3")
 
+	if exp := telemetryExporterFor(ctx, s.store, s.cfg, s.log); exp != nil {
+		s.exporter = exp
+		if s.collector != nil {
+			s.collector.UseExporter(exp)
+		}
+	}
+
 	s.sched.Start(ctx)
 }
 
@@ -222,6 +229,17 @@ func (s *Server) scheduledDropoffSweep() scheduler.JobFunc {
 func (s *Server) stopBackgroundJobs() {
 	if s.sched != nil {
 		s.sched.Stop()
+	}
+	if s.exporter != nil {
+		if s.collector != nil {
+			s.collector.UseExporter(nil)
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.exporter.Stop(stopCtx); err != nil {
+			s.log.Warn("OTLP telemetry exporter shutdown failed", "err", err)
+		}
+		s.exporter = nil
 	}
 }
 

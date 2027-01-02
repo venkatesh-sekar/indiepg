@@ -2,6 +2,11 @@ package telemetry
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,4 +143,137 @@ func TestMetricMetadataCoversEveryKey(t *testing.T) {
 		require.Truef(t, hasDesc, "missing description for %q", key)
 		require.Truef(t, hasUnit, "missing unit for %q", key)
 	}
+}
+
+func TestNewExporterFlushesToLiveHTTPCollectorAcrossEndpointFormats(t *testing.T) {
+	cases := []struct {
+		name         string
+		endpoint     func(srvURL string) string
+		insecure     bool
+		expectedPath string
+	}{
+		{
+			name:         "bare host:port with insecure",
+			endpoint:     func(u string) string { return strings.TrimPrefix(u, "http://") },
+			insecure:     true,
+			expectedPath: "/v1/metrics",
+		},
+		{
+			name:         "http URL without path (insecure flag false)",
+			endpoint:     func(u string) string { return u },
+			insecure:     false,
+			expectedPath: "/v1/metrics",
+		},
+		{
+			name:         "http URL with trailing slash",
+			endpoint:     func(u string) string { return u + "/" },
+			insecure:     false,
+			expectedPath: "/v1/metrics",
+		},
+		{
+			name:         "http URL with explicit /v1/metrics path",
+			endpoint:     func(u string) string { return u + "/v1/metrics" },
+			insecure:     true,
+			expectedPath: "/v1/metrics",
+		},
+		{
+			name:         "http URL with custom path",
+			endpoint:     func(u string) string { return u + "/custom/otlp/metrics" },
+			insecure:     false,
+			expectedPath: "/custom/otlp/metrics",
+		},
+		{
+			name:         "bare host:port with custom path and insecure",
+			endpoint:     func(u string) string { return strings.TrimPrefix(u, "http://") + "/alt/metrics" },
+			insecure:     true,
+			expectedPath: "/alt/metrics",
+		},
+		{
+			name:         "surrounding whitespace is trimmed",
+			endpoint:     func(u string) string { return "  " + u + "  " },
+			insecure:     false,
+			expectedPath: "/v1/metrics",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			var gotPath atomic.Value
+			var gotBodyLen atomic.Int64
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				gotPath.Store(r.URL.Path)
+				body, _ := io.ReadAll(r.Body)
+				gotBodyLen.Store(int64(len(body)))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			ctx := context.Background()
+			cfg := config.Default()
+			cfg.OTLPEndpoint = tc.endpoint(srv.URL)
+			cfg.OTLPInsecure = tc.insecure
+
+			exp, err := NewExporter(ctx, Options{
+				Config:     cfg,
+				InstanceID: "inst-test-01",
+				Logger:     core.Discard(),
+			})
+			require.NoError(t, err)
+			require.True(t, exp.Enabled())
+
+			require.NoError(t, exp.Start(ctx))
+			exp.Record(ctx, sampleSnapshot())
+
+			stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			require.NoError(t, exp.Stop(stopCtx))
+
+			require.GreaterOrEqual(t, hits.Load(), int32(1), "collector must receive at least one OTLP POST")
+			require.Equal(t, tc.expectedPath, gotPath.Load())
+			require.Greater(t, gotBodyLen.Load(), int64(0), "OTLP request body must be non-empty")
+		})
+	}
+}
+
+func TestNewExporterEndpointEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("whitespace-only endpoint is no-op", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.OTLPEndpoint = "   \t  "
+		exp, err := NewExporter(ctx, Options{Config: cfg, InstanceID: "x", Logger: core.Discard()})
+		require.NoError(t, err)
+		require.False(t, exp.Enabled())
+		require.NoError(t, exp.Stop(ctx))
+	})
+
+	t.Run("https URL constructs cleanly", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.OTLPEndpoint = "https://otel.example.com:4318"
+		exp, err := NewExporter(ctx, Options{Config: cfg, InstanceID: "x", Logger: core.Discard()})
+		require.NoError(t, err)
+		require.True(t, exp.Enabled())
+		stopCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		_ = exp.Stop(stopCtx)
+	})
+
+	t.Run("unsupported scheme returns validation error", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.OTLPEndpoint = "ftp://collector:4318"
+		_, err := NewExporter(ctx, Options{Config: cfg, InstanceID: "x", Logger: core.Discard()})
+		require.Error(t, err)
+		require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	})
+
+	t.Run("scheme with empty host returns validation error", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.OTLPEndpoint = "http://"
+		_, err := NewExporter(ctx, Options{Config: cfg, InstanceID: "x", Logger: core.Discard()})
+		require.Error(t, err)
+		require.Equal(t, core.CodeValidation, core.CodeOf(err))
+	})
 }
